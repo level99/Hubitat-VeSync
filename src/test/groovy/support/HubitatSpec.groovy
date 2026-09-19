@@ -218,6 +218,8 @@ def input(Object... a)    { /* no-op */  }
                 return new File("Drivers/Levoit/LevoitCoreAQPurifierLib.groovy")
             case "level99.LevoitVitalPurifier":
                 return new File("Drivers/Levoit/LevoitVitalPurifierLib.groovy")
+            case "level99.LevoitV2Air":
+                return new File("Drivers/Levoit/LevoitV2AirLib.groovy")
             case "level99.LevoitHumidifier":
                 return new File("Drivers/Levoit/LevoitHumidifierLib.groovy")
             case "level99.LevoitFan":

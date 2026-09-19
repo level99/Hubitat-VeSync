@@ -1649,11 +1649,12 @@ class LevoitEverestAirSpec extends HubitatSpec {
     }
 
     // -------------------------------------------------------------------------
-    // FAILED-WRITE guard (adversarial): the GATED command paths (off -> off(), and
-    // low/medium/high + setLevel -> setFanSpeed) must NOT advance speed/level when the
-    // cloud write fails (inner code -1 -> httpOk false). DISCRIMINATING: moving a gated
-    // emit back outside its if(ok)/httpOk block changes the sentinel, RED. (on/sleep/auto
-    // emit unconditionally by an explicit v2.11 deferral — not gated here, so no guard.)
+    // FAILED-WRITE guard (adversarial): the GATED command paths must NOT advance speed/level when
+    // the cloud write fails (inner code -1 -> httpOk false). DISCRIMINATING: moving a gated emit
+    // back outside its if(ok)/httpOk block changes the sentinel, RED. As of v2.11 (BP29) this
+    // covers ALL setSpeed branches: off -> off(), low/medium/high + setLevel -> setFanSpeed, AND
+    // on/sleep/auto -> on()/setMode (now write-gated on the underlying success boolean — see the
+    // BP29 write-gated block below).
     // -------------------------------------------------------------------------
 
     def "FAILED-WRITE: setSpeed('off') does not emit speed/level when the power-off write fails"() {
@@ -1708,5 +1709,75 @@ class LevoitEverestAirSpec extends HubitatSpec {
         then: "the off-edge mirrors were NOT emitted; sentinels unchanged"
         lastEventValue("speed") == "high"
         lastEventValue("level") == 99
+    }
+
+    // -------------------------------------------------------------------------
+    // BP29 write-gated optimistic emit (v2.11): setSpeed's on/sleep/auto branches now emit the
+    // `speed` mirror ONLY when the underlying on()/setMode write succeeds. on() and setMode()
+    // return a reliable success boolean; a failed power-on / mode write must NOT report a speed the
+    // device never reached (mirrors the low/medium/high -> setFanSpeed and off -> off() gating).
+    // Both-ways: the FAILING-write tests assert NO emit; the SUCCEEDING test asserts the emit fires
+    // (the existing "optimistic:" tests above also cover the success direction with a live device).
+    // -------------------------------------------------------------------------
+
+    def "BP29: setSpeed('sleep') does not emit speed when the setMode write fails (write-gated)"() {
+        given: "device on, sentinel speed, next write rigged to fail"
+        settings.descriptionTextEnable = false
+        testDevice.events.add([name: "switch", value: "on"])
+        testDevice.events.add([name: "speed",  value: "high"])  // sentinel
+        testParent.cannedResponse = TestParent.innerErrorResponse()
+        testParent.allRequests.clear()
+
+        when:
+        driver.setSpeed("sleep")
+
+        then: "setMode failed -> speed NOT emitted; sentinel unchanged"
+        lastEventValue("speed") == "high"
+    }
+
+    def "BP29: setSpeed('auto') does not emit speed when the setMode write fails (write-gated)"() {
+        given: "device on, sentinel speed, next write rigged to fail"
+        settings.descriptionTextEnable = false
+        testDevice.events.add([name: "switch", value: "on"])
+        testDevice.events.add([name: "speed",  value: "high"])  // sentinel
+        testParent.cannedResponse = TestParent.innerErrorResponse()
+        testParent.allRequests.clear()
+
+        when:
+        driver.setSpeed("auto")
+
+        then: "setMode failed -> speed NOT emitted; sentinel unchanged"
+        lastEventValue("speed") == "high"
+    }
+
+    def "BP29: setSpeed('on') does not emit speed when the power-on write fails (write-gated)"() {
+        // on() returns false on a failed setSwitch; setSpeed must NOT emit the optimistic speed.
+        given: "device off, sentinel speed, the power-on write rigged to fail"
+        settings.descriptionTextEnable = false
+        testDevice.events.add([name: "switch", value: "off"])
+        testDevice.events.add([name: "speed",  value: "high"])  // sentinel
+        state.remove("turningOn")
+        state.remove("powerOnPending")
+        testParent.cannedResponse = TestParent.innerErrorResponse()
+        testParent.allRequests.clear()
+
+        when:
+        driver.setSpeed("on")
+
+        then: "on() failed -> speed NOT emitted; sentinel unchanged"
+        lastEventValue("speed") == "high"
+    }
+
+    def "BP29: setSpeed('sleep') DOES emit speed='sleep' when the setMode write succeeds (both-ways)"() {
+        given: "device on, default (success) canned response"
+        settings.descriptionTextEnable = false
+        testDevice.events.add([name: "switch", value: "on"])
+        testParent.allRequests.clear()
+
+        when:
+        driver.setSpeed("sleep")
+
+        then: "setMode succeeded -> speed emitted"
+        lastEventValue("speed") == "sleep"
     }
 }

@@ -56,6 +56,11 @@
  *        no light detection, no sleep preference, but adds nightlight)
  *      - Both use {workMode: str} with setPurifierMode + setLevel with manualSpeedLevel
  *
+ *    vs VeSyncAirEverest (EverestAir LAP-EL551S):
+ *      - Shared V2-Air command surface (power/mode/speed/level/display/child-lock/polling) lives
+ *        in LevoitV2AirLib; getValidModes() supplies Sprout Air's mode list (no turbo).
+ *      - Sprout Air has NIGHTLIGHT; EverestAir has TURBO + VENT_ANGLE + LIGHT_DETECT.
+ *
  *    vs VeSyncAirSprout (this driver):
  *      Modes: auto, manual, sleep (workMode wire values: 'auto', 'manual', 'sleep')
  *      Response fields: powerSwitch, workMode, fanSpeedLevel (255 = off -> 0),
@@ -75,6 +80,14 @@
  *  Project:    https://github.com/level99/Hubitat-VeSync
  *
  *  History:
+ *    2026-09-19: v2.11 Extracted the shared V2-Air command surface (lifecycle, power, mode, fan
+ *                      speed/level, display, child-lock, polling) into LevoitV2AirLib
+ *                      (#include level99.LevoitV2Air), shared byte-for-byte with EverestAir.
+ *                      getValidModes() hook supplies Sprout Air's mode list (no turbo).
+ *                      BP29: setSpeed on/sleep/auto now emit the `speed` mirror only on a confirmed
+ *                      on()/setMode write (write-gated), matching the low/medium/high/off paths.
+ *                      No behavior change beyond the write-gated emit; unique method
+ *                      (setNightlightMode) + applyStatus retained.
  *    2026-06-28: v2.10 Added standard FanControl (setSpeed enum + cycleSpeed) + SwitchLevel
  *                      (setLevel) capabilities so fan speed/level drive from dashboard tiles, Rule
  *                      Machine, and voice (Alexa/Google/HomeKit). setSpeed/setLevel/cycleSpeed
@@ -93,6 +106,7 @@
 
 #include level99.LevoitDiagnostics
 #include level99.LevoitChildBase
+#include level99.LevoitV2Air
 
 metadata {
     definition(
@@ -152,305 +166,14 @@ metadata {
     }
 }
 
-// ---------- Lifecycle ----------
-def installed(){ logDebug "Installed ${settings}"; updated() }
-def updated(){
-    logDebug "Updated ${settings}"
-    state.clear(); unschedule(); initialize()
-    runIn(3, "refresh")
-    if (settings?.debugOutput) {
-        runIn(1800, "logDebugOff")
-        state.debugEnabledAt = now()
-    } else {
-        state.remove("debugEnabledAt")
-    }
-}
-def uninstalled(){ logDebug "Uninstalled" }
-def initialize(){
-    logDebug "Initializing"
-    // FanControl: publish the static speed enum once so dashboard fan-tiles and integrations
-    // populate their speed picker. Sprout Air hardware exposes 3 manual levels (low/medium/high);
-    // sleep/auto delegate to setMode. on/off included per the standard FanControl enum.
-    device.sendEvent(name:"supportedFanSpeeds",
-        value: groovy.json.JsonOutput.toJson(["off","low","medium","high","sleep","auto","on"]))
-}
+// Lifecycle, power (on/off/toggle), mode (setMode), fan speed (setFanSpeed), cycleSpeed,
+// setSpeed, setLevel×2, speedNameFor/speedToLevel, setDisplay, setChildLock, refresh, and the
+// three update() signatures are provided by #include level99.LevoitV2Air (LevoitV2AirLib.groovy).
 
-// ---------- Power ----------
-// VeSyncAirBaseV2 toggle_switch: {powerSwitch: int, switchIdx: 0}
-// Different from VeSyncAirBypass (Core line): {switch: 'on'/'off', id: 0}
-def on(){
-    logDebug "on()"
-    // Re-entrance guard: guards against re-entry when a speed/mode setter calls ensureSwitchOn()
-    // during an in-flight turn-on. The recursion vector is setFanSpeed -> ensureSwitchOn -> on;
-    // on() itself only issues setSwitch, so without this flag a setter that auto-ons would re-enter
-    // on() before the first call completes. state.turningOn matches humidifier drivers (e.g. Sup6000S).
-    if (state.turningOn) { logDebug "Already turning on, skipping re-entrant call"; return }
-    // BP30: async-window storm guard — collapse a burst of overlapping on() commands into ONE
-    // effective power sequence. Returns false while a power-on is already in flight.
-    if (!beginPowerOnWindow()) { logDebug "Power-on already in flight (BP30 storm guard); skipping redundant burst"; return }
-    state.turningOn = true
-    try {
-        def resp = hubBypass("setSwitch", [powerSwitch: 1, switchIdx: 0], "setSwitch(powerSwitch=1)")
-        // on() stays a PURE Switch op (emits only switch:"on") — it is the COMMON auto-on path
-        // (ensureSwitchOn()->on() from setFanSpeed/setLevel/cycleSpeed). Emitting a speed here would
-        // fire a spurious intermediate speed (stale lastFanSpeed) on every off->fan-write before the
-        // real target lands. The optimistic speed mirror is emitted by the caller (setSpeed case "on").
-        if (httpOk(resp)) { state.lastSwitchSet = "on"; device.sendEvent(name:"switch", value:"on"); logInfo "Power on" }
-        else { clearPowerOnWindow(); reportWriteError("Power on failed", [method:"setSwitch"]) }
-    } finally {
-        state.remove('turningOn')
-    }
-}
-
-def off(){
-    logDebug "off()"
-    // Defensive symmetry with on()'s guard; no active re-entrance vector into off() today.
-    if (state.turningOff) { logDebug "Already turning off, skipping re-entrant call"; return }
-    state.turningOff = true
-    try {
-        // BP30: cancel any open power-on window so a deliberate off -> on fires a fresh sequence,
-        // and clear the fanSpeed dedup slot so a low -> off -> low re-establish write within the
-        // 2s window is not suppressed (matches the release's failure-path-clear theme, RULE50).
-        clearPowerOnWindow()
-        clearDuplicateWrite("fanSpeed")
-        def resp = hubBypass("setSwitch", [powerSwitch: 0, switchIdx: 0], "setSwitch(powerSwitch=0)")
-        if (httpOk(resp)) {
-            state.lastSwitchSet = "off"
-            device.sendEvent(name:"switch", value:"off")
-            // BP6: clear the active FanControl/SwitchLevel mirrors on the off edge so the dashboard
-            // fan/dimmer tiles read off/0 immediately (not the retained level) ahead of the next poll.
-            // Centralized here so EVERY off entry point is covered: direct off(), setLevel(0),
-            // setSpeed("off"), and toggle().
-            device.sendEvent(name:"speed", value:"off")
-            device.sendEvent(name:"level", value: 0)
-            logInfo "Power off"
-        }
-        else { reportWriteError("Power off failed", [method:"setSwitch"]) }
-    } finally {
-        state.remove('turningOff')
-    }
-}
-
-def toggle(){
-    logDebug "toggle()"
-    String current = state.lastSwitchSet ?: device.currentValue("switch")
-    current == "on" ? off() : on()
-}
-
-// ---------- Mode ----------
-// VeSyncAirBaseV2 set_mode: {workMode: mode} via setPurifierMode.
-// workMode wire values: 'auto', 'sleep', 'manual' (PurifierModes constants).
-// CRITICAL: manual mode is established via setLevel (fan speed), NOT setPurifierMode.
-// Sending setPurifierMode {workMode:'manual'} returns inner code -1 on this class.
-// Per pyvesync VeSyncAirBaseV2.set_mode(): when mode==MANUAL, delegates to set_fan_speed(1).
-// This driver mirrors that: setMode("manual") calls setFanSpeed(1) instead.
-// BP24: SHOULD-ON — asking an off device to change mode auto-turns it on (matches speed/level
-//   setters; pyvesync VeSyncAirBaseV2.set_mode has no power gate and sets device ON on success).
-//   ensureSwitchOn() runs AFTER validation so invalid input cannot wake an off device. The outer
-//   ensureSwitchOn() here is the load-bearing auto-on guard for BOTH paths (manual and mode); the
-//   manual path's later setFanSpeed call also calls ensureSwitchOn, but by then the device is
-//   already on so that inner call is a no-op — it is not what powers the device on.
-def setMode(mode){
-    logDebug "setMode(${mode})"
-    if (!requireNonEmptyEnum(mode, "setMode")) return
-    String m = (mode as String).trim().toLowerCase()
-    if (!(m in ["auto","sleep","manual"])) { logError "Invalid mode: ${m} -- must be: auto, sleep, manual"; recordError("Invalid mode: ${m}", [method:"setPurifierMode"]); return }
-    ensureSwitchOn()
-    // BP30 Layer 3 (A1): dedup BEFORE the manual delegation so the "mode" slot reflects the NEW
-    // effective mode even when manual delegates to setFanSpeed — otherwise auto->manual->auto within
-    // the window would falsely suppress the 3rd write (slot stale at "auto"). The turningOn/
-    // powerOnPending guard keeps an in-flight power-on's establishment write from being suppressed.
-    if (!state.turningOn && !state.powerOnPending && isDuplicateWrite("mode", m)) {
-        logDebug "setMode: identical mode write within dedup window (storm duplicate); skipping"
-        return false
-    }
-    if (m == "manual") {
-        // Manual established by setting fan speed (same as pyvesync VeSyncAirBaseV2.set_mode(MANUAL)).
-        // A1-delegation: the "mode" slot is already recorded; if the delegated setFanSpeed FAILS,
-        // clear it so a same-value setMode("manual") retry is not falsely suppressed.
-        // B1 fail-safe: the delegated setter's false can mean a genuine failure OR its own dedup-suppress; clearing the outer slot on either is harmless (inner write stays deduped -> no extra cloud write).
-        if (!setFanSpeed(state.lastFanSpeed ?: 1)) clearDuplicateWrite("mode")
-        return
-    }
-    def resp = hubBypass("setPurifierMode", [workMode: m], "setPurifierMode(${m})")
-    if (httpOk(resp)) {
-        state.mode = m
-        device.sendEvent(name:"mode", value: m)
-        logInfo "Mode: ${m}"
-    } else {
-        clearDuplicateWrite("mode")   // B1: failed write must not suppress an immediate retry
-        reportWriteError("Mode write failed: ${m}", [method:"setPurifierMode"])
-    }
-}
-
-// ---------- Fan speed ----------
-// VeSyncAirBaseV2 set_fan_speed: setLevel {levelIdx:0, manualSpeedLevel:N, levelType:'wind'}
-// Range: 1-3 (device_map.py fan_levels=[1,2,3]).
-// Setting a fan speed implicitly sets mode to manual.
-def setFanSpeed(speed){
-    logDebug "setFanSpeed(${speed})"
-    // BP18: null-guard — Rule Machine blank slots pass null; silent coercion to speed 1 is wrong.
-    if (!requireNotNull(speed, "setFanSpeed")) return
-    Integer spd = safeIntArg(speed, 1, 1, 3)
-    // BP24-B: auto-on from off-state. on() re-entrance guard (state.turningOn) prevents recursion
-    // when setMode("manual") delegates here and on() calls setFanSpeed internally.
-    ensureSwitchOn()
-    // BP30 Layer 3: drop an identical fanSpeed write issued within the storm dedup window. An
-    // out-of-window re-request always fires, so a drifted cloud state stays correctable from
-    // Hubitat (see isDuplicateWrite). The turningOn/powerOnPending guard keeps an in-flight
-    // power-on's establishment write from being suppressed. Layers 1+2 are the primary storm fix.
-    if (!state.turningOn && !state.powerOnPending && isDuplicateWrite("fanSpeed", spd)) {
-        logDebug "setFanSpeed: identical fanSpeed write within dedup window (storm duplicate); skipping"
-        return false
-    }
-    def resp = hubBypass("setLevel", [levelIdx: 0, manualSpeedLevel: spd, levelType: "wind"], "setLevel(wind,${spd})")
-    boolean ok = httpOk(resp)
-    if (ok) {
-        state.lastFanSpeed = spd
-        state.mode = "manual"
-        device.sendEvent(name:"fanSpeed", value: spd)
-        device.sendEvent(name:"mode",     value: "manual")
-        // Optimistic update of the standard FanControl/SwitchLevel attrs so dashboard/voice tiles
-        // reflect the command immediately (not only after the next parent poll). Uses the SAME
-        // fan-level -> speed/level mapping as applyStatus, so there is no flip on reconcile. Covers
-        // every fan-level write path: setFanSpeed, setSpeed(low/medium/high), and setLevel.
-        device.sendEvent(name:"speed", value: speedNameFor(spd))
-        device.sendEvent(name:"level", value: speedToLevel(spd))
-        logInfo "Fan speed: ${spd}, mode: manual"
-    } else {
-        clearDuplicateWrite("fanSpeed")   // B1: failed write must not suppress an immediate retry
-        reportWriteError("Fan speed write failed: ${spd}", [method:"setLevel"])
-    }
-    return ok   // A1-delegation: setMode("manual") observes this to clear its "mode" slot on failure
-}
-
-// ---------- FanControl: cycleSpeed ----------
-// Standard Hubitat FanControl command (required alongside setSpeed; without it a dashboard/RM
-// cycleSpeed throws MissingMethodException). Advances the manual fan level 1 -> 2 -> 3 -> 1 and
-// routes through the SINGLE shared setFanSpeed cloud-write path, so the optimistic speed/level
-// emit + BP30 dedup come for free. null/0 last speed -> 1.
-// BP24-A: SHOULD-ON — FanControl convention; cycling speed on an off device turns it on first.
-// The explicit ensureSwitchOn() matches the sibling cycleSpeed convention (Vital/Fan libs);
-// setFanSpeed also calls it, but by then the device is already on so that inner call is a no-op.
-def cycleSpeed(){
-    logDebug "cycleSpeed()"
-    ensureSwitchOn()
-    Integer cur = (state.lastFanSpeed ?: 0) as Integer
-    Integer next = (cur >= 3) ? 1 : (cur + 1)
-    setFanSpeed(next)
-}
-
-// ---------- FanControl: setSpeed (enum) ----------
-// Standard Hubitat FanControl command. Resolves the enum to Sprout Air's 3 manual speed levels
-// (low/medium/high -> 1/2/3) and routes through the SINGLE shared setFanSpeed cloud-write path,
-// which owns the "fanSpeed" BP30 dedup slot + failure-clear. No NEW dedup slot is introduced here,
-// so RULE49/RULE50 stay satisfied and a storm of identical setSpeed calls coalesces via setFanSpeed.
-// off/on -> off()/on(); sleep/auto delegate to setMode (workMode values, not fan-speed levels per
-// pyvesync device_map.py — Sprout Air has no turbo mode).
-// BP24: an invalid value is rejected BEFORE any auto-on/delegation (validate-before-on) — so a
-// malformed speed never wakes an off device or drifts to a real speed.
-def setSpeed(speed){
-    logDebug "setSpeed(${speed})"
-    if (!requireNonEmptyEnum(speed, "setSpeed")) return
-    String s = (speed as String).trim().toLowerCase()
-    // SUCCESS-GATED paths: low/medium/high route through setFanSpeed (emits speed+level in its
-    // `if (ok)` branch); off routes through off() (emits speed:"off"+level:0 in its httpOk branch).
-    // A failed cloud write on those paths never reports a state the device isn't in.
-    // UNCONDITIONAL paths (deferred to v2.11, task #10): on/sleep/auto emit their optimistic `speed`
-    // right after delegating. on() is the COMMON auto-on path (ensureSwitchOn()->on()), so emitting a
-    // speed inside on()'s httpOk branch would fire a spurious intermediate speed on every off->fan
-    // auto-on; and setMode() (sleep/auto) returns no reliable success boolean. Clean gating for all
-    // three needs an on()/setMode() success-bool refactor that intersects the BP30 storm/dedup guards.
-    // (V2 Air deliberately reports speed:"sleep" for sleep mode — "sleep" is a supportedFanSpeeds
-    // value — diverging from Vital's speed:"on" convention.)
-    switch (s) {
-        case "off":    off();            return   // off() emits speed:"off"+level:0 in its httpOk branch (success-gated)
-        case "on":     on();             device.sendEvent(name:"speed", value: state.lastFanSpeed ? speedNameFor(state.lastFanSpeed) : "on"); return   // unconditional (deferred — on() is the common auto-on path)
-        case "low":    setFanSpeed(1);   return
-        case "medium": setFanSpeed(2);   return
-        case "high":   setFanSpeed(3);   return
-        case "sleep":  setMode("sleep"); device.sendEvent(name:"speed", value:"sleep"); return   // unconditional (deferred — setMode has no success bool); "sleep" divergence noted above
-        case "auto":   setMode("auto");  device.sendEvent(name:"speed", value:"auto");  return   // unconditional (deferred — setMode has no success bool)
-        default:
-            logWarn "setSpeed: invalid speed '${s}' -- must be one of: off, low, medium, high, sleep, auto, on; ignoring"
-            return
-    }
-}
-
-// ---------- SwitchLevel: setLevel ----------
-// Standard Hubitat SwitchLevel command. Maps 0-100 to Sprout Air's 3 fan-speed bands and routes
-// through the SINGLE shared setFanSpeed cloud-write path (no new dedup slot — see setSpeed).
-// BP28: parseLevelOrNull distinguishes an explicit 0 (-> off) from non-numeric garbage (-> ignore,
-// device unchanged). setLevel(N>0) auto-ons via setFanSpeed's ensureSwitchOn (BP23 SwitchLevel convention).
-def setLevel(val){
-    logDebug "setLevel(${val})"
-    Integer pct = parseLevelOrNull(val)
-    if (pct == null) { logWarn "setLevel: ignoring non-numeric value '${val}'"; return }
-    pct = Math.max(0, Math.min(100, pct))
-    if (pct == 0) { off(); return }
-    Integer lvl = (pct <= 33) ? 1 : (pct <= 66 ? 2 : 3)
-    // No pre-emit of `level` here: setFanSpeed emits speed + level (at the band ceiling) in its
-    // success branch, so `level` updates only on a CONFIRMED write and settles directly on the
-    // banded value — no 50->66 visible flip, and no level reported when the cloud write fails.
-    setFanSpeed(lvl)
-}
-
-// 2-arg SwitchLevel overload (BP1) — VeSync has no hardware fade; the duration arg is ignored.
-def setLevel(val, duration){ setLevel(val) }
-
-// FanControl/SwitchLevel display helpers — map the 1-3 fan level to the standard `speed` enum
-// name and a representative 0-100 `level` band (band ceilings, so setLevel(33/66/100) round-trip).
-private String speedNameFor(lvl){
-    switch (lvl as Integer) { case 1: return "low"; case 2: return "medium"; case 3: return "high"; default: return "low" }
-}
-private Integer speedToLevel(lvl){
-    switch (lvl as Integer) { case 1: return 33; case 2: return 66; case 3: return 100; default: return 33 }
-}
-
-// ---------- Display ----------
-// VeSyncAirBaseV2 toggle_display: {screenSwitch: int}
-// BP24: NO-ON — configures a device preference; powering on is not implied.
-def setDisplay(onOff){
-    logDebug "setDisplay(${onOff})"
-    if (!requireNonEmptyEnum(onOff, "setDisplay")) return
-    // BP25: normalize to lowercase, then derive a canonical on/off string from the truthy test.
-    // sendEvent always emits "on" or "off" — never the raw input ("true", "1", "yes").
-    // The C3 gate compares canonical vs canonical so truthy-variant input cannot defeat it.
-    String v = (onOff as String).trim().toLowerCase()
-    String canon = canonOnOff(v)
-    // C3 state-change gate: suppress redundant cloud calls when value already matches attribute.
-    if (device.currentValue("displayOn") == canon) return
-    Integer sw = (canon == "on") ? 1 : 0
-    def resp = hubBypass("setDisplay", [screenSwitch: sw], "setDisplay(${canon})")
-    if (httpOk(resp)) {
-        device.sendEvent(name:"displayOn", value: canon)
-        logInfo "Display: ${canon}"
-    } else {
-        // BP29: device-off => one WARN (expected); any other failure => logError + record.
-        reportWriteFailure("Display write failed", resp, [method:"setDisplay"])
-    }
-}
-
-// ---------- Child lock ----------
-// VeSyncAirBaseV2 toggle_child_lock: {childLockSwitch: int}
-// BP24: NO-ON — configures a device preference; powering on is not implied.
-def setChildLock(onOff){
-    logDebug "setChildLock(${onOff})"
-    if (!requireNonEmptyEnum(onOff, "setChildLock")) return
-    // BP25: normalize to lowercase, then derive canonical on/off for sendEvent and C3 gate.
-    String v = (onOff as String).trim().toLowerCase()
-    String canon = canonOnOff(v)
-    // C3 state-change gate: suppress redundant cloud calls when value already matches attribute.
-    if (device.currentValue("childLock") == canon) return
-    Integer sw = (canon == "on") ? 1 : 0
-    def resp = hubBypass("setChildLock", [childLockSwitch: sw], "setChildLock(${canon})")
-    if (httpOk(resp)) {
-        device.sendEvent(name:"childLock", value: canon)
-        logInfo "Child lock: ${canon}"
-    } else {
-        reportWriteFailure("Child lock write failed", resp, [method:"setChildLock"])
-    }
-}
+// ---------- Host hook: valid modes ----------
+// Sprout Air has no turbo mode. The order drives both the setMode membership check and the
+// invalid-mode error message (LevoitV2Air.setMode joins this list).
+def getValidModes(){ ["auto","sleep","manual"] }
 
 // ---------- Nightlight ----------
 // VeSyncAirBypass set_nightlight_mode: setNightLight {night_light: 'on'/'off'/'dim'}
@@ -475,34 +198,6 @@ def setNightlightMode(nlMode){
     } else {
         reportWriteFailure("Nightlight write failed: ${m}", resp, [method:"setNightLight"])
     }
-}
-
-// ---------- Refresh ----------
-def refresh(){ update() }
-
-// ---------- Update / status ----------
-def update(){
-    logDebug "update() self-fetch"
-    def resp = hubBypass("getPurifierStatus", [:], "update")
-    if (httpOk(resp)) {
-        def status = resp?.data
-        if (!status?.result) { logError "No status returned from getPurifierStatus"; recordError("No status returned from getPurifierStatus", [method:"update"]) }
-        else applyStatus(status)
-    }
-}
-
-// 1-arg parent callback
-def update(status){
-    logDebug "update() from parent (1-arg)"
-    applyStatus(status)
-    return true
-}
-
-// 2-arg parent callback -- REQUIRED (BP#1); parent always calls with two args
-def update(status, nightLight){
-    logDebug "update() from parent (2-arg, nightLight ignored -- Sprout Air has no external night-light child)"
-    applyStatus(status)
-    return true
 }
 
 // ---------- applyStatus ----------

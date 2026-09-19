@@ -10,6 +10,7 @@ Produces bundles/levoit_libraries.zip with the layout Hubitat expects:
   level99.LevoitVitalPurifier.groovy    <- renamed copy of LevoitVitalPurifierLib.groovy
   level99.LevoitHumidifier.groovy       <- renamed copy of LevoitHumidifierLib.groovy
   level99.LevoitFan.groovy              <- renamed copy of LevoitFanLib.groovy
+  level99.LevoitV2Air.groovy            <- renamed copy of LevoitV2AirLib.groovy
   install.txt                           <- bundle install manifest
   update.txt                            <- bundle update manifest (same content)
 
@@ -72,6 +73,10 @@ LIBS = [
     {
         "source": DRIVERS_DIR / "LevoitFanLib.groovy",
         "dest":   f"{NAMESPACE}.LevoitFan.groovy",
+    },
+    {
+        "source": DRIVERS_DIR / "LevoitV2AirLib.groovy",
+        "dest":   f"{NAMESPACE}.LevoitV2Air.groovy",
     },
 ]
 

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **EverestAir and Sprout Air no longer report a fan speed the device never reached when a "sleep", "auto", or "on" command fails.** Setting the fan-speed control to sleep, auto, or on optimistically updated the speed tile before the command was confirmed, so a failed cloud write left the dashboard (and any Rule Machine "if speed is …" rule) showing a speed the device never actually took. Those tiles now update only after the underlying mode/power-on write succeeds, matching the low/medium/high/off paths which already behaved this way.
+
 ## [2.10] - 2026-07-16
 
 ### Added
