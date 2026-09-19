@@ -364,25 +364,30 @@ import groovy.transform.Field
 // composite and the GENERIC fallback) to its [driverName, importUrl]. The registry +
 // addOrUpdateChild() collapse ~18 copy-pasted branches into one data-driven dispatch.
 // Values are the exact driver name + raw-source URL each branch previously inlined.
+// Single source of truth for every "plain" single-child dtype: driver name, install URL, and
+// poll method. One row drives BOTH device creation (addOrUpdateChild) AND poll routing
+// (deviceMethodFor) so the two can never disagree when a new device is added. The 200S (-nl
+// companion) and GENERIC (fall-through) dtypes remain explicit exceptions in both methods.
+// Element order: [driverName, importUrl, pollMethod].
 @Field static final Map DTYPE_REGISTRY = [
-    "300S"       : ["Levoit Core300S Air Purifier",              "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitCore300S.groovy"],
-    "400S"       : ["Levoit Core400S Air Purifier",              "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitCore400S.groovy"],
-    "600S"       : ["Levoit Core600S Air Purifier",              "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitCore600S.groovy"],
-    "V200S"      : ["Levoit Vital 200S Air Purifier",            "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitVital200S.groovy"],
-    "V601S"      : ["Levoit Superior 6000S Humidifier",          "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitSuperior6000S.groovy"],
-    "V100S"      : ["Levoit Vital 100S Air Purifier",            "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitVital100S.groovy"],
-    "A601S"      : ["Levoit Classic 300S Humidifier",            "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitClassic300S.groovy"],
-    "O451S"      : ["Levoit OasisMist 450S Humidifier",          "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitOasisMist450S.groovy"],
-    "A602S"      : ["Levoit LV600S Humidifier",                  "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitLV600S.groovy"],
-    "D301S"      : ["Levoit Dual 200S Humidifier",               "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitDual200S.groovy"],
-    "C200S"      : ["Levoit Classic 200S Humidifier",            "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitClassic200S.groovy"],
-    "A603S"      : ["Levoit LV600S Hub Connect Humidifier",      "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitLV600SHubConnect.groovy"],
-    "OM1000S"    : ["Levoit OasisMist 1000S Humidifier",         "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitOasisMist1000S.groovy"],
-    "B381S"      : ["Levoit Sprout Humidifier",                  "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitSproutHumidifier.groovy"],
-    "B851S"      : ["Levoit Sprout Air Purifier",                "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitSproutAir.groovy"],
-    "EL551S"     : ["Levoit EverestAir Air Purifier",            "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitEverestAir.groovy"],
-    "TOWERFAN"   : ["Levoit Tower Fan",                          "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitTowerFan.groovy"],
-    "PEDESTALFAN": ["Levoit Pedestal Fan",                       "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitPedestalFan.groovy"]
+    "300S"       : ["Levoit Core300S Air Purifier",              "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitCore300S.groovy",            "getPurifierStatus"],
+    "400S"       : ["Levoit Core400S Air Purifier",              "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitCore400S.groovy",            "getPurifierStatus"],
+    "600S"       : ["Levoit Core600S Air Purifier",              "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitCore600S.groovy",            "getPurifierStatus"],
+    "V200S"      : ["Levoit Vital 200S Air Purifier",            "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitVital200S.groovy",           "getPurifierStatus"],
+    "V601S"      : ["Levoit Superior 6000S Humidifier",          "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitSuperior6000S.groovy",       "getHumidifierStatus"],
+    "V100S"      : ["Levoit Vital 100S Air Purifier",            "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitVital100S.groovy",           "getPurifierStatus"],
+    "A601S"      : ["Levoit Classic 300S Humidifier",            "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitClassic300S.groovy",         "getHumidifierStatus"],
+    "O451S"      : ["Levoit OasisMist 450S Humidifier",          "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitOasisMist450S.groovy",       "getHumidifierStatus"],
+    "A602S"      : ["Levoit LV600S Humidifier",                  "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitLV600S.groovy",             "getHumidifierStatus"],
+    "D301S"      : ["Levoit Dual 200S Humidifier",               "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitDual200S.groovy",           "getHumidifierStatus"],
+    "C200S"      : ["Levoit Classic 200S Humidifier",            "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitClassic200S.groovy",         "getHumidifierStatus"],
+    "A603S"      : ["Levoit LV600S Hub Connect Humidifier",      "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitLV600SHubConnect.groovy",    "getHumidifierStatus"],
+    "OM1000S"    : ["Levoit OasisMist 1000S Humidifier",         "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitOasisMist1000S.groovy",      "getHumidifierStatus"],
+    "B381S"      : ["Levoit Sprout Humidifier",                  "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitSproutHumidifier.groovy",    "getHumidifierStatus"],
+    "B851S"      : ["Levoit Sprout Air Purifier",                "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitSproutAir.groovy",           "getPurifierStatus"],
+    "EL551S"     : ["Levoit EverestAir Air Purifier",            "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitEverestAir.groovy",          "getPurifierStatus"],
+    "TOWERFAN"   : ["Levoit Tower Fan",                          "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitTowerFan.groovy",            "getTowerFanStatus"],
+    "PEDESTALFAN": ["Levoit Pedestal Fan",                       "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitPedestalFan.groovy",         "getFanStatus"]
 ]
 
 // Regional routing is binary: US → smartapi.vesync.com, EU → smartapi.vesync.eu
@@ -391,7 +396,7 @@ import groovy.transform.Field
 // Poll-method routing is handled by deviceMethodFor(child) below.
 // TYPENAME_TO_METHOD and DEFAULT_POLL_METHOD were removed in v2.3:
 // substring matching on typeName was fragile and untestable. Routing is now dtype-based
-// via deviceType() + the dtype→method switch in deviceMethodFor().
+// via deviceType() + the poll-method column in DTYPE_REGISTRY (read by deviceMethodFor()).
 
 metadata {
     definition(
@@ -1663,16 +1668,12 @@ def Boolean updateDevices()
 private String deviceMethodFor(child) {
     String rawCode = child?.getDataValue("deviceType") ?: ""
     String dtype = rawCode ? deviceType(rawCode) : "GENERIC"
-    switch (dtype) {
-        case "TOWERFAN":    return "getTowerFanStatus"
-        case "PEDESTALFAN": return "getFanStatus"
-        case "V601S": case "A601S": case "O451S": case "A602S":
-        case "D301S": case "C200S": case "A603S": case "OM1000S": case "B381S":
-            return "getHumidifierStatus"
-        case "EL551S": case "B851S": case "200S": case "300S":
-        case "400S": case "600S": case "V200S": case "V100S":
-            return "getPurifierStatus"
-    }
+    // 200S is a registry exception (its -nl Light companion makes it special in addOrUpdateChild),
+    // but it polls as a purifier like the rest of the Core line.
+    if (dtype == "200S") return "getPurifierStatus"
+    // Every plain single-child dtype carries its poll method in DTYPE_REGISTRY[dtype][2] — one row
+    // drives both creation and polling, so a new device can't be added to one and forgotten in the other.
+    if (DTYPE_REGISTRY.containsKey(dtype)) return DTYPE_REGISTRY[dtype][2]
     // BP17 fallback: rawCode was empty or mapped to GENERIC (stale/unknown deviceType dataValue).
     // Infer the correct method from the child's driver typeName — avoids 1/min log-error bursts
     // when state.deviceList configModule drifts after a VeSync-side firmware update.

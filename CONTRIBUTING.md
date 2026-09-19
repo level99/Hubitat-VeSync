@@ -145,10 +145,10 @@ This is the most common substantive contribution. The flow is:
    - Fan → `LevoitTowerFan.groovy` (single-axis oscillation) or `LevoitPedestalFan.groovy` (2-axis with range)
 5. **Replace metadata, commands, and field parsing.** Preserve the load-bearing patterns (see "Conventions enforced..." section): the 3-signature `update()` pattern, the diagnostic raw-response log line, the pref-seed insertion, the envelope-peel loop on V2 drivers.
 6. **Update the parent driver** (`Drivers/Levoit/VeSyncIntegration.groovy`):
-   - `deviceType()` switch — recognize the new model code(s) and return the family label
-   - `getDevices()` `addChildDevice` branch — instantiate the new child driver
+   - `deviceType()` switch — recognize the new model code(s) and return the family label (the dtype token)
+   - `DTYPE_REGISTRY` — add **one** row: `"<DTYPE>" : ["<Driver name>", "<raw GitHub URL>", "<getXxxStatus poll method>"]`. This single row drives BOTH child creation (`addOrUpdateChild`) AND poll routing (`deviceMethodFor`), so the two can't drift apart. That's the whole parent change for a normal single-child device — no per-device `addChildDevice` branch or separate routing edit any more. (Devices with a second child — like the Core 200S `-nl` night-light companion — stay explicit special cases in `updateDevices()`; the `GENERIC` fall-through is also explicit. Everything else goes through the registry.)
    - `isLevoitClimateDevice()` whitelist — add the prefix or literal name (lint rule 22 enforces parity with `deviceType()`)
-   - `updateDevices()` method routing — pick the right `getXxxStatus` API method per family if you're adding a new family (existing families auto-route)
+   - Only if the device needs a genuinely NEW API family (a `getXxxStatus` method that doesn't exist yet): add that method, then put its name in the registry row's poll-method column. Existing families (purifier / humidifier / tower-fan / pedestal-fan) just reuse their existing `getXxxStatus` in the row.
 7. **Update `tests/lint_config.yaml`** — add the new driver's filename + `definition(name: ...)` value to `frozen_driver_names` (lint rule 19; protects against future driver-name changes that would orphan user installs — Bug Pattern #9).
 8. **Update `levoitManifest.json`** — add a new `drivers` array entry with a fresh UUID v4 (any UUID generator works), the driver's `name` matching `definition(name: ...)`, namespace `NiklasGustafsson` (preserved from upstream), and the GitHub raw URL for the location.
 9. **Update `Drivers/Levoit/readme.md`** — add a new driver entry to the manual-install table and a per-device events table (lint rule 21 enforces drivers↔README sync).
