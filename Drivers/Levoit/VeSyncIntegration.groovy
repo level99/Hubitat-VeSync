@@ -359,6 +359,32 @@ import groovy.transform.Field
 @Field static final int    MAX_CROSS_REGION_RETRIES  = 2
 @Field static final int    CROSS_REGION_ERROR_CODE   = -11260022
 
+// Device-discovery registry: maps each "plain" dtype (every family whose add-or-update
+// branch in getDevices() is the standard body — i.e. all except the 200S night-light
+// composite and the GENERIC fallback) to its [driverName, importUrl]. The registry +
+// addOrUpdateChild() collapse ~18 copy-pasted branches into one data-driven dispatch.
+// Values are the exact driver name + raw-source URL each branch previously inlined.
+@Field static final Map DTYPE_REGISTRY = [
+    "300S"       : ["Levoit Core300S Air Purifier",              "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitCore300S.groovy"],
+    "400S"       : ["Levoit Core400S Air Purifier",              "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitCore400S.groovy"],
+    "600S"       : ["Levoit Core600S Air Purifier",              "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitCore600S.groovy"],
+    "V200S"      : ["Levoit Vital 200S Air Purifier",            "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitVital200S.groovy"],
+    "V601S"      : ["Levoit Superior 6000S Humidifier",          "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitSuperior6000S.groovy"],
+    "V100S"      : ["Levoit Vital 100S Air Purifier",            "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitVital100S.groovy"],
+    "A601S"      : ["Levoit Classic 300S Humidifier",            "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitClassic300S.groovy"],
+    "O451S"      : ["Levoit OasisMist 450S Humidifier",          "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitOasisMist450S.groovy"],
+    "A602S"      : ["Levoit LV600S Humidifier",                  "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitLV600S.groovy"],
+    "D301S"      : ["Levoit Dual 200S Humidifier",               "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitDual200S.groovy"],
+    "C200S"      : ["Levoit Classic 200S Humidifier",            "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitClassic200S.groovy"],
+    "A603S"      : ["Levoit LV600S Hub Connect Humidifier",      "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitLV600SHubConnect.groovy"],
+    "OM1000S"    : ["Levoit OasisMist 1000S Humidifier",         "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitOasisMist1000S.groovy"],
+    "B381S"      : ["Levoit Sprout Humidifier",                  "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitSproutHumidifier.groovy"],
+    "B851S"      : ["Levoit Sprout Air Purifier",                "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitSproutAir.groovy"],
+    "EL551S"     : ["Levoit EverestAir Air Purifier",            "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitEverestAir.groovy"],
+    "TOWERFAN"   : ["Levoit Tower Fan",                          "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitTowerFan.groovy"],
+    "PEDESTALFAN": ["Levoit Pedestal Fan",                       "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitPedestalFan.groovy"]
+]
+
 // Regional routing is binary: US → smartapi.vesync.com, EU → smartapi.vesync.eu
 // (per pyvesync const.py). Implemented in v2.2 via deviceRegion preference + getApiHost() helper.
 
@@ -2030,607 +2056,13 @@ Boolean getDevices() {
                             equip2.updateDataValue("deviceType", device.deviceType);
                         }
 
-                        if (equip1 == null) {
-                            logDebug "Adding ${device.deviceName}"
-                            warnIfGenericMigration(device.cid, "Levoit Core200S Air Purifier")
-                            equip1 = safeAddChildDevice("Levoit Core200S Air Purifier", device.cid,
-                                [name: device.deviceName, label: device.deviceName, isComponent: false],
-                                "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitCore200S.groovy")
-                            if (equip1 == null) continue
-                            // Defensive validation: confirm the device is queryable (guards against DNI-purge phantom)
-                            def verify1 = getChildDevice(device.cid)
-                            if (verify1 == null) {
-                                logError "addChildDevice for ${device.deviceName} (${device.cid}) appeared to succeed but the device is not queryable. This usually means the DNI was recently deleted and Hubitat's purge has not completed. Try forceReinitialize again in a minute."
-                                continue
-                            }
-                            equip1 = verify1
-                            equip1.updateDataValue("configModule", device.configModule);
-                            equip1.updateDataValue("cid", device.cid);
-                            equip1.updateDataValue("uuid", device.uuid);
-                            equip1.updateDataValue("deviceType", device.deviceType);
-                            logInfo "Added child device: ${device.deviceName} (Levoit Core200S Air Purifier)"
-                        }
-                        else {
-                            logDebug "Updating ${device.deviceName} / " + dtype;
-                            equip1.name = device.deviceName;
-                            equip1.label = device.deviceName;
-                            // BP19: refresh load-bearing data values so BP17 Resync actually heals stale configModule
-                            equip1.updateDataValue("configModule", device.configModule);
-                            equip1.updateDataValue("cid", device.cid);
-                            equip1.updateDataValue("uuid", device.uuid);
-                            // backfill for v2.1 -> v2.2 upgrades — child gates on state.deviceType
-                            equip1.updateDataValue("deviceType", device.deviceType);
-                        }
+                        addOrUpdateChild(dtype, "Levoit Core200S Air Purifier",
+                            "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitCore200S.groovy",
+                            device, equip1)
                     }
-                    else if (dtype == "300S") {
-                        if (equip1 == null) {
-                            logDebug "Adding ${device.deviceName}"
-                            warnIfGenericMigration(device.cid, "Levoit Core300S Air Purifier")
-                            equip1 = safeAddChildDevice("Levoit Core300S Air Purifier", device.cid,
-                                [name: device.deviceName, label: device.deviceName, isComponent: false],
-                                "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitCore300S.groovy")
-                            if (equip1 == null) continue
-                            def verify1 = getChildDevice(device.cid)
-                            if (verify1 == null) {
-                                logError "addChildDevice for ${device.deviceName} (${device.cid}) appeared to succeed but the device is not queryable. This usually means the DNI was recently deleted and Hubitat's purge has not completed. Try forceReinitialize again in a minute."
-                                continue
-                            }
-                            equip1 = verify1
-                            equip1.updateDataValue("configModule", device.configModule);
-                            equip1.updateDataValue("cid", device.cid);
-                            equip1.updateDataValue("uuid", device.uuid);
-                            equip1.updateDataValue("deviceType", device.deviceType);
-                            logInfo "Added child device: ${device.deviceName} (Levoit Core300S Air Purifier)"
-                        }
-                        else {
-                            logDebug "Updating ${device.deviceName} / " + dtype;
-                            equip1.name = device.deviceName;
-                            equip1.label = device.deviceName;
-                            // BP19: refresh load-bearing data values so BP17 Resync actually heals stale configModule
-                            equip1.updateDataValue("configModule", device.configModule);
-                            equip1.updateDataValue("cid", device.cid);
-                            equip1.updateDataValue("uuid", device.uuid);
-                            // backfill for v2.1 -> v2.2 upgrades — child gates on state.deviceType
-                            equip1.updateDataValue("deviceType", device.deviceType);
-                        }
-                    }
-                    else if (dtype == "400S") {
-                        if (equip1 == null) {
-                            logDebug "Adding ${device.deviceName}"
-                            warnIfGenericMigration(device.cid, "Levoit Core400S Air Purifier")
-                            equip1 = safeAddChildDevice("Levoit Core400S Air Purifier", device.cid,
-                                [name: device.deviceName, label: device.deviceName, isComponent: false],
-                                "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitCore400S.groovy")
-                            if (equip1 == null) continue
-                            def verify1 = getChildDevice(device.cid)
-                            if (verify1 == null) {
-                                logError "addChildDevice for ${device.deviceName} (${device.cid}) appeared to succeed but the device is not queryable. This usually means the DNI was recently deleted and Hubitat's purge has not completed. Try forceReinitialize again in a minute."
-                                continue
-                            }
-                            equip1 = verify1
-                            equip1.updateDataValue("configModule", device.configModule);
-                            equip1.updateDataValue("cid", device.cid);
-                            equip1.updateDataValue("uuid", device.uuid);
-                            equip1.updateDataValue("deviceType", device.deviceType);
-                            logInfo "Added child device: ${device.deviceName} (Levoit Core400S Air Purifier)"
-                        }
-                        else {
-                            logDebug "Updating ${device.deviceName} / " + dtype;
-                            equip1.name = device.deviceName;
-                            equip1.label = device.deviceName;
-                            // BP19: refresh load-bearing data values so BP17 Resync actually heals stale configModule
-                            equip1.updateDataValue("configModule", device.configModule);
-                            equip1.updateDataValue("cid", device.cid);
-                            equip1.updateDataValue("uuid", device.uuid);
-                            // backfill for v2.1 -> v2.2 upgrades — child gates on state.deviceType
-                            equip1.updateDataValue("deviceType", device.deviceType);
-                        }
-                    }
-                    else if (dtype == "600S") {
-                        if (equip1 == null) {
-                            logDebug "Adding ${device.deviceName}"
-                            warnIfGenericMigration(device.cid, "Levoit Core600S Air Purifier")
-                            equip1 = safeAddChildDevice("Levoit Core600S Air Purifier", device.cid,
-                                [name: device.deviceName, label: device.deviceName, isComponent: false],
-                                "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitCore600S.groovy")
-                            if (equip1 == null) continue
-                            def verify1 = getChildDevice(device.cid)
-                            if (verify1 == null) {
-                                logError "addChildDevice for ${device.deviceName} (${device.cid}) appeared to succeed but the device is not queryable. This usually means the DNI was recently deleted and Hubitat's purge has not completed. Try forceReinitialize again in a minute."
-                                continue
-                            }
-                            equip1 = verify1
-                            equip1.updateDataValue("configModule", device.configModule);
-                            equip1.updateDataValue("cid", device.cid);
-                            equip1.updateDataValue("uuid", device.uuid);
-                            equip1.updateDataValue("deviceType", device.deviceType);
-                            logInfo "Added child device: ${device.deviceName} (Levoit Core600S Air Purifier)"
-                        }
-                        else {
-                            logDebug "Updating ${device.deviceName} / " + dtype;
-                            equip1.name = device.deviceName;
-                            equip1.label = device.deviceName;
-                            // BP19: refresh load-bearing data values so BP17 Resync actually heals stale configModule
-                            equip1.updateDataValue("configModule", device.configModule);
-                            equip1.updateDataValue("cid", device.cid);
-                            equip1.updateDataValue("uuid", device.uuid);
-                            // backfill for v2.1 -> v2.2 upgrades — child gates on state.deviceType
-                            equip1.updateDataValue("deviceType", device.deviceType);
-                        }
-                    }
-                    else if (dtype == "V200S") {
-                        if (equip1 == null) {
-                            logDebug "Adding ${device.deviceName}"
-                            warnIfGenericMigration(device.cid, "Levoit Vital 200S Air Purifier")
-                            equip1 = safeAddChildDevice("Levoit Vital 200S Air Purifier", device.cid,
-                                [name: device.deviceName, label: device.deviceName, isComponent: false],
-                                "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitVital200S.groovy")
-                            if (equip1 == null) continue
-                            def verify1 = getChildDevice(device.cid)
-                            if (verify1 == null) {
-                                logError "addChildDevice for ${device.deviceName} (${device.cid}) appeared to succeed but the device is not queryable. This usually means the DNI was recently deleted and Hubitat's purge has not completed. Try forceReinitialize again in a minute."
-                                continue
-                            }
-                            equip1 = verify1
-                            equip1.updateDataValue("configModule", device.configModule);
-                            equip1.updateDataValue("cid", device.cid);
-                            equip1.updateDataValue("uuid", device.uuid);
-                            equip1.updateDataValue("deviceType", device.deviceType);
-                            logInfo "Added child device: ${device.deviceName} (Levoit Vital 200S Air Purifier)"
-                        }
-                        else {
-                            logDebug "Updating ${device.deviceName} / " + dtype;
-                            equip1.name = device.deviceName;
-                            equip1.label = device.deviceName;
-                            // BP19: refresh load-bearing data values so BP17 Resync actually heals stale configModule
-                            equip1.updateDataValue("configModule", device.configModule);
-                            equip1.updateDataValue("cid", device.cid);
-                            equip1.updateDataValue("uuid", device.uuid);
-                            // backfill for v2.1 -> v2.2 upgrades — child gates on state.deviceType
-                            equip1.updateDataValue("deviceType", device.deviceType);
-                        }
-                    }
-                    else if (dtype == "V601S") {
-                        if (equip1 == null) {
-                            logDebug "Adding ${device.deviceName}"
-                            warnIfGenericMigration(device.cid, "Levoit Superior 6000S Humidifier")
-                            equip1 = safeAddChildDevice("Levoit Superior 6000S Humidifier", device.cid,
-                                [name: device.deviceName, label: device.deviceName, isComponent: false],
-                                "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitSuperior6000S.groovy")
-                            if (equip1 == null) continue
-                            def verify1 = getChildDevice(device.cid)
-                            if (verify1 == null) {
-                                logError "addChildDevice for ${device.deviceName} (${device.cid}) appeared to succeed but the device is not queryable. This usually means the DNI was recently deleted and Hubitat's purge has not completed. Try forceReinitialize again in a minute."
-                                continue
-                            }
-                            equip1 = verify1
-                            equip1.updateDataValue("configModule", device.configModule);
-                            equip1.updateDataValue("cid", device.cid);
-                            equip1.updateDataValue("uuid", device.uuid);
-                            equip1.updateDataValue("deviceType", device.deviceType);
-                            logInfo "Added child device: ${device.deviceName} (Levoit Superior 6000S Humidifier)"
-                        }
-                        else {
-                            logDebug "Updating ${device.deviceName} / " + dtype;
-                            equip1.name = device.deviceName;
-                            equip1.label = device.deviceName;
-                            // BP19: refresh load-bearing data values so BP17 Resync actually heals stale configModule
-                            equip1.updateDataValue("configModule", device.configModule);
-                            equip1.updateDataValue("cid", device.cid);
-                            equip1.updateDataValue("uuid", device.uuid);
-                            // backfill for v2.1 -> v2.2 upgrades — child gates on state.deviceType
-                            equip1.updateDataValue("deviceType", device.deviceType);
-                        }
-                    }
-                    else if (dtype == "V100S") {
-                        if (equip1 == null) {
-                            logDebug "Adding ${device.deviceName}"
-                            warnIfGenericMigration(device.cid, "Levoit Vital 100S Air Purifier")
-                            equip1 = safeAddChildDevice("Levoit Vital 100S Air Purifier", device.cid,
-                                [name: device.deviceName, label: device.deviceName, isComponent: false],
-                                "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitVital100S.groovy")
-                            if (equip1 == null) continue
-                            def verify1 = getChildDevice(device.cid)
-                            if (verify1 == null) {
-                                logError "addChildDevice for ${device.deviceName} (${device.cid}) appeared to succeed but the device is not queryable. This usually means the DNI was recently deleted and Hubitat's purge has not completed. Try forceReinitialize again in a minute."
-                                continue
-                            }
-                            equip1 = verify1
-                            equip1.updateDataValue("configModule", device.configModule);
-                            equip1.updateDataValue("cid", device.cid);
-                            equip1.updateDataValue("uuid", device.uuid);
-                            equip1.updateDataValue("deviceType", device.deviceType);
-                            logInfo "Added child device: ${device.deviceName} (Levoit Vital 100S Air Purifier)"
-                        }
-                        else {
-                            logDebug "Updating ${device.deviceName} / " + dtype;
-                            equip1.name = device.deviceName;
-                            equip1.label = device.deviceName;
-                            // BP19: refresh load-bearing data values so BP17 Resync actually heals stale configModule
-                            equip1.updateDataValue("configModule", device.configModule);
-                            equip1.updateDataValue("cid", device.cid);
-                            equip1.updateDataValue("uuid", device.uuid);
-                            // backfill for v2.1 -> v2.2 upgrades — child gates on state.deviceType
-                            equip1.updateDataValue("deviceType", device.deviceType);
-                        }
-                    }
-                    else if (dtype == "A601S") {
-                        if (equip1 == null) {
-                            logDebug "Adding ${device.deviceName}"
-                            warnIfGenericMigration(device.cid, "Levoit Classic 300S Humidifier")
-                            equip1 = safeAddChildDevice("Levoit Classic 300S Humidifier", device.cid,
-                                [name: device.deviceName, label: device.deviceName, isComponent: false],
-                                "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitClassic300S.groovy")
-                            if (equip1 == null) continue
-                            def verify1 = getChildDevice(device.cid)
-                            if (verify1 == null) {
-                                logError "addChildDevice for ${device.deviceName} (${device.cid}) appeared to succeed but the device is not queryable. This usually means the DNI was recently deleted and Hubitat's purge has not completed. Try forceReinitialize again in a minute."
-                                continue
-                            }
-                            equip1 = verify1
-                            equip1.updateDataValue("configModule", device.configModule);
-                            equip1.updateDataValue("cid", device.cid);
-                            equip1.updateDataValue("uuid", device.uuid);
-                            equip1.updateDataValue("deviceType", device.deviceType);
-                            logInfo "Added child device: ${device.deviceName} (Levoit Classic 300S Humidifier)"
-                        }
-                        else {
-                            logDebug "Updating ${device.deviceName} / " + dtype;
-                            equip1.name = device.deviceName;
-                            equip1.label = device.deviceName;
-                            // BP19: refresh load-bearing data values so BP17 Resync actually heals stale configModule
-                            equip1.updateDataValue("configModule", device.configModule);
-                            equip1.updateDataValue("cid", device.cid);
-                            equip1.updateDataValue("uuid", device.uuid);
-                            // backfill for v2.1 -> v2.2 upgrades — child gates on state.deviceType
-                            equip1.updateDataValue("deviceType", device.deviceType);
-                        }
-                    }
-                    else if (dtype == "O451S") {
-                        if (equip1 == null) {
-                            logDebug "Adding ${device.deviceName}"
-                            warnIfGenericMigration(device.cid, "Levoit OasisMist 450S Humidifier")
-                            equip1 = safeAddChildDevice("Levoit OasisMist 450S Humidifier", device.cid,
-                                [name: device.deviceName, label: device.deviceName, isComponent: false],
-                                "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitOasisMist450S.groovy")
-                            if (equip1 == null) continue
-                            def verify1 = getChildDevice(device.cid)
-                            if (verify1 == null) {
-                                logError "addChildDevice for ${device.deviceName} (${device.cid}) appeared to succeed but the device is not queryable. This usually means the DNI was recently deleted and Hubitat's purge has not completed. Try forceReinitialize again in a minute."
-                                continue
-                            }
-                            equip1 = verify1
-                            equip1.updateDataValue("configModule", device.configModule);
-                            equip1.updateDataValue("cid", device.cid);
-                            equip1.updateDataValue("uuid", device.uuid);
-                            equip1.updateDataValue("deviceType", device.deviceType);
-                            logInfo "Added child device: ${device.deviceName} (Levoit OasisMist 450S Humidifier)"
-                        }
-                        else {
-                            logDebug "Updating ${device.deviceName} / " + dtype;
-                            equip1.name = device.deviceName;
-                            equip1.label = device.deviceName;
-                            // BP19: refresh load-bearing data values so BP17 Resync actually heals stale configModule
-                            equip1.updateDataValue("configModule", device.configModule);
-                            equip1.updateDataValue("cid", device.cid);
-                            equip1.updateDataValue("uuid", device.uuid);
-                            // backfill for v2.1 -> v2.2 upgrades — child gates on state.deviceType
-                            equip1.updateDataValue("deviceType", device.deviceType);
-                        }
-                    }
-                    else if (dtype == "A602S") {
-                        if (equip1 == null) {
-                            logDebug "Adding ${device.deviceName}"
-                            warnIfGenericMigration(device.cid, "Levoit LV600S Humidifier")
-                            equip1 = safeAddChildDevice("Levoit LV600S Humidifier", device.cid,
-                                [name: device.deviceName, label: device.deviceName, isComponent: false],
-                                "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitLV600S.groovy")
-                            if (equip1 == null) continue
-                            def verify1 = getChildDevice(device.cid)
-                            if (verify1 == null) {
-                                logError "addChildDevice for ${device.deviceName} (${device.cid}) appeared to succeed but the device is not queryable. This usually means the DNI was recently deleted and Hubitat's purge has not completed. Try forceReinitialize again in a minute."
-                                continue
-                            }
-                            equip1 = verify1
-                            equip1.updateDataValue("configModule", device.configModule);
-                            equip1.updateDataValue("cid", device.cid);
-                            equip1.updateDataValue("uuid", device.uuid);
-                            equip1.updateDataValue("deviceType", device.deviceType);
-                            logInfo "Added child device: ${device.deviceName} (Levoit LV600S Humidifier)"
-                        }
-                        else {
-                            logDebug "Updating ${device.deviceName} / " + dtype;
-                            equip1.name = device.deviceName;
-                            equip1.label = device.deviceName;
-                            // BP19: refresh load-bearing data values so BP17 Resync actually heals stale configModule
-                            equip1.updateDataValue("configModule", device.configModule);
-                            equip1.updateDataValue("cid", device.cid);
-                            equip1.updateDataValue("uuid", device.uuid);
-                            // backfill for v2.1 -> v2.2 upgrades — child gates on state.deviceType
-                            equip1.updateDataValue("deviceType", device.deviceType);
-                        }
-                    }
-                    else if (dtype == "D301S") {
-                        if (equip1 == null) {
-                            logDebug "Adding ${device.deviceName}"
-                            warnIfGenericMigration(device.cid, "Levoit Dual 200S Humidifier")
-                            equip1 = safeAddChildDevice("Levoit Dual 200S Humidifier", device.cid,
-                                [name: device.deviceName, label: device.deviceName, isComponent: false],
-                                "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitDual200S.groovy")
-                            if (equip1 == null) continue
-                            def verify1 = getChildDevice(device.cid)
-                            if (verify1 == null) {
-                                logError "addChildDevice for ${device.deviceName} (${device.cid}) appeared to succeed but the device is not queryable. This usually means the DNI was recently deleted and Hubitat's purge has not completed. Try forceReinitialize again in a minute."
-                                continue
-                            }
-                            equip1 = verify1
-                            equip1.updateDataValue("configModule", device.configModule);
-                            equip1.updateDataValue("cid", device.cid);
-                            equip1.updateDataValue("uuid", device.uuid);
-                            equip1.updateDataValue("deviceType", device.deviceType);
-                            logInfo "Added child device: ${device.deviceName} (Levoit Dual 200S Humidifier)"
-                        }
-                        else {
-                            logDebug "Updating ${device.deviceName} / " + dtype;
-                            equip1.name = device.deviceName;
-                            equip1.label = device.deviceName;
-                            // BP19: refresh load-bearing data values so BP17 Resync actually heals stale configModule
-                            equip1.updateDataValue("configModule", device.configModule);
-                            equip1.updateDataValue("cid", device.cid);
-                            equip1.updateDataValue("uuid", device.uuid);
-                            // backfill for v2.1 -> v2.2 upgrades — child gates on state.deviceType
-                            equip1.updateDataValue("deviceType", device.deviceType);
-                        }
-                    }
-                    else if (dtype == "C200S") {
-                        if (equip1 == null) {
-                            logDebug "Adding ${device.deviceName}"
-                            warnIfGenericMigration(device.cid, "Levoit Classic 200S Humidifier")
-                            equip1 = safeAddChildDevice("Levoit Classic 200S Humidifier", device.cid,
-                                [name: device.deviceName, label: device.deviceName, isComponent: false],
-                                "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitClassic200S.groovy")
-                            if (equip1 == null) continue
-                            def verify1 = getChildDevice(device.cid)
-                            if (verify1 == null) {
-                                logError "addChildDevice for ${device.deviceName} (${device.cid}) appeared to succeed but the device is not queryable. This usually means the DNI was recently deleted and Hubitat's purge has not completed. Try forceReinitialize again in a minute."
-                                continue
-                            }
-                            equip1 = verify1
-                            equip1.updateDataValue("configModule", device.configModule);
-                            equip1.updateDataValue("cid", device.cid);
-                            equip1.updateDataValue("uuid", device.uuid);
-                            equip1.updateDataValue("deviceType", device.deviceType);
-                            logInfo "Added child device: ${device.deviceName} (Levoit Classic 200S Humidifier)"
-                        }
-                        else {
-                            logDebug "Updating ${device.deviceName} / " + dtype;
-                            equip1.name = device.deviceName;
-                            equip1.label = device.deviceName;
-                            // BP19: refresh load-bearing data values so BP17 Resync actually heals stale configModule
-                            equip1.updateDataValue("configModule", device.configModule);
-                            equip1.updateDataValue("cid", device.cid);
-                            equip1.updateDataValue("uuid", device.uuid);
-                            equip1.updateDataValue("deviceType", device.deviceType);
-                        }
-                    }
-                    else if (dtype == "A603S") {
-                        if (equip1 == null) {
-                            logDebug "Adding ${device.deviceName}"
-                            warnIfGenericMigration(device.cid, "Levoit LV600S Hub Connect Humidifier")
-                            equip1 = safeAddChildDevice("Levoit LV600S Hub Connect Humidifier", device.cid,
-                                [name: device.deviceName, label: device.deviceName, isComponent: false],
-                                "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitLV600SHubConnect.groovy")
-                            if (equip1 == null) continue
-                            def verify1 = getChildDevice(device.cid)
-                            if (verify1 == null) {
-                                logError "addChildDevice for ${device.deviceName} (${device.cid}) appeared to succeed but the device is not queryable. This usually means the DNI was recently deleted and Hubitat's purge has not completed. Try forceReinitialize again in a minute."
-                                continue
-                            }
-                            equip1 = verify1
-                            equip1.updateDataValue("configModule", device.configModule);
-                            equip1.updateDataValue("cid", device.cid);
-                            equip1.updateDataValue("uuid", device.uuid);
-                            equip1.updateDataValue("deviceType", device.deviceType);
-                            logInfo "Added child device: ${device.deviceName} (Levoit LV600S Hub Connect Humidifier)"
-                        }
-                        else {
-                            logDebug "Updating ${device.deviceName} / " + dtype;
-                            equip1.name = device.deviceName;
-                            equip1.label = device.deviceName;
-                            // BP19: refresh load-bearing data values so BP17 Resync actually heals stale configModule
-                            equip1.updateDataValue("configModule", device.configModule);
-                            equip1.updateDataValue("cid", device.cid);
-                            equip1.updateDataValue("uuid", device.uuid);
-                            equip1.updateDataValue("deviceType", device.deviceType);
-                        }
-                    }
-                    else if (dtype == "OM1000S") {
-                        if (equip1 == null) {
-                            logDebug "Adding ${device.deviceName}"
-                            warnIfGenericMigration(device.cid, "Levoit OasisMist 1000S Humidifier")
-                            equip1 = safeAddChildDevice("Levoit OasisMist 1000S Humidifier", device.cid,
-                                [name: device.deviceName, label: device.deviceName, isComponent: false],
-                                "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitOasisMist1000S.groovy")
-                            if (equip1 == null) continue
-                            def verify1 = getChildDevice(device.cid)
-                            if (verify1 == null) {
-                                logError "addChildDevice for ${device.deviceName} (${device.cid}) appeared to succeed but the device is not queryable. This usually means the DNI was recently deleted and Hubitat's purge has not completed. Try forceReinitialize again in a minute."
-                                continue
-                            }
-                            equip1 = verify1
-                            equip1.updateDataValue("configModule", device.configModule);
-                            equip1.updateDataValue("cid", device.cid);
-                            equip1.updateDataValue("uuid", device.uuid);
-                            equip1.updateDataValue("deviceType", device.deviceType);
-                            logInfo "Added child device: ${device.deviceName} (Levoit OasisMist 1000S Humidifier)"
-                        }
-                        else {
-                            logDebug "Updating ${device.deviceName} / " + dtype;
-                            equip1.name = device.deviceName;
-                            equip1.label = device.deviceName;
-                            // BP19: refresh load-bearing data values so BP17 Resync actually heals stale configModule
-                            equip1.updateDataValue("configModule", device.configModule);
-                            equip1.updateDataValue("cid", device.cid);
-                            equip1.updateDataValue("uuid", device.uuid);
-                            equip1.updateDataValue("deviceType", device.deviceType);
-                        }
-                    }
-                    else if (dtype == "B381S") {
-                        if (equip1 == null) {
-                            logDebug "Adding ${device.deviceName}"
-                            warnIfGenericMigration(device.cid, "Levoit Sprout Humidifier")
-                            equip1 = safeAddChildDevice("Levoit Sprout Humidifier", device.cid,
-                                [name: device.deviceName, label: device.deviceName, isComponent: false],
-                                "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitSproutHumidifier.groovy")
-                            if (equip1 == null) continue
-                            def verify1 = getChildDevice(device.cid)
-                            if (verify1 == null) {
-                                logError "addChildDevice for ${device.deviceName} (${device.cid}) appeared to succeed but the device is not queryable. This usually means the DNI was recently deleted and Hubitat's purge has not completed. Try forceReinitialize again in a minute."
-                                continue
-                            }
-                            equip1 = verify1
-                            equip1.updateDataValue("configModule", device.configModule);
-                            equip1.updateDataValue("cid", device.cid);
-                            equip1.updateDataValue("uuid", device.uuid);
-                            equip1.updateDataValue("deviceType", device.deviceType);
-                            logInfo "Added child device: ${device.deviceName} (Levoit Sprout Humidifier)"
-                        }
-                        else {
-                            logDebug "Updating ${device.deviceName} / " + dtype;
-                            equip1.name = device.deviceName;
-                            equip1.label = device.deviceName;
-                            // BP19: refresh load-bearing data values so BP17 Resync actually heals stale configModule
-                            equip1.updateDataValue("configModule", device.configModule);
-                            equip1.updateDataValue("cid", device.cid);
-                            equip1.updateDataValue("uuid", device.uuid);
-                            equip1.updateDataValue("deviceType", device.deviceType);
-                        }
-                    }
-                    else if (dtype == "B851S") {
-                        if (equip1 == null) {
-                            logDebug "Adding ${device.deviceName}"
-                            warnIfGenericMigration(device.cid, "Levoit Sprout Air Purifier")
-                            equip1 = safeAddChildDevice("Levoit Sprout Air Purifier", device.cid,
-                                [name: device.deviceName, label: device.deviceName, isComponent: false],
-                                "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitSproutAir.groovy")
-                            if (equip1 == null) continue
-                            def verify1 = getChildDevice(device.cid)
-                            if (verify1 == null) {
-                                logError "addChildDevice for ${device.deviceName} (${device.cid}) appeared to succeed but the device is not queryable. This usually means the DNI was recently deleted and Hubitat's purge has not completed. Try forceReinitialize again in a minute."
-                                continue
-                            }
-                            equip1 = verify1
-                            equip1.updateDataValue("configModule", device.configModule);
-                            equip1.updateDataValue("cid", device.cid);
-                            equip1.updateDataValue("uuid", device.uuid);
-                            equip1.updateDataValue("deviceType", device.deviceType);
-                            logInfo "Added child device: ${device.deviceName} (Levoit Sprout Air Purifier)"
-                        }
-                        else {
-                            logDebug "Updating ${device.deviceName} / " + dtype;
-                            equip1.name = device.deviceName;
-                            equip1.label = device.deviceName;
-                            // BP19: refresh load-bearing data values so BP17 Resync actually heals stale configModule
-                            equip1.updateDataValue("configModule", device.configModule);
-                            equip1.updateDataValue("cid", device.cid);
-                            equip1.updateDataValue("uuid", device.uuid);
-                            equip1.updateDataValue("deviceType", device.deviceType);
-                        }
-                    }
-                    else if (dtype == "EL551S") {
-                        if (equip1 == null) {
-                            logDebug "Adding ${device.deviceName}"
-                            warnIfGenericMigration(device.cid, "Levoit EverestAir Air Purifier")
-                            equip1 = safeAddChildDevice("Levoit EverestAir Air Purifier", device.cid,
-                                [name: device.deviceName, label: device.deviceName, isComponent: false],
-                                "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitEverestAir.groovy")
-                            if (equip1 == null) continue
-                            def verify1 = getChildDevice(device.cid)
-                            if (verify1 == null) {
-                                logError "addChildDevice for ${device.deviceName} (${device.cid}) appeared to succeed but the device is not queryable. This usually means the DNI was recently deleted and Hubitat's purge has not completed. Try forceReinitialize again in a minute."
-                                continue
-                            }
-                            equip1 = verify1
-                            equip1.updateDataValue("configModule", device.configModule);
-                            equip1.updateDataValue("cid", device.cid);
-                            equip1.updateDataValue("uuid", device.uuid);
-                            equip1.updateDataValue("deviceType", device.deviceType);
-                            logInfo "Added child device: ${device.deviceName} (Levoit EverestAir Air Purifier)"
-                        }
-                        else {
-                            logDebug "Updating ${device.deviceName} / " + dtype;
-                            equip1.name = device.deviceName;
-                            equip1.label = device.deviceName;
-                            // BP19: refresh load-bearing data values so BP17 Resync actually heals stale configModule
-                            equip1.updateDataValue("configModule", device.configModule);
-                            equip1.updateDataValue("cid", device.cid);
-                            equip1.updateDataValue("uuid", device.uuid);
-                            equip1.updateDataValue("deviceType", device.deviceType);
-                        }
-                    }
-                    else if (dtype == "TOWERFAN") {
-                        if (equip1 == null) {
-                            logDebug "Adding ${device.deviceName}"
-                            warnIfGenericMigration(device.cid, "Levoit Tower Fan")
-                            equip1 = safeAddChildDevice("Levoit Tower Fan", device.cid,
-                                [name: device.deviceName, label: device.deviceName, isComponent: false],
-                                "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitTowerFan.groovy")
-                            if (equip1 == null) continue
-                            def verify1 = getChildDevice(device.cid)
-                            if (verify1 == null) {
-                                logError "addChildDevice for ${device.deviceName} (${device.cid}) appeared to succeed but the device is not queryable. This usually means the DNI was recently deleted and Hubitat's purge has not completed. Try forceReinitialize again in a minute."
-                                continue
-                            }
-                            equip1 = verify1
-                            equip1.updateDataValue("configModule", device.configModule);
-                            equip1.updateDataValue("cid", device.cid);
-                            equip1.updateDataValue("uuid", device.uuid);
-                            equip1.updateDataValue("deviceType", device.deviceType);
-                            logInfo "Added child device: ${device.deviceName} (Levoit Tower Fan)"
-                        }
-                        else {
-                            logDebug "Updating ${device.deviceName} / " + dtype;
-                            equip1.name = device.deviceName;
-                            equip1.label = device.deviceName;
-                            // BP19: refresh load-bearing data values so BP17 Resync actually heals stale configModule
-                            equip1.updateDataValue("configModule", device.configModule);
-                            equip1.updateDataValue("cid", device.cid);
-                            equip1.updateDataValue("uuid", device.uuid);
-                            // backfill for v2.1 -> v2.2 upgrades — child gates on state.deviceType
-                            equip1.updateDataValue("deviceType", device.deviceType);
-                        }
-                    }
-                    else if (dtype == "PEDESTALFAN") {
-                        if (equip1 == null) {
-                            logDebug "Adding ${device.deviceName}"
-                            warnIfGenericMigration(device.cid, "Levoit Pedestal Fan")
-                            equip1 = safeAddChildDevice("Levoit Pedestal Fan", device.cid,
-                                [name: device.deviceName, label: device.deviceName, isComponent: false],
-                                "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/LevoitPedestalFan.groovy")
-                            if (equip1 == null) continue
-                            def verify1 = getChildDevice(device.cid)
-                            if (verify1 == null) {
-                                logError "addChildDevice for ${device.deviceName} (${device.cid}) appeared to succeed but the device is not queryable. This usually means the DNI was recently deleted and Hubitat's purge has not completed. Try forceReinitialize again in a minute."
-                                continue
-                            }
-                            equip1 = verify1
-                            equip1.updateDataValue("configModule", device.configModule);
-                            equip1.updateDataValue("cid", device.cid);
-                            equip1.updateDataValue("uuid", device.uuid);
-                            equip1.updateDataValue("deviceType", device.deviceType);
-                            logInfo "Added child device: ${device.deviceName} (Levoit Pedestal Fan)"
-                        }
-                        else {
-                            logDebug "Updating ${device.deviceName} / " + dtype;
-                            equip1.name = device.deviceName;
-                            equip1.label = device.deviceName;
-                            // BP19: refresh load-bearing data values so BP17 Resync actually heals stale configModule
-                            equip1.updateDataValue("configModule", device.configModule);
-                            equip1.updateDataValue("cid", device.cid);
-                            equip1.updateDataValue("uuid", device.uuid);
-                            // backfill for v2.1 -> v2.2 upgrades — child gates on state.deviceType
-                            equip1.updateDataValue("deviceType", device.deviceType);
-                        }
+                    else if (DTYPE_REGISTRY.containsKey(dtype)) {
+                        def (dn, url) = DTYPE_REGISTRY[dtype]
+                        addOrUpdateChild(dtype, dn, url, device, equip1)
                     }
                     else if (dtype == "GENERIC") {
                         if (isLevoitClimateDevice(device.deviceType)) {
@@ -3156,6 +2588,45 @@ private safeAddChildDevice(String driverName, String dni, Map opts, String insta
             }
         }
         return null
+    }
+}
+
+// Standard add-or-update body shared by every "plain" dtype in the DTYPE_REGISTRY.
+// Extracted verbatim from the (formerly ~18 copy-pasted) per-dtype branches in
+// getDevices(); the only prior per-branch variation was the driver name (3 sites)
+// and the import URL (1 site), now passed as arguments. The two branch-ending
+// `continue` statements became `return` — behaviorally identical here because the
+// call site is the last statement in the loop iteration.
+private void addOrUpdateChild(dtype, driverName, importUrl, device, equip1) {
+    if (equip1 == null) {
+        logDebug "Adding ${device.deviceName}"
+        warnIfGenericMigration(device.cid, driverName)
+        equip1 = safeAddChildDevice(driverName, device.cid,
+            [name: device.deviceName, label: device.deviceName, isComponent: false],
+            importUrl)
+        if (equip1 == null) return
+        def verify1 = getChildDevice(device.cid)
+        if (verify1 == null) {
+            logError "addChildDevice for ${device.deviceName} (${device.cid}) appeared to succeed but the device is not queryable. This usually means the DNI was recently deleted and Hubitat's purge has not completed. Try forceReinitialize again in a minute."
+            return
+        }
+        equip1 = verify1
+        equip1.updateDataValue("configModule", device.configModule);
+        equip1.updateDataValue("cid", device.cid);
+        equip1.updateDataValue("uuid", device.uuid);
+        equip1.updateDataValue("deviceType", device.deviceType);
+        logInfo "Added child device: ${device.deviceName} (${driverName})"
+    }
+    else {
+        logDebug "Updating ${device.deviceName} / " + dtype;
+        equip1.name = device.deviceName;
+        equip1.label = device.deviceName;
+        // BP19: refresh load-bearing data values so BP17 Resync actually heals stale configModule
+        equip1.updateDataValue("configModule", device.configModule);
+        equip1.updateDataValue("cid", device.cid);
+        equip1.updateDataValue("uuid", device.uuid);
+        // backfill for v2.1 -> v2.2 upgrades — child gates on state.deviceType
+        equip1.updateDataValue("deviceType", device.deviceType);
     }
 }
 
