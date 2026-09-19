@@ -27,7 +27,7 @@
  *  Reference:  pyvesync VeSyncHumid200300S + LUH-O451S-WUS.yaml fixture
  *              device_map.py line ~700 -- HumidifierMap entry confirms dev_types
  *              https://github.com/webdjoe/pyvesync
- *              pyvesync PR #502 (RGB nightlight -- OPEN/CHANGES_REQUESTED, stalled 2026-01)
+ *              pyvesync RGBNightlightColor (PR #502, merged upstream; color math verified 2026-09-19)
  *
  *  CROSS-CHECK [pyvesync device_map.py line ~700 / ST+HB cross-check finding #11]:
  *    Decision: all 5 model codes (LUH-O451S-WUS, LUH-O451S-WUSR, LUH-O451S-WEU,
@@ -78,9 +78,10 @@
 #include level99.LevoitHumidifier
 
 // CROSS-CHECK [pyvesync PR #502 / RGB nightlight for LUH-O451S-WEU]:
-//   Status: PR #502 is OPEN/CHANGES_REQUESTED, stalled since 2026-01. Upstream pyvesync
-//     has not merged it. User explicitly decided to ship RGB support in v2.2 despite
-//     upstream instability ("preview" -- pending live-hardware validation).
+//   Status: the RGB nightlight color math (pyvesync RGBNightlightColor, PR #502) is now
+//     MERGED upstream; the color math here was reconciled against the merged
+//     colors.py and verified matching on 2026-09-19. Still ships as "preview" pending
+//     live-hardware validation of the WEU setLightStatus payload on a real device.
 //   Model scope: Only LUH-O451S-WEU has RGB nightlight hardware. All other model codes
 //     (WUS, WUSR, O601S-WUS, O601S-KUS) have no RGB hardware. All RGB code gated at
 //     runtime on state.deviceType == "LUH-O451S-WEU" (set by parent routing in Task 6).
@@ -97,14 +98,12 @@
 //   180-second stale-data gate: after each RGB write, state.rgbNightlightSetTime is set
 //     to now(). applyStatus suppresses RGB attribute updates within 180s of last write
 //     to prevent stale poll data overwriting a just-sent command.
-//   colorSliderLocation gradient source: pyvesync PR #502 _RGB_NIGHTLIGHT_GRADIENT.
-//     8 anchor points extracted from PR diff (2026-01). Colors listed in order
-//     (location=0 to location=100, evenly spaced at ~14.3 units):
-//       0: (252,50,0) Red         14: (255,171,2) Orange
-//       29: (181,255,0) YellowGreen  43: (2,255,120) Green
-//       57: (3,200,254) Cyan       71: (0,40,255) Blue
-//       86: (220,0,255) Purple     100: (254,0,60) Pink
-//     (locations: 0, 100/7, 200/7, 300/7, 400/7, 500/7, 600/7, 100 = ~0,14,29,43,57,71,86,100)
+//   colorSliderLocation gradient source: pyvesync RGBNightlightColor.GRADIENT (PR #502,
+//     merged upstream; verified 2026-09-19). 8 anchor colors, in order; positions are
+//     DERIVED as i*(100/7) (~0,14,29,43,57,71,86,100), not stored per-anchor. The slider
+//     value is the nearest point projected along the polyline (interpolates between anchors):
+//       (252,50,0) Red        (255,171,2) Orange    (181,255,0) YellowGreen  (2,255,120) Green
+//       (3,200,254) Cyan      (0,40,255) Blue        (220,0,255) Purple       (254,0,60) Pink
 //   Source: https://github.com/webdjoe/pyvesync/pull/502
 //   Refutation: EU community user reports incorrect color rendering, wrong brightness,
 //     or device rejecting setLightStatus payload --> update per their captured response.
@@ -127,7 +126,7 @@ metadata {
         name: "Levoit OasisMist 450S Humidifier",
         namespace: "NiklasGustafsson",
         author: "Dan Cox (community fork)",
-        description: "[PREVIEW v2.2] Levoit OasisMist 450S/600S US+EU (LUH-O451S-WUS/-WUSR/-WEU, LUH-O601S-WUS/-KUS) — mist 1-9, warm mist 0-3, target humidity 40-80%, auto/sleep/manual modes, auto-stop, display; LUH-O451S-WEU (EU) adds RGB nightlight (ColorControl); canonical pyvesync payloads; RGB based on pyvesync PR #502 (preview)",
+        description: "[PREVIEW v2.2] Levoit OasisMist 450S/600S US+EU (LUH-O451S-WUS/-WUSR/-WEU, LUH-O601S-WUS/-KUS) — mist 1-9, warm mist 0-3, target humidity 40-80%, auto/sleep/manual modes, auto-stop, display; LUH-O451S-WEU (EU) adds RGB nightlight (ColorControl); canonical pyvesync payloads; RGB based on pyvesync's merged RGBNightlightColor logic",
         version: "2.10",
         documentationLink: "https://github.com/level99/Hubitat-VeSync")
     {
@@ -526,7 +525,8 @@ def setSaturation(saturation){
 
 // rgbToHsv: convert (r, g, b) [0-255] to (h, s, v) [0.0-1.0].
 // Pure function -- no side effects.
-// Mirrors Python colorsys.rgb_to_hsv semantics used in pyvesync PR #502.
+// Mirrors Python colorsys.rgb_to_hsv semantics used in pyvesync RGBNightlightColor
+// (PR #502, merged upstream; verified 2026-09-19).
 static List<Double> rgbToHsv(int r, int g, int b){
     double rd = r / 255.0; double gd = g / 255.0; double bd = b / 255.0
     double maxC = [rd, gd, bd].max()
@@ -547,10 +547,12 @@ static List<Double> rgbToHsv(int r, int g, int b){
 
 // hsvToRgb: convert (h, s, v) [0.0-1.0] to (r, g, b) [0-255].
 // Pure function -- no side effects.
-// Mirrors Python colorsys.hsv_to_rgb semantics used in pyvesync PR #502.
+// Mirrors Python colorsys.hsv_to_rgb semantics used in pyvesync RGBNightlightColor
+// (PR #502, merged upstream; verified 2026-09-19). Channels are ROUNDED (round(x*255)),
+// matching the merged reference -- not truncated.
 static List<Integer> hsvToRgb(double h, double s, double v){
     if (s == 0.0) {
-        int c = (int)(v * 255)
+        int c = (int) Math.round(v * 255)
         return [c, c, c]
     }
     double i  = Math.floor(h * 6)
@@ -568,57 +570,77 @@ static List<Integer> hsvToRgb(double h, double s, double v){
         case 4: rd=t; gd=p; bd=v; break
         default: rd=v; gd=p; bd=q; break
     }
-    return [(int)(rd*255), (int)(gd*255), (int)(bd*255)]
+    return [(int) Math.round(rd*255), (int) Math.round(gd*255), (int) Math.round(bd*255)]
 }
 
 // applyBrightnessToRgb: apply brightness [40-100] to (r,g,b) via HSV V-channel adjustment.
 // Returns brightness-adjusted (r, g, b) [0-255].
 // Pure function. Algorithm: rgb -> HSV, set V=brightness/100, HSV -> rgb.
-// This mirrors pyvesync PR #502 _apply_brightness_to_rgb() using colorsys.
-// Brightness is clamped to [40,100] (device firmware floor of 40).
+// Mirrors pyvesync RGBNightlightColor.apply_brightness_to_rgb (PR #502, merged upstream;
+// verified 2026-09-19), including the guard-first max()==0 short-circuit.
+// Divergence (intentional): brightness is clamped to [40,100] (device firmware floor of 40);
+// the generic merged reference has no floor. Do NOT remove the clamp.
 static List<Integer> applyBrightnessToRgb(int r, int g, int b, int brightness){
+    if (Math.max(r, Math.max(g, b)) == 0) return [0, 0, 0]
     brightness = Math.max(40, Math.min(100, brightness))
     def (double h, double s, double v) = rgbToHsv(r, g, b)
     return hsvToRgb(h, s, brightness / 100.0)
 }
 
 // colorSliderLocation: derive colorSliderLocation (0-100) from RAW (pre-brightness) RGB.
-// Uses nearest-point Euclidean match against the 8-color gradient anchor table from
-// pyvesync PR #502 _RGB_NIGHTLIGHT_GRADIENT. These exact (r,g,b,location) values are
-// sourced from the PR diff (2026-01) and must be kept in sync if PR #502 is revised.
-// Pure function -- no driver state dependencies.
+// Projects the color onto the piecewise-linear 8-anchor gradient and returns the position
+// of the nearest point along that polyline -- i.e. it interpolates BETWEEN anchors rather
+// than snapping to the nearest anchor. Mirrors pyvesync RGBNightlightColor
+// (PR #502, merged upstream; verified 2026-09-19). Pure function -- no driver state deps.
 //
-// 8 anchor colors (source: pyvesync PR #502 _RGB_NIGHTLIGHT_GRADIENT):
-//   location  0: (252,  50,   0) -- Red
-//   location 14: (255, 171,   2) -- Orange
-//   location 29: (181, 255,   0) -- Yellow-Green
-//   location 43: (  2, 255, 120) -- Green
-//   location 57: (  3, 200, 254) -- Cyan
-//   location 71: (  0,  40, 255) -- Blue
-//   location 86: (220,   0, 255) -- Purple
-//   location 100: (254,  0,  60) -- Pink
+// 8 gradient anchors (colors only; positions are DERIVED as i*(100/7), not stored):
+//   i=0 (252,  50,   0) Red        i=1 (255, 171,   2) Orange
+//   i=2 (181, 255,   0) Yellow-Grn i=3 (  2, 255, 120) Green
+//   i=4 (  3, 200, 254) Cyan       i=5 (  0,  40, 255) Blue
+//   i=6 (220,   0, 255) Purple     i=7 (254,   0,  60) Pink
+// The 7 segments span positions 0..100 evenly (segmentSize = 100/7 ~= 14.29); an exact
+// anchor i maps to round(i*100/7) => 0,14,29,43,57,71,86,100.
 static int colorSliderLocation(int r, int g, int b){
-    // [red, green, blue, location] for each gradient anchor
     final List<List<Integer>> gradient = [
-        [252,  50,   0,   0],
-        [255, 171,   2,  14],
-        [181, 255,   0,  29],
-        [  2, 255, 120,  43],
-        [  3, 200, 254,  57],
-        [  0,  40, 255,  71],
-        [220,   0, 255,  86],
-        [254,   0,  60, 100]
+        [252,  50,   0],
+        [255, 171,   2],
+        [181, 255,   0],
+        [  2, 255, 120],
+        [  3, 200, 254],
+        [  0,  40, 255],
+        [220,   0, 255],
+        [254,   0,  60]
     ]
-    int bestLoc = 0
-    long bestDist = 0x7fffffffffffffffL  // Long.MAX_VALUE (safe literal -- avoids sandbox class lookup)
-    for (entry in gradient) {
-        long dr = (r - entry[0]).toLong()
-        long dg = (g - entry[1]).toLong()
-        long db = (b - entry[2]).toLong()
-        long dist = dr*dr + dg*dg + db*db
-        if (dist < bestDist) { bestDist = dist; bestLoc = entry[3] }
+    int numColors = gradient.size()                  // 8
+    double segmentSize = 100.0 / (numColors - 1)     // 100/7
+    double bestPosition = 0.0
+    // Seed above the max possible squared distance for 0-255 channels (3*255^2 ~= 195075).
+    // Plain double literal -- avoids a sandbox class lookup for Double.MAX_VALUE/POSITIVE_INFINITY.
+    double bestDistSq = 1.0e30
+    for (int i = 0; i < numColors - 1; i++) {        // 7 segments
+        List<Integer> a = gradient[i]
+        List<Integer> c = gradient[i + 1]
+        double dx = c[0] - a[0]
+        double dy = c[1] - a[1]
+        double dz = c[2] - a[2]
+        double segLenSq = dx*dx + dy*dy + dz*dz
+        double fraction
+        if (segLenSq == 0.0) {
+            fraction = 0.0
+        } else {
+            fraction = ((r - a[0])*dx + (g - a[1])*dy + (b - a[2])*dz) / segLenSq
+            fraction = Math.max(0.0, Math.min(1.0, fraction))
+        }
+        double cx = a[0] + dx*fraction
+        double cy = a[1] + dy*fraction
+        double cz = a[2] + dz*fraction
+        double distSq = (r - cx)*(r - cx) + (g - cy)*(g - cy) + (b - cz)*(b - cz)
+        if (distSq < bestDistSq) {
+            bestDistSq = distSq
+            bestPosition = i*segmentSize + fraction*segmentSize
+        }
     }
-    return bestLoc
+    return (int) Math.round(bestPosition)
 }
 
 // ---------- Nightlight probe (diagnostic, community data-gathering) ----------

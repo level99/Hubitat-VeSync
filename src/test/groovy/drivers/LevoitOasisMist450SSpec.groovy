@@ -1534,8 +1534,24 @@ class LevoitOasisMist450SSpec extends HubitatSpec {
         (b as Integer) == (b2 as Integer)
     }
 
+    @Unroll
+    def "applyBrightnessToRgb(0,0,0,#b) returns black -- guard-first short-circuit before the [40,100] floor"() {
+        // Regression guard for the PR #502 max()==0 short-circuit. It must fire BEFORE the
+        // [40,100] brightness clamp: without the guard, (0,0,0) with an s==0 (achromatic) HSV
+        // would return round((b_floored/100)*255) gray on every channel (e.g. ~[102,102,102]
+        // at the 40 floor), never black.
+        expect: "the max==0 guard returns pure black, NOT the gray the brightness-floor substitution would yield"
+        driver.applyBrightnessToRgb(0, 0, 0, b) == [0, 0, 0]
+
+        where:
+        b << [40, 70, 100]
+    }
+
     // -------------------------------------------------------------------------
-    // colorSliderLocation: nearest-point match assertions
+    // colorSliderLocation: nearest-point-on-polyline (segment projection) assertions.
+    // Mirrors pyvesync RGBNightlightColor.rgb_to_color_slider_location (PR #502, merged).
+    // Exact anchors map to round(i*100/7); off-anchor colors INTERPOLATE between anchors
+    // rather than snapping to the nearest anchor.
     // -------------------------------------------------------------------------
 
     @Unroll
@@ -1558,15 +1574,18 @@ class LevoitOasisMist450SSpec extends HubitatSpec {
         "Pink"         | 254 | 0   | 60  || 100
     }
 
-    def "colorSliderLocation for off-anchor pure blue (0,0,255) returns location nearest to Blue anchor"() {
-        // (0,0,255) -- pure blue. Nearest anchor is Blue (0,40,255) at location=71.
-        // Distance to Blue anchor: sqrt((0-0)^2 + (0-40)^2 + (255-255)^2) = 40
-        // Distance to Purple (220,0,255): sqrt(220^2) = 220 -- much further
+    def "colorSliderLocation for off-anchor pure blue (0,0,255) projects onto the Blue->Purple segment just past the Blue anchor"() {
+        // (0,0,255) -- pure blue. The nearest point on the gradient POLYLINE is a hair past
+        // the Blue anchor (0,40,255, position 71.43) along the Blue->Purple segment (fraction
+        // ~0.032), which drops the green error just below the plain-Blue-anchor distance.
+        // Projected position = 5*(100/7) + 0.032*(100/7) ~= 71.89 -> round 72.
+        // (A nearest-ANCHOR implementation would return the Blue anchor's 71; segment
+        // projection interpolates to 72.)
         when:
         int loc = driver.colorSliderLocation(0, 0, 255)
 
         then:
-        loc == 71
+        loc == 72
     }
 
     def "colorSliderLocation for off-anchor pure red (255,0,0) returns location nearest to Red anchor"() {
@@ -1587,6 +1606,26 @@ class LevoitOasisMist450SSpec extends HubitatSpec {
 
         then:
         loc >= 0 && loc <= 100
+    }
+
+    def "colorSliderLocation INTERPOLATES between two anchors (segment projection, NOT nearest-anchor snap)"() {
+        // Regression guard for the PR #502 segment-projection reconciliation.
+        // The exact midpoint of the Orange(255,171,2)->Yellow-Green(181,255,0) segment is
+        // (218, 213, 1). It lies ON that segment (distance 0), at fraction 0.5, so the
+        // projected position is 1.5*(100/7) = 21.4286 -> round 21 -- strictly between the
+        // Orange anchor (14) and the Yellow-Green anchor (29).
+        //
+        // A nearest-ANCHOR implementation would snap to an anchor endpoint: (218,213,1) is
+        // EQUIDISTANT from Orange and Yellow-Green (squared dist 3134 to each), and the old
+        // strict-less-than tie-break kept the first-encountered anchor -> 14. So this test
+        // goes RED (returns 14) if anyone reverts colorSliderLocation to nearest-anchor.
+        when:
+        int loc = driver.colorSliderLocation(218, 213, 1)
+
+        then: "interpolated to 21, strictly between the two flanking anchor positions"
+        loc == 21
+        loc > 14
+        loc < 29
     }
 
     // -------------------------------------------------------------------------

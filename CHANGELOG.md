@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **OasisMist 450S (EU RGB nightlight): the color-slider position now interpolates smoothly along the VeSync gradient instead of snapping to the nearest of 8 fixed points**, matching the VeSync app, so an in-between color lands where the app would put it. Also aligns the color math's rounding with the app (a sub-1-per-channel adjustment that's visually imperceptible). Non-EU 450S models are unaffected (no RGB nightlight hardware).
 - **EverestAir and Sprout Air no longer report a fan speed the device never reached when a "sleep", "auto", or "on" command fails.** Setting the fan-speed control to sleep, auto, or on optimistically updated the speed tile before the command was confirmed, so a failed cloud write left the dashboard (and any Rule Machine "if speed is …" rule) showing a speed the device never actually took. Those tiles now update only after the underlying mode/power-on write succeeds, matching the low/medium/high/off paths which already behaved this way.
 - **The Vital 100S/200S no longer show the fan running when a "sleep" command fails.** Setting the fan-speed control to sleep optimistically marked the device active before the sleep-mode change was confirmed, so a failed cloud write left the speed tile (and any Rule Machine speed condition) showing the device as on when it never entered sleep. The tile now updates only after the sleep-mode write succeeds, matching the low/medium/high paths.
 
