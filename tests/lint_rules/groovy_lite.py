@@ -79,6 +79,41 @@ def clean_source(raw_text):
     return no_blocks, cleaned_lines
 
 
+def find_matching_brace(text, open_pos):
+    """
+    Given ``open_pos`` at (or before) an opening ``{`` in ``text``, return the
+    index of its matching ``}`` via raw brace-balance counting, or -1 if there is
+    no ``{`` at/after ``open_pos`` or the brace is unterminated.
+
+    If ``open_pos`` is not itself on a ``{``, scans forward to the first ``{`` at
+    or after it. Raw count — does NOT skip braces inside strings or comments;
+    callers needing that must pre-clean the text. This is the single brace-balance
+    primitive the structural rules share (RULE-12: replacing a rule's private
+    walker with this must leave the lint corpus + fixtures byte-identical).
+    """
+    if open_pos < 0:
+        open_pos = 0
+    if open_pos >= len(text) or text[open_pos] != '{':
+        open_pos = text.find('{', open_pos)
+        if open_pos == -1:
+            return -1
+    depth = 0
+    for i in range(open_pos, len(text)):
+        ch = text[i]
+        if ch == '{':
+            depth += 1
+        elif ch == '}':
+            depth -= 1
+            if depth == 0:
+                return i
+    return -1
+
+
+def line_of(text, pos):
+    """Return the 1-based line number of character position ``pos`` in ``text``."""
+    return text.count('\n', 0, pos) + 1
+
+
 def find_method_bodies(text, method_name):
     """
     Find zero or more method bodies whose def signature matches method_name.
@@ -110,21 +145,11 @@ def find_method_bodies(text, method_name):
         if open_brace_pos == -1:
             continue
 
-        # Brace-balance scan
-        depth = 0
-        pos = open_brace_pos
+        # Brace-balance scan (shared primitive; falls back to the opening brace on
+        # an unterminated body, preserving the prior inline-loop behavior exactly).
         body_start = open_brace_pos
-        body_end = open_brace_pos
-        while pos < len(text):
-            ch = text[pos]
-            if ch == '{':
-                depth += 1
-            elif ch == '}':
-                depth -= 1
-                if depth == 0:
-                    body_end = pos
-                    break
-            pos += 1
+        close = find_matching_brace(text, open_brace_pos)
+        body_end = close if close != -1 else open_brace_pos
 
         body_text = text[body_start:body_end + 1]
         results.append((start_line + 1, body_text))
