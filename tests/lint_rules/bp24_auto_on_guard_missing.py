@@ -101,6 +101,7 @@ using the lib file's repo-relative path (e.g.
 import re
 from pathlib import Path
 from lint_rules._helpers import make_finding
+from lint_rules.groovy_lite import find_matching_brace, line_of
 
 
 DRIVER_DIR_FRAGMENT = "Drivers/Levoit/"
@@ -184,7 +185,8 @@ def _direct_delegate_bodies(caller_name: str, caller_body: str, source: str,
         brace = source.find('{', callee_match.end() - 1)
         if brace == -1:
             continue
-        end = _find_method_body_end(source, brace)
+        close = find_matching_brace(source, brace)
+        end = close + 1 if close != -1 else -1
         if end == -1:
             continue
         seen.add(callee_name)
@@ -261,29 +263,6 @@ def _delegation_reaches_unguarded_api(
     return False
 
 
-def _find_method_body_end(source: str, brace_start: int) -> int:
-    """
-    Walk forward from ``brace_start`` (the opening ``{`` of a method body)
-    counting brace depth and return the index immediately after the closing
-    ``}``.  Returns -1 if the body is unterminated.
-    """
-    depth = 0
-    for i in range(brace_start, len(source)):
-        c = source[i]
-        if c == '{':
-            depth += 1
-        elif c == '}':
-            depth -= 1
-            if depth == 0:
-                return i + 1
-    return -1
-
-
-def _line_of(source: str, pos: int) -> int:
-    """Return the 1-based line number of character position ``pos``."""
-    return source[:pos].count('\n') + 1
-
-
 def _strip_line_comments(text: str) -> str:
     """Remove full-line ``//`` comments (crude but sufficient for body scan)."""
     return re.sub(r'(?m)^\s*//.*$', '', text)
@@ -351,14 +330,15 @@ def check_rule32_auto_on_guard_missing(
 
         # Locate method body
         brace_start = m.end() - 1  # last char of match is '{'
-        body_end = _find_method_body_end(raw_text, brace_start)
+        close_pos = find_matching_brace(raw_text, brace_start)
+        body_end = close_pos + 1 if close_pos != -1 else -1  # position after the closing `}`
         if body_end == -1:
             continue  # malformed; skip
 
         body = raw_text[brace_start:body_end]
         body_clean = _strip_line_comments(body)
 
-        method_start_line = _line_of(raw_text, m.start())
+        method_start_line = line_of(raw_text, m.start())
 
         # Does the method make a direct API call?
         if not API_CALL_RE.search(body_clean):

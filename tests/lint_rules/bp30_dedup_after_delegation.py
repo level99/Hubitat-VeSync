@@ -32,6 +32,7 @@ comment describing the pre-fix shape does not trip it. Severity FAIL.
 import re
 
 from lint_rules._helpers import make_finding
+from lint_rules.groovy_lite import find_matching_brace
 
 
 DRIVER_DIR_FRAGMENT = "Drivers/Levoit/"
@@ -69,19 +70,6 @@ def _blank_strings(text: str) -> str:
     return ''.join(out)
 
 
-def _find_block_end(source: str, brace_start: int) -> int:
-    depth = 0
-    for i in range(brace_start, len(source)):
-        c = source[i]
-        if c == '{':
-            depth += 1
-        elif c == '}':
-            depth -= 1
-            if depth == 0:
-                return i + 1
-    return -1
-
-
 def check_rule49_dedup_after_delegation(path, raw_lines, cleaned_lines, raw_text, config, rel_base):
     """RULE49 (BP30 A1): FAIL a set* method whose isDuplicateWrite is preceded by a
     delegation-and-return to another setter."""
@@ -103,7 +91,8 @@ def check_rule49_dedup_after_delegation(path, raw_lines, cleaned_lines, raw_text
         brace = text.find('{', m.end() - 1)
         if brace == -1:
             continue
-        end = _find_block_end(text, brace)
+        close = find_matching_brace(text, brace)
+        end = close + 1 if close != -1 else -1
         if end == -1:
             continue
         body = text[brace:end]

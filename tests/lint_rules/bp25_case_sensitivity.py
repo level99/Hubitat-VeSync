@@ -111,6 +111,7 @@ Exemptions:
 import re
 from pathlib import Path
 from lint_rules._helpers import make_finding
+from lint_rules.groovy_lite import find_matching_brace, line_of
 
 
 DRIVER_DIR_FRAGMENT = "Drivers/Levoit/"
@@ -142,25 +143,6 @@ ON_OFF_COMPARE_RE = re.compile(r'\b(\w+)\s*==\s*"(?:on|off)"')
 
 # Detects a .toLowerCase() call on any expression (safe normalization present).
 TO_LOWER_RE = re.compile(r'\.toLowerCase\s*\(\s*\)')
-
-
-def _find_method_body_end(source: str, brace_start: int) -> int:
-    """Walk forward from brace_start counting brace depth; return index after closing }."""
-    depth = 0
-    for i in range(brace_start, len(source)):
-        c = source[i]
-        if c == '{':
-            depth += 1
-        elif c == '}':
-            depth -= 1
-            if depth == 0:
-                return i + 1
-    return -1
-
-
-def _line_of(source: str, pos: int) -> int:
-    """Return the 1-based line number of character position pos."""
-    return source[:pos].count('\n') + 1
 
 
 def _strip_line_comments(text: str) -> str:
@@ -222,7 +204,8 @@ def check_rule33_case_sensitivity(
         brace_start = raw_text.find('{', m.end() - 1)
         if brace_start == -1:
             continue
-        body_end = _find_method_body_end(raw_text, brace_start)
+        close_pos = find_matching_brace(raw_text, brace_start)
+        body_end = close_pos + 1 if close_pos != -1 else -1
         if body_end == -1:
             continue
 
@@ -261,7 +244,7 @@ def check_rule33_case_sensitivity(
             continue
 
         # BP25 site: raw parameter compared without prior toLowerCase().
-        compare_line = _line_of(raw_text, brace_start + compare_pos)
+        compare_line = line_of(raw_text, brace_start + compare_pos)
 
         findings.append(make_finding(
             severity='FAIL',
@@ -345,7 +328,8 @@ def check_rule33b_raw_normalized_sendevent(
         brace_start = raw_text.find('{', m.end() - 1)
         if brace_start == -1:
             continue
-        body_end = _find_method_body_end(raw_text, brace_start)
+        close_pos = find_matching_brace(raw_text, brace_start)
+        body_end = close_pos + 1 if close_pos != -1 else -1
         if body_end == -1:
             continue
 
@@ -416,7 +400,7 @@ def check_rule33b_raw_normalized_sendevent(
             continue
 
         # BP25 sub-check b: raw-normalized sendEvent without truthy-canon derivation.
-        se_line = _line_of(raw_text, brace_start + se_match.start())
+        se_line = line_of(raw_text, brace_start + se_match.start())
 
         findings.append(make_finding(
             severity='FAIL',

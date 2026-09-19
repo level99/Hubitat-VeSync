@@ -82,6 +82,7 @@ Exemptions:
 
 import re
 from lint_rules._helpers import make_finding
+from lint_rules.groovy_lite import find_matching_brace, line_of
 
 DRIVER_DIR_FRAGMENT = "Drivers/Levoit/"
 
@@ -173,23 +174,6 @@ GATING_IF_POS_RE = re.compile(
 )
 
 _IDENT_RE = re.compile(r'\b[a-zA-Z_]\w*\b')
-
-
-def _find_block_end(source: str, brace_start: int) -> int:
-    depth = 0
-    for i in range(brace_start, len(source)):
-        c = source[i]
-        if c == '{':
-            depth += 1
-        elif c == '}':
-            depth -= 1
-            if depth == 0:
-                return i + 1
-    return -1
-
-
-def _line_of(source: str, pos: int) -> int:
-    return source[:pos].count('\n') + 1
 
 
 # FIX #5 — slashy-vs-division disambiguation. A `/` begins a slashy STRING literal only
@@ -562,7 +546,8 @@ def _then_block_span(body_clean: str, opener_end: int):
     # Reject if a statement clearly separates the opener from this brace (e.g. another `{`
     # would not — but a `;`/emit before the brace means it's not this if's block). For the
     # shapes here the brace immediately follows; keep it simple.
-    end = _find_block_end(body_clean, brace)
+    close = find_matching_brace(body_clean, brace)
+    end = close + 1 if close != -1 else -1
     if end == -1:
         return None, None
     return brace, end
@@ -590,7 +575,8 @@ def _chain_blocks(body_clean: str, first_brace: int, first_end: int):
             # `else <single-statement>;` without braces — not handled (no driver shape uses it
             # for active emits); stop the chain walk.
             break
-        be = _find_block_end(body_clean, brace)
+        _close = find_matching_brace(body_clean, brace)
+        be = _close + 1 if _close != -1 else -1
         if be == -1:
             break
         blocks.append(('elseif' if is_elseif else 'else', brace, be))
@@ -676,7 +662,8 @@ def check_rule44_bp6_power_gate(
         brace_start = text_clean.find('{', hm.end() - 1)
         if brace_start == -1:
             continue
-        body_end = _find_block_end(text_clean, brace_start)
+        close_pos = find_matching_brace(text_clean, brace_start)
+        body_end = close_pos + 1 if close_pos != -1 else -1
         if body_end == -1:
             continue
 
@@ -720,7 +707,7 @@ def check_rule44_bp6_power_gate(
 
             # Ungated active-level emit -> BP6 finding.
             abs_pos = brace_start + emit_off
-            lineno = _line_of(text_clean, abs_pos)
+            lineno = line_of(text_clean, abs_pos)
             findings.append(make_finding(
                 severity='FAIL',
                 rule_id='RULE44_bp6_power_gate',
