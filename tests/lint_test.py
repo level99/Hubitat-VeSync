@@ -4250,6 +4250,40 @@ class TestRule50DedupClearOnFailure:
         findings = run_rule(TestRule50DedupClearOnFailure._rule, self.GOOD_NO_DEDUP, "LevoitEverestAir")
         assert not any(f['rule_id'] == 'RULE50_dedup_clear_on_failure' for f in findings), findings
 
+    # MUST-CATCH (post-extraction shape): the setter records via the shared stormDuplicate() gate but
+    # still forgets the failure-path clear. RULE50 must recognise stormDuplicate, not just isDuplicateWrite.
+    BAD_STORM_NO_CLEAR = textwrap.dedent("""\
+        def setNightLight(mode) {
+            String m = (mode as String).trim().toLowerCase()
+            if (stormDuplicate("nightLight", m, "setNightLight")) return false
+            def result = false
+            parent.sendBypassRequest(device, [data:[night_light:m], method:"setNightLight"]) { resp ->
+                if (checkHttpResponse("setNightLight", resp)) { result = true }
+            }
+            return result
+        }
+    """)
+
+    # MUST-NOT-CATCH: the stormDuplicate helper itself records via isDuplicateWrite but must NOT clear
+    # (its callers own the clear); the rule skips it by name.
+    HELPER_DEF = textwrap.dedent("""\
+        boolean stormDuplicate(String slot, value, String methodName) {
+            if (!state.turningOn && !state.powerOnPending && isDuplicateWrite(slot, value)) {
+                logDebug "${methodName}: identical ${slot} write within dedup window (storm duplicate); skipping"
+                return true
+            }
+            return false
+        }
+    """)
+
+    def test_storm_no_clear_fails(self):
+        findings = run_rule(TestRule50DedupClearOnFailure._rule, self.BAD_STORM_NO_CLEAR, "LevoitCore200S Light")
+        assert any(f['rule_id'] == 'RULE50_dedup_clear_on_failure' for f in findings), findings
+
+    def test_stormDuplicate_helper_not_flagged(self):
+        findings = run_rule(TestRule50DedupClearOnFailure._rule, self.HELPER_DEF, "LevoitChildBaseLib")
+        assert not any(f['rule_id'] == 'RULE50_dedup_clear_on_failure' for f in findings), findings
+
 
 # ---------------------------------------------------------------------------
 # Rule 30 — Direct log.X calls in driver body

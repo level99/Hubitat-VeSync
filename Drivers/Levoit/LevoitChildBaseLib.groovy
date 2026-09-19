@@ -169,6 +169,22 @@ boolean isDuplicateWrite(String slot, value) {
     return false
 }
 
+// BP30 Layer 3 (A1) storm-dedup GATE — the shared predicate the set* command methods use so the
+// identical guard is written once, not copy-pasted ~19 times. Returns true (and logs the standard
+// skip line) when THIS write is a burst-duplicate to suppress; false (and records the write via
+// isDuplicateWrite) otherwise. The turningOn/powerOnPending guard keeps an in-flight power-on's
+// establishment write from being suppressed. Callers keep their own `return` after a true result —
+// the value diverges by design (public setters return false = did-nothing; FanLib.sendLevel returns
+// true = already-at-target, a private helper whose callers discard the value). methodName + slot
+// only shape the debug line, matching each prior inline message byte-for-byte.
+boolean stormDuplicate(String slot, value, String methodName) {
+    if (!state.turningOn && !state.powerOnPending && isDuplicateWrite(slot, value)) {
+        logDebug "${methodName}: identical ${slot} write within dedup window (storm duplicate); skipping"
+        return true
+    }
+    return false
+}
+
 // BP30 Layer 3 (B1): clear a dedup slot so a FAILED write does not suppress an immediate
 // same-value retry. isDuplicateWrite records the slot on-proceed (so the slot reflects the
 // NEW effective value even on A1's early-return-delegation paths, where the actual cloud write

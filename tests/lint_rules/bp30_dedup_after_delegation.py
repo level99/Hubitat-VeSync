@@ -39,7 +39,10 @@ DRIVER_DIR_FRAGMENT = "Drivers/Levoit/"
 
 # `def setX(...) {` or `void setX(...) {` — a setter method header opening a brace.
 _SETTER_RE = re.compile(r'^[ \t]*(?:def|void)\s+(set[A-Za-z]\w*)\s*\([^)]*\)\s*\{', re.MULTILINE)
-_ISDUP_RE = re.compile(r'\bisDuplicateWrite\s*\(')
+# The dedup gate is recorded either directly (isDuplicateWrite) or via the shared stormDuplicate()
+# helper — both must come AHEAD of any delegation branch, so match both (RULE13: track the shape
+# after the stormDuplicate extraction, not one spelling).
+_ISDUP_RE = re.compile(r'\b(?:isDuplicateWrite|stormDuplicate)\s*\(')
 # A delegation CALL to another setter: setMode( / setFanSpeed( / setSpeed( ... (capitalised
 # second char so it is a real set<Word> setter, not e.g. `settings(`). Excludes hubBypass("setX")
 # string args (no `(` immediately after the name there).

@@ -176,10 +176,7 @@ def setMode(mode){
     // effective mode even when manual delegates to setFanSpeed — otherwise auto->manual->auto within
     // the window would falsely suppress the 3rd write (slot stale at "auto"). The turningOn/
     // powerOnPending guard keeps an in-flight power-on's establishment write from being suppressed.
-    if (!state.turningOn && !state.powerOnPending && isDuplicateWrite("mode", m)) {
-        logDebug "setMode: identical mode write within dedup window (storm duplicate); skipping"
-        return false
-    }
+    if (stormDuplicate("mode", m, "setMode")) return false
     if (m == "manual") {
         // Manual established by setting fan speed (same as pyvesync VeSyncAirBaseV2.set_mode(MANUAL)).
         // A1-delegation: the "mode" slot is already recorded; if the delegated setFanSpeed FAILS,
@@ -218,10 +215,7 @@ def setFanSpeed(speed){
     // out-of-window re-request always fires, so a drifted cloud state stays correctable from
     // Hubitat (see isDuplicateWrite). The turningOn/powerOnPending guard keeps an in-flight
     // power-on's establishment write from being suppressed. Layers 1+2 are the primary storm fix.
-    if (!state.turningOn && !state.powerOnPending && isDuplicateWrite("fanSpeed", spd)) {
-        logDebug "setFanSpeed: identical fanSpeed write within dedup window (storm duplicate); skipping"
-        return false
-    }
+    if (stormDuplicate("fanSpeed", spd, "setFanSpeed")) return false
     def resp = hubBypass("setLevel", [levelIdx: 0, manualSpeedLevel: spd, levelType: "wind"], "setLevel(wind,${spd})")
     boolean ok = httpOk(resp)
     if (ok) {

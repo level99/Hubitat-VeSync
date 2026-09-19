@@ -43,7 +43,11 @@ _METHOD_RE = re.compile(
     r'(\w+)\s*\([^)]*\)\s*\{',
     re.MULTILINE,
 )
-_ISDUP_RE = re.compile(r'\bisDuplicateWrite\s*\(')
+# A method "records a dedup slot" either by calling isDuplicateWrite directly OR via the shared
+# stormDuplicate() gate (which records via isDuplicateWrite internally) — both obligate a
+# clearDuplicateWrite on the failure path. Matching both keeps the rule live after the
+# stormDuplicate extraction (RULE13: the rule tracks the shape, not one spelling of it).
+_ISDUP_RE = re.compile(r'\b(?:isDuplicateWrite|stormDuplicate)\s*\(')
 _CLEARDUP_RE = re.compile(r'\bclearDuplicateWrite\s*\(')
 
 
@@ -95,6 +99,11 @@ def check_rule50_dedup_clear_on_failure(path, raw_lines, cleaned_lines, raw_text
 
     for m in _METHOD_RE.finditer(text):
         name = m.group(1)
+        # The stormDuplicate gate itself records via isDuplicateWrite but must NOT clear — that is
+        # the caller's job (each set* method clears on its own write-failure branch). Skip it so the
+        # shared helper is not a false positive.
+        if name == 'stormDuplicate':
+            continue
         brace = text.find('{', m.end() - 1)
         if brace == -1:
             continue

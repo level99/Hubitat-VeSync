@@ -289,10 +289,7 @@ def setSpeed(spd) {
     // window would falsely suppress the 3rd write (slot stale at "low"). The turningOn/powerOnPending
     // guard keeps an in-flight power-on's establishment write from being suppressed. (Matches the
     // setMode reference, which dedups before its manual branch.)
-    if (!state.turningOn && !state.powerOnPending && isDuplicateWrite("speed", s)) {
-        logDebug "setSpeed: identical speed write within dedup window (storm duplicate); skipping"
-        return false
-    }
+    if (stormDuplicate("speed", s, "setSpeed")) return false
 
     // A1-delegation: the "speed" slot is already recorded; if the delegated setMode("sleep") FAILS,
     // clear it so a same-value setSpeed("sleep") retry is not falsely suppressed.
@@ -359,10 +356,7 @@ def setMode(mode) {
     // out-of-window re-request always fires, so a drifted cloud state stays correctable from
     // Hubitat (see isDuplicateWrite). The turningOn/powerOnPending guard keeps an in-flight
     // power-on's establishment write from being suppressed. Layers 1+2 are the primary storm fix.
-    if (!state.turningOn && !state.powerOnPending && isDuplicateWrite("mode", m)) {
-        logDebug "setMode: identical mode write within dedup window (storm duplicate); skipping"
-        return false
-    }
+    if (stormDuplicate("mode", m, "setMode")) return false
 
     boolean ok = false
     if (m == "manual") {

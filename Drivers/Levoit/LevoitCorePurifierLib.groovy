@@ -334,10 +334,7 @@ def setSpeed(speed) {
     // out-of-window re-request always fires, so a drifted cloud state stays correctable from
     // Hubitat (see isDuplicateWrite). The turningOn/powerOnPending guard keeps an in-flight
     // power-on's establishment write from being suppressed. Layers 1+2 are the primary storm fix.
-    if (!state.turningOn && !state.powerOnPending && isDuplicateWrite("speed", s)) {
-        logDebug "setSpeed: identical speed write within dedup window (storm duplicate); skipping"
-        return false
-    }
+    if (stormDuplicate("speed", s, "setSpeed")) return false
     if (supportsAutoMode() && s == "auto") {
         // A1-delegation: this branch delegated to setMode after recording the "speed" slot; if the
         // delegated mode write FAILS, clear "speed" so a same-value retry is not falsely suppressed.
@@ -432,10 +429,7 @@ def setMode(mode) {
     // out-of-window re-request always fires, so a drifted cloud state stays correctable from
     // Hubitat (see isDuplicateWrite). The turningOn/powerOnPending guard keeps an in-flight
     // power-on's establishment write from being suppressed. Layers 1+2 are the primary storm fix.
-    if (!state.turningOn && !state.powerOnPending && isDuplicateWrite("mode", m)) {
-        logDebug "setMode: identical mode write within dedup window (storm duplicate); skipping"
-        return false
-    }
+    if (stormDuplicate("mode", m, "setMode")) return false
 
     // Only commit state + emit events when the cloud accepted the mode change. Previously
     // state.mode + the mode/speed events were set unconditionally, creating a state-vs-reality
