@@ -4285,6 +4285,54 @@ class TestRule50DedupClearOnFailure:
         assert not any(f['rule_id'] == 'RULE50_dedup_clear_on_failure' for f in findings), findings
 
 
+class TestRule58LibHookContract:
+    """RULE58: a driver #including a family library must provide (itself, or via a sibling lib) the
+    host hooks that library requires — a missing hook is a runtime MissingMethodException, not a
+    compile error, so this rule turns it into a build-time FAIL."""
+
+    from lint_rules.lib_hook_contract import check_rule58_lib_hook_contract as _rule
+
+    # MUST-CATCH: includes LevoitV2Air (requires getValidModes + applyStatus) but defines neither,
+    # and no sibling lib on disk provides them.
+    BAD_MISSING_HOOK = textwrap.dedent("""\
+        #include level99.LevoitDiagnostics
+        #include level99.LevoitChildBase
+        #include level99.LevoitV2Air
+        metadata { definition(name: "Levoit Test Air", namespace: "NiklasGustafsson") {} }
+        def on() { }
+    """)
+
+    # MUST-NOT-CATCH: same includes, but the driver defines both required hooks (one with a
+    # private/return-type modifier, to exercise the flexible def detection).
+    GOOD_HAS_HOOKS = textwrap.dedent("""\
+        #include level99.LevoitDiagnostics
+        #include level99.LevoitChildBase
+        #include level99.LevoitV2Air
+        metadata { definition(name: "Levoit Test Air", namespace: "NiklasGustafsson") {} }
+        def getValidModes() { ["auto","sleep","manual"] }
+        private String applyStatus(status) { }
+    """)
+
+    # MUST-NOT-CATCH: a library file REQUIRES hooks, it does not provide them — out of scope.
+    LIB_FILE = textwrap.dedent("""\
+        library(name: "LevoitV2Air", namespace: "level99")
+        #include level99.LevoitChildBase
+        def setMode(mode) { if (!(mode in getValidModes())) return }
+    """)
+
+    def test_missing_hook_fails(self):
+        findings = run_rule(TestRule58LibHookContract._rule, self.BAD_MISSING_HOOK, "LevoitTestAir")
+        assert any(f['rule_id'] == 'RULE58_lib_hook_contract' for f in findings), findings
+
+    def test_has_hooks_passes(self):
+        findings = run_rule(TestRule58LibHookContract._rule, self.GOOD_HAS_HOOKS, "LevoitTestAir")
+        assert not any(f['rule_id'] == 'RULE58_lib_hook_contract' for f in findings), findings
+
+    def test_library_file_out_of_scope(self):
+        findings = run_rule(TestRule58LibHookContract._rule, self.LIB_FILE, "LevoitV2AirLib")
+        assert not any(f['rule_id'] == 'RULE58_lib_hook_contract' for f in findings), findings
+
+
 # ---------------------------------------------------------------------------
 # Rule 30 — Direct log.X calls in driver body
 # ---------------------------------------------------------------------------

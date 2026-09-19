@@ -190,6 +190,7 @@ def _collect_per_file_rules():
         bare_bool_flag_eq,
         temperature_scale_emit,
         sandbox_forbidden_calls,
+        lib_hook_contract,
     )
     rules = []
     for module in [
@@ -221,6 +222,7 @@ def _collect_per_file_rules():
         bare_bool_flag_eq,
         temperature_scale_emit,
         sandbox_forbidden_calls,
+        lib_hook_contract,
     ]:
         rules.extend(module.ALL_RULES)
     return rules
