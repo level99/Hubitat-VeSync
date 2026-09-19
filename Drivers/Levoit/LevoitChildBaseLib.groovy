@@ -404,27 +404,48 @@ def clampOffLevel(v, boolean powerOn) {
     return (!powerOn && v instanceof Number && v > 0) ? 0 : v
 }
 
-// Single source of truth for emitting the `temperature` attribute from a VeSync
-// "F × 10" reading (e.g. 683 -> 68.3°F). Converts to the hub's configured scale
-// (°F by default; °C on °C hubs / EU-AUS SKUs) and sendEvent's the rounded value
-// with the matching unit. Every TemperatureMeasurement driver routes through here
-// so temperature semantics are identical fork-wide (RULE56 flags any inline
-// temperature emit that bypasses this helper — the hardcoded-°F C5 bug class).
+// Single source of truth for the VeSync "F × 10" -> hub-scale conversion (e.g. 683 ->
+// 68.3°F, or 22.4°C on a °C hub). Returns the rounded display value AND the matching
+// unit for the hub's configured scale (°F by default; °C on °C hubs / EU-AUS SKUs).
+// BOTH emitTemperature() (the attribute emit) and tempTileString() (the info-tile
+// display string) call this, so a driver's info-tile temperature ALWAYS equals its
+// `temperature` attribute value exactly — the two can never disagree. A tile that
+// hardcodes °F while the attribute is hub-scaled is the C5 bug class; funnelling the
+// conversion + the degree-unit literals through this one helper is what closes it.
+private Map hubScaleTemp(rawTempTimesTen) {
+    double tempF = (rawTempTimesTen as Integer) / 10.0
+    if (location?.temperatureScale == "C") {
+        double tempC = (tempF - 32) * 5.0 / 9.0
+        return [value: Math.round(tempC * 10) / 10.0, unit: "°C"]
+    }
+    return [value: Math.round(tempF * 10) / 10.0, unit: "°F"]
+}
+
+// Emit the `temperature` attribute from a VeSync "F × 10" reading. Converts to the
+// hub's configured scale via hubScaleTemp() and sendEvent's the rounded value with the
+// matching unit. Every TemperatureMeasurement driver routes through here so temperature
+// semantics are identical fork-wide (RULE56 flags any inline temperature emit OR any
+// hardcoded °F/°C display string that bypasses this helper — the hardcoded-°F C5 class).
 //
 // The caller supplies the raw F×10 value and OWNS the presence/zero guard: a null
 // or 0 raw reading is an uninitialized/absent sensor and must not be emitted, so
 // each caller wraps this in its existing `r.temperature != null` / `raw != 0` /
-// `raw > 0` guard. Centralizing the emit here collapses the four hand-inlined
-// temperature blocks (and their four ° unit literals) to a single site, which is
-// the whole point of RULE56 — one sanctioned degree-sign emit, not four.
+// `raw > 0` guard.
 void emitTemperature(rawTempTimesTen) {
-    double tempF = (rawTempTimesTen as Integer) / 10.0
-    if (location?.temperatureScale == "C") {
-        double tempC = (tempF - 32) * 5.0 / 9.0
-        device.sendEvent(name:"temperature", value: Math.round(tempC * 10) / 10.0, unit:"°C")
-    } else {
-        device.sendEvent(name:"temperature", value: Math.round(tempF * 10) / 10.0, unit:"°F")
-    }
+    Map t = hubScaleTemp(rawTempTimesTen)
+    device.sendEvent(name:"temperature", value: t.value, unit: t.unit)
+}
+
+// Info-tile temperature DISPLAY STRING (value + unit, e.g. "72.5°F" / "22.5°C") in the
+// hub's configured scale. Uses the SAME hubScaleTemp() conversion + rounding as
+// emitTemperature(), so the tile string equals the `temperature` attribute value
+// exactly. Callers own the presence/zero guard just as they do for emitTemperature().
+// This is the sanctioned home for a temperature display string that carries a degree
+// unit — a driver building "Temp: ${x}°F" inline (hardcoded °F on a °C hub) is the C5
+// bug and fails RULE56; routing the tile through here keeps the unit hub-scaled.
+String tempTileString(rawTempTimesTen) {
+    Map t = hubScaleTemp(rawTempTimesTen)
+    return "${t.value}${t.unit}"
 }
 
 // Total, never-throwing boolean coercion for VeSync flag fields (enabled, water_lacks,

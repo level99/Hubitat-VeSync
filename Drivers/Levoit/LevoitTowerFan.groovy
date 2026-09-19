@@ -436,8 +436,7 @@ def applyStatus(status){
     parts << "Oscillation: ${oscOn ? 'on' : 'off'}"
     parts << "Mute: ${muteState == 1 ? 'on' : 'off'}"
     if (r.temperature != null && (r.temperature as Integer) > 0) {
-        Float tf = (r.temperature as Integer) / 10.0f
-        parts << "Temp: ${tf}°F"
+        parts << "Temp: ${tempTileString(r.temperature as Integer)}"
     }
     if (r.timerRemain != null && (r.timerRemain as Integer) > 0) {
         parts << "Timer: ${r.timerRemain as Integer}s"

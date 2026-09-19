@@ -663,6 +663,59 @@ class LevoitTowerFanSpec extends HubitatSpec {
         ev2.unit == "°F"
     }
 
+    def "info tile temperature is hub-scale (°C on a Celsius hub), matching the temperature attribute, not hardcoded °F"() {
+        // Regression guard for the C5 tile bug: the info-tile temperature string went
+        // through raw/10 with a hardcoded °F while the temperature ATTRIBUTE was correctly
+        // hub-scaled — so on a °C hub the tile disagreed with the attribute. Both now route
+        // through tempTileString()/emitTemperature() (shared hubScaleTemp()). Reverting the
+        // tile to `"Temp: ${tf}°F"` makes this RED (info would contain 71.7°F, not 22.1°C).
+        given: "hub configured for Celsius"
+        driver.metaClass.getLocation = { -> [temperatureScale: "C"] as Object }
+        def fixture = loadYamlFixture("LTF-F422S.yaml")
+        def deviceData = fixture.responses.device_on_normal_speed5 as Map
+        assert deviceData.temperature == 717
+        def status = v2StatusEnvelope(deviceData)
+
+        when:
+        driver.applyStatus(status)
+
+        then: "the info tile shows the °C value+unit (22.1°C), NOT the raw Fahrenheit 71.7°F"
+        def info = testDevice.events.reverse().find { it.name == "info" }?.value
+        info != null
+        info.contains("22.1°C")
+        !info.contains("71.7°F")
+        !info.contains("°F")
+
+        and: "the info-tile temperature equals the temperature attribute value exactly"
+        def ev = testDevice.events.reverse().find { it.name == "temperature" }
+        info.contains("${ev.value}${ev.unit}")
+    }
+
+    def "info tile temperature is hub-scale (°F on a Fahrenheit hub), matching the temperature attribute"() {
+        // Companion to the °C guard above: pins the DEFAULT (°F) branch of
+        // hubScaleTemp()/tempTileString() so a future edit that broke only the °F path
+        // (e.g. reverting tempTileString to hardcode °C) is caught. Reverting/breaking the
+        // °F branch makes this RED (info would not contain "71.7°F").
+        given: "hub configured for Fahrenheit (explicit, not relying on harness default)"
+        driver.metaClass.getLocation = { -> [temperatureScale: "F"] as Object }
+        def fixture = loadYamlFixture("LTF-F422S.yaml")
+        def deviceData = fixture.responses.device_on_normal_speed5 as Map
+        assert deviceData.temperature == 717
+        def status = v2StatusEnvelope(deviceData)
+
+        when:
+        driver.applyStatus(status)
+
+        then: "the info tile shows the °F value+unit (71.7°F)"
+        def info = testDevice.events.reverse().find { it.name == "info" }?.value
+        info != null
+        info.contains("71.7°F")
+
+        and: "the info-tile temperature equals the temperature attribute value exactly"
+        def ev = testDevice.events.reverse().find { it.name == "temperature" }
+        info.contains("${ev.value}${ev.unit}")
+    }
+
     def "applyStatus with temperature=850 emits 85.0°F (HA finding #1)"() {
         given: "fixture with temperature=850"
         def fixture = loadYamlFixture("LTF-F422S.yaml")

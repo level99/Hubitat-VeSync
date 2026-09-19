@@ -10382,20 +10382,24 @@ class TestRule55BareBoolFlagEq:
 
 class TestRule56TemperatureScaleEmit:
     """
-    RULE56: the `temperature` attribute must be emitted only through the shared
-    emitTemperature() helper (LevoitChildBaseLib). An inline sendEvent that hardcodes a
-    Fahrenheit unit (`unit:"°F"`) is the C5 hardcoded-scale bug class — flagged. The
-    helper's own definition file is exempt (it IS the sanctioned emitter); an
-    emitTemperature() call, a non-temperature sendEvent, and a commented-out inline emit
-    must NOT flag.
+    RULE56: temperature must be rendered in the hub's scale through the shared
+    LevoitChildBaseLib helpers (emitTemperature() attribute emit / tempTileString() tile
+    string, both via hubScaleTemp()). ANY hardcoded temperature-unit literal (°F/°C,
+    glyph or \\u00B0 escape) in a driver's runtime code is the C5 hardcoded-scale bug
+    class — flagged. Two shapes: the sendEvent-unit form AND the info-tile string form
+    (`"Temp: ${x}°F"`, the shape that originally slipped past). The helpers' own
+    definition file is exempt (it carries the sanctioned literals); the sanctioned helper
+    calls carry no literal; a bare degree sign (vent angle) and a metadata doc-string are
+    not temperature-scale decisions and must NOT flag; a commented-out emit must NOT flag.
 
     Both-ways proof: orchestrator-owned.
     """
 
     _RULE_ID = 'RULE56_temperature_scale_emit'
 
-    # MUST-CATCH: the inline hardcoded-°F block (the C5 shape) — both °C and °F branches;
-    # keying on the °F branch flags it exactly once.
+    # MUST-CATCH: the inline hardcoded-scale block (the C5 shape) — BOTH the °C and the °F
+    # branch hardcode a temperature-unit literal, so the broadened per-literal rule flags
+    # each (2 findings). Each line IS an independent hardcoded-unit site.
     BAD_INLINE_F = textwrap.dedent("""\
         def applyStatus(status) {
             def r = status.result
@@ -10411,15 +10415,39 @@ class TestRule56TemperatureScaleEmit:
         }
     """)
 
-    # MUST-CATCH: the same bug expressed with a `\\u00B0F` escape unit literal — still an
-    # inline hardcoded-Fahrenheit emit bypassing the helper.
+    # MUST-CATCH: the same bug expressed with a `\\u00B0F` escape unit literal — still a
+    # hardcoded-Fahrenheit emit bypassing the helper.
     BAD_INLINE_ESCAPE = textwrap.dedent("""\
         def applyStatus(status) {
             device.sendEvent(name:"temperature", value: 68.3, unit:"\\u00B0F")
         }
     """)
 
-    # MUST-NOT-CATCH: the sanctioned emitTemperature() call — no temperature sendEvent here.
+    # MUST-CATCH (the newly-covered shape): the info-tile string form. No sendEvent at
+    # all — a bare interpolated display string hardcoding °F. This is the form that
+    # slipped past the original name:"temperature"-keyed rule and caused the C5 bug on
+    # the Tower/Pedestal fan tiles.
+    BAD_TILE_F = textwrap.dedent("""\
+        def applyStatus(status) {
+            def parts = []
+            if (r.temperature != null && (r.temperature as Integer) > 0) {
+                Float tf = (r.temperature as Integer) / 10.0f
+                parts << "Temp: ${tf}°F"
+            }
+        }
+    """)
+
+    # MUST-CATCH: a hardcoded °F unit on ANY attribute is the same bug class (an attribute
+    # carrying a temperature unit must follow the hub scale). The original rule exempted
+    # non-`temperature` sendEvents; the broadened predicate correctly treats a hardcoded
+    # temperature-scale unit literal as the defect regardless of the attribute name.
+    BAD_HARDCODED_UNIT_ANY_ATTR = textwrap.dedent("""\
+        def applyStatus(status) {
+            device.sendEvent(name:"heatingSetpoint", value: 70, unit:"°F")
+        }
+    """)
+
+    # MUST-NOT-CATCH: the sanctioned emitTemperature() call — no degree-unit literal here.
     GOOD_HELPER_CALL = textwrap.dedent("""\
         def applyStatus(status) {
             def r = status.result
@@ -10427,8 +10455,39 @@ class TestRule56TemperatureScaleEmit:
         }
     """)
 
+    # MUST-NOT-CATCH: the sanctioned tempTileString() tile — the fixed shape. The unit
+    # comes from hubScaleTemp() inside the helper, so the call site carries no literal.
+    GOOD_TILE_HELPER = textwrap.dedent("""\
+        def applyStatus(status) {
+            def parts = []
+            if (r.temperature != null && (r.temperature as Integer) > 0) {
+                parts << "Temp: ${tempTileString(r.temperature as Integer)}"
+            }
+        }
+    """)
+
+    # MUST-NOT-CATCH: a bare degree sign with no F/C — a real EverestAir vent-angle tile.
+    # Not a temperature scale, so it is out of the bug class by construction.
+    GOOD_BARE_DEGREE = textwrap.dedent("""\
+        def applyStatus(status) {
+            def parts = []
+            if (r.fanRotateAngle != null) parts << "Vent: ${r.fanRotateAngle as Integer}°"
+        }
+    """)
+
+    # MUST-NOT-CATCH: a metadata doc-string mentioning a scale in prose is documentation,
+    # not a runtime scale decision (defensive — no current driver metadata has one).
+    GOOD_METADATA_DOCSTRING = textwrap.dedent("""\
+        metadata {
+            definition(name: "Foo", namespace: "level99", author: "x",
+                description: "reports ambient temperature in °F (raw / 10)") {
+                capability "TemperatureMeasurement"
+            }
+        }
+    """)
+
     # MUST-NOT-CATCH: the helper's OWN definition (lives in LevoitChildBaseLib.groovy, the
-    # one file allowed to carry the temperature sendEvent).
+    # one file allowed to carry the temperature-unit literals).
     GOOD_HELPER_DEFINITION = textwrap.dedent("""\
         void emitTemperature(rawTempTimesTen) {
             double tempF = (rawTempTimesTen as Integer) / 10.0
@@ -10438,13 +10497,6 @@ class TestRule56TemperatureScaleEmit:
             } else {
                 device.sendEvent(name:"temperature", value: Math.round(tempF * 10) / 10.0, unit:"°F")
             }
-        }
-    """)
-
-    # MUST-NOT-CATCH: a non-temperature sendEvent (even with a °F unit) is out of scope.
-    GOOD_NON_TEMPERATURE_EMIT = textwrap.dedent("""\
-        def applyStatus(status) {
-            device.sendEvent(name:"heatingSetpoint", value: 70, unit:"°F")
         }
     """)
 
@@ -10459,15 +10511,16 @@ class TestRule56TemperatureScaleEmit:
     def test_inline_fahrenheit_emit_fails(self):
         findings = run_rule(check_rule56_temperature_scale_emit, self.BAD_INLINE_F)
         assert any(f['rule_id'] == self._RULE_ID for f in findings), (
-            f"Expected RULE56 for inline hardcoded-°F temperature emit, got: {findings}"
+            f"Expected RULE56 for inline hardcoded-scale temperature emit, got: {findings}"
         )
         assert any(f.get('severity') == 'FAIL' for f in findings
                    if f.get('rule_id') == self._RULE_ID), (
             f"RULE56 finding must carry severity='FAIL' to gate lint --strict; got: {findings}"
         )
-        # Exactly one finding — keying on the °F branch flags an inline block once.
-        assert sum(1 for f in findings if f['rule_id'] == self._RULE_ID) == 1, (
-            f"Expected exactly one RULE56 finding per inline block, got: {findings}"
+        # Both the °C and °F branch lines hardcode a unit literal — the broadened
+        # per-literal rule flags each.
+        assert sum(1 for f in findings if f['rule_id'] == self._RULE_ID) == 2, (
+            f"Expected 2 RULE56 findings (°C + °F branch lines), got: {findings}"
         )
 
     def test_inline_escape_unit_emit_fails(self):
@@ -10476,10 +10529,44 @@ class TestRule56TemperatureScaleEmit:
             f"Expected RULE56 for inline °F emit using a \\u00B0 escape unit, got: {findings}"
         )
 
+    def test_tile_string_hardcoded_fahrenheit_fails(self):
+        # The newly-covered shape: an info-tile string hardcoding °F (no sendEvent).
+        findings = run_rule(check_rule56_temperature_scale_emit, self.BAD_TILE_F)
+        assert any(f['rule_id'] == self._RULE_ID for f in findings), (
+            f"Expected RULE56 for a hardcoded-°F info-tile string, got: {findings}"
+        )
+        assert sum(1 for f in findings if f['rule_id'] == self._RULE_ID) == 1, (
+            f"Expected exactly one RULE56 finding for the single tile-string line, got: {findings}"
+        )
+
+    def test_hardcoded_unit_any_attribute_fails(self):
+        findings = run_rule(check_rule56_temperature_scale_emit, self.BAD_HARDCODED_UNIT_ANY_ATTR)
+        assert any(f['rule_id'] == self._RULE_ID for f in findings), (
+            f"A hardcoded temperature-scale unit literal must flag regardless of attribute, got: {findings}"
+        )
+
     def test_helper_call_passes(self):
         findings = run_rule(check_rule56_temperature_scale_emit, self.GOOD_HELPER_CALL)
         assert not any(f['rule_id'] == self._RULE_ID for f in findings), (
             f"emitTemperature() call must not flag RULE56, got: {findings}"
+        )
+
+    def test_tile_helper_call_passes(self):
+        findings = run_rule(check_rule56_temperature_scale_emit, self.GOOD_TILE_HELPER)
+        assert not any(f['rule_id'] == self._RULE_ID for f in findings), (
+            f"tempTileString() tile (no literal) must not flag RULE56, got: {findings}"
+        )
+
+    def test_bare_degree_vent_angle_passes(self):
+        findings = run_rule(check_rule56_temperature_scale_emit, self.GOOD_BARE_DEGREE)
+        assert not any(f['rule_id'] == self._RULE_ID for f in findings), (
+            f"A bare degree sign (vent angle, no F/C) must not flag RULE56, got: {findings}"
+        )
+
+    def test_metadata_docstring_passes(self):
+        findings = run_rule(check_rule56_temperature_scale_emit, self.GOOD_METADATA_DOCSTRING)
+        assert not any(f['rule_id'] == self._RULE_ID for f in findings), (
+            f"A metadata doc-string mentioning a scale in prose must not flag RULE56, got: {findings}"
         )
 
     def test_helper_definition_file_exempt(self):
@@ -10489,7 +10576,7 @@ class TestRule56TemperatureScaleEmit:
             fname="LevoitChildBaseLib.groovy",
         )
         assert not any(f['rule_id'] == self._RULE_ID for f in findings), (
-            f"The helper's own definition file (LevoitChildBaseLib) must be exempt, got: {findings}"
+            f"The helpers' own definition file (LevoitChildBaseLib) must be exempt, got: {findings}"
         )
 
     def test_helper_definition_flags_elsewhere(self):
@@ -10499,12 +10586,6 @@ class TestRule56TemperatureScaleEmit:
         findings = run_rule(check_rule56_temperature_scale_emit, self.GOOD_HELPER_DEFINITION)
         assert any(f['rule_id'] == self._RULE_ID for f in findings), (
             f"The inline emit body in a driver file (not the helper) must flag RULE56, got: {findings}"
-        )
-
-    def test_non_temperature_emit_passes(self):
-        findings = run_rule(check_rule56_temperature_scale_emit, self.GOOD_NON_TEMPERATURE_EMIT)
-        assert not any(f['rule_id'] == self._RULE_ID for f in findings), (
-            f"A non-temperature sendEvent must not flag RULE56, got: {findings}"
         )
 
     def test_commented_out_emit_passes(self):
