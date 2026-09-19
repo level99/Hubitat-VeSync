@@ -1022,11 +1022,14 @@ class LevoitSuperior6000SSpec extends HubitatSpec {
         !testParent.allRequests.findAll { it.method == "setDisplay" }.isEmpty()
     }
 
-    def "BUG #212: setMistLevel skips cloud call when device is in sleep mode (Sup6000S firmware constraint)"() {
-        // Pre-fix: setMistLevel(5) proceeded to setVirtualLevel even during sleep mode.
-        // Post-fix: sleep-mode guard runs after the safeIntArg parse and the lvl<=0 power-off
-        // branch, but before the cloud write (setVirtualLevel) and ensureSwitchOn; returns early with INFO.
-        given: "device mode is sleep"
+    // WI-2 (supersedes the old BUG #212 setMistLevel-skips-in-sleep behavior): a positive mist
+    // command during sleep must no longer dead-end. Sup6000S firmware rejects setVirtualLevel in
+    // sleep (inner -1), so the driver RESOLVES the blocker — exits sleep (manual) then writes the
+    // level — rather than silently skipping. BP24 SHOULD-ON.
+    // NON-VACUITY: reverting to the bare sleep-skip `return` fires neither setHumidityMode nor
+    // setVirtualLevel, so both assertions go RED.
+    def "WI-2: setMistLevel in sleep mode exits sleep (manual) then writes the mist level (BP24 SHOULD-ON)"() {
+        given: "device is on and in sleep mode"
         settings.descriptionTextEnable = true
         testDevice.events.add([name: "mode", value: "sleep"])
         testDevice.events.add([name: "switch", value: "on"])
@@ -1035,11 +1038,13 @@ class LevoitSuperior6000SSpec extends HubitatSpec {
         when:
         driver.setMistLevel(5)
 
-        then: "no API call was made"
-        testParent.allRequests.findAll { it.method == "setVirtualLevel" }.isEmpty()
+        then: "sleep is exited via a manual mode write FIRST"
+        testParent.allRequests.any { it.method == "setHumidityMode" && it.data.workMode == "manual" }
 
-        and: "an INFO log was emitted (not an ERROR)"
-        testLog.infos.any { it.toLowerCase().contains("sleep") }
+        and: "the mist level is then written"
+        testParent.allRequests.any { it.method == "setVirtualLevel" && it.data.virtualLevel == 5 }
+
+        and: "no ERROR — the firmware-reject dead-end is resolved, not logged"
         testLog.errors.isEmpty()
     }
 
@@ -1086,28 +1091,63 @@ class LevoitSuperior6000SSpec extends HubitatSpec {
     }
 
     // -------------------------------------------------------------------------
-    // BP29: setLevel must NOT pre-emit the level. setMistLevel's success branch emits the
-    // reconciled level (percentFromLevel); when setMistLevel short-circuits without a write
-    // (sleep mode rejects the mist write), setLevel must not have already reported a level
-    // the device never took.
-    // NON-VACUITY: restoring the pre-emit `sendEvent(name:"level", value: pct)` in setLevel
-    // makes a level event fire here -> the assertion goes RED.
+    // WI-2 primary guard: setLevel from OFF + a retained "sleep" mode must exit sleep, power the
+    // device on, and write the level — with the level event firing only after the write succeeds.
+    // NON-VACUITY: reverting setMistLevel to the sleep-skip `return` fires no setHumidityMode /
+    // setVirtualLevel and no level event, so the assertions go RED.
     // -------------------------------------------------------------------------
 
-    def "setLevel in sleep mode does NOT emit a level event (no pre-emit; setMistLevel short-circuits)"() {
-        given: "device is in sleep mode and on (setMistLevel rejects the mist write in sleep)"
+    def "WI-2: setLevel(50) from OFF + sleep-retained exits sleep, powers on, writes the level (BP24 SHOULD-ON)"() {
+        given: "device is OFF but its mode is retained as 'sleep'"
+        settings.descriptionTextEnable = true
+        testDevice.events.add([name: "switch", value: "off"])
+        testDevice.events.add([name: "mode", value: "sleep"])
+        state.remove("turningOn")
+        testParent.allRequests.clear()
+
+        when:
+        driver.setLevel(50)
+
+        then: "sleep is exited via a manual mode write"
+        testParent.allRequests.any { it.method == "setHumidityMode" && it.data.workMode == "manual" }
+
+        and: "the device is powered on (V2 setSwitch powerSwitch=1)"
+        testParent.allRequests.any { it.method == "setSwitch" && it.data.powerSwitch == 1 }
+
+        and: "the mist level is written"
+        testParent.allRequests.any { it.method == "setVirtualLevel" }
+
+        and: "a level event fired (only after the successful write)"
+        lastEventValue("level") != null
+    }
+
+    // -------------------------------------------------------------------------
+    // WI-2 BP29 guard: a FAILED sleep-exit must NOT optimistically write the mist level nor emit a
+    // level the device never took. The first cloud write (setHumidityMode manual) fails; setMistLevel
+    // must stop before setVirtualLevel and emit no level.
+    // NON-VACUITY: removing the `if (!setMode("manual")) return` gate lets setVirtualLevel fire and a
+    // level event emit into a still-sleeping device -> both assertions go RED.
+    // -------------------------------------------------------------------------
+
+    def "WI-2: setLevel in sleep where the mode-exit FAILS writes no mist and emits no level (BP29)"() {
+        given: "device on + in sleep mode; the mode-exit write will fail (inner -1)"
         settings.descriptionTextEnable = false
         testDevice.events.add([name: "mode", value: "sleep"])
         testDevice.events.add([name: "switch", value: "on"])
+        // The first bypass call (setHumidityMode manual) fails; no later call should occur.
+        testParent.requestResponses = [support.TestParent.innerErrorResponse()]
         testParent.allRequests.clear()
 
-        when: "setLevel(60) is called -- maps to a positive mist level, short-circuited by sleep mode"
+        when: "setLevel(60) maps to a positive mist level and attempts the sleep-exit first"
         driver.setLevel(60)
 
-        then: "no mist-write call was made (sleep short-circuit)"
+        then: "the mode-exit was attempted"
+        testParent.allRequests.any { it.method == "setHumidityMode" }
+
+        and: "no mist write followed — the still-sleeping device is not written"
         testParent.allRequests.findAll { it.method == "setVirtualLevel" }.isEmpty()
 
-        and: "no level event fired -- setLevel did not pre-emit a level the device never took"
+        and: "no level event fired — nothing emitted for a write the device never took"
         lastEventValue("level") == null
     }
 

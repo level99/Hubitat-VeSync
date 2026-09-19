@@ -129,17 +129,23 @@ Map powerPayload(boolean on){ [powerSwitch: on ? 1 : 0, switchIdx: 0] }
 // BP24: SHOULD-ON — asking an off device to change mode auto-turns it on (matches speed/level
 //   setters; pyvesync set_mode has no power gate and sets device ON on success). ensureSwitchOn()
 //   runs AFTER validation so invalid input cannot wake an off device.
+// Returns true only when the device is (or is heading to) the requested mode — a clean boolean
+// so callers (e.g. setMistLevel's sleep-exit) can gate a follow-on write on the mode change
+// actually taking. Invalid/blank input and a failed cloud write return false.
 def setMode(mode){
     logDebug "setMode(${mode})"
-    if (!requireNonEmptyEnum(mode, "setMode")) return
+    if (!requireNonEmptyEnum(mode, "setMode")) return false
     String m = (mode as String).trim().toLowerCase()
-    if (!(m in ["auto","manual","sleep"])) { logError "Invalid mode: ${m}"; recordError("Invalid mode: ${m}", [method:"setHumidityMode"]); return }
+    if (!(m in ["auto","manual","sleep"])) { logError "Invalid mode: ${m}"; recordError("Invalid mode: ${m}", [method:"setHumidityMode"]); return false }
     ensureSwitchOn()
     // BP30 Layer 3: drop an identical mode write issued within the storm dedup window. An
     // out-of-window re-request always fires, so a drifted cloud state stays correctable from
     // Hubitat (see isDuplicateWrite). The turningOn/powerOnPending guard keeps an in-flight
     // power-on's establishment write from being suppressed. Layers 1+2 are the primary storm fix.
-    if (stormDuplicate("mode", m, "setMode")) return false
+    // A dedup-suppress means an identical mode write just fired within the window, so the device
+    // is already (heading to) mode m — return true so a sleep-exit caller proceeds rather than
+    // aborting on a redundant-but-correct request.
+    if (stormDuplicate("mode", m, "setMode")) return true
     // autoPro is the canonical API value for "auto" on Superior 6000S
     String apiMode = (m == "auto") ? "autoPro" : m
     def resp = hubBypass("setHumidityMode", [workMode: apiMode], "setHumidityMode(${apiMode})")
@@ -147,9 +153,11 @@ def setMode(mode){
         state.mode = m
         device.sendEvent(name:"mode", value: m)
         logInfo "Mode: ${m}"
+        return true
     } else {
         clearDuplicateWrite("mode")   // B1: failed write must not suppress an immediate retry
         reportWriteError("Mode write failed: ${m}", [method:"setHumidityMode"])
+        return false
     }
 }
 
@@ -168,13 +176,20 @@ def setMistLevel(level){
     Integer lvl = parseLevelOrNull(level)
     if (lvl == null) { logWarn "setMistLevel: ignoring non-numeric value '${level}'"; return }
     if (lvl <= 0) { off(); return }
-    // Sup6000S V2 firmware rejects setVirtualLevel while in sleep mode (inner code -1), so a
-    // positive-level mist write short-circuits during sleep mode before any cloud write or ensureSwitchOn.
-    if (device.currentValue("mode") == "sleep") {
-        logInfo "Skipping setMistLevel during sleep mode (Sup6000S firmware rejects preference writes in sleep mode; change mode first)"
-        return
-    }
     Integer clamped = Math.max(1, Math.min(9, lvl))
+    // BP24 SHOULD-ON: a positive mist-level command should take effect. Sup6000S V2 firmware
+    // rejects setVirtualLevel while in sleep mode (inner code -1), so RESOLVE the blocker rather
+    // than dead-ending: exit sleep first (switch to manual, which also powers the device on), then
+    // write the level. If the mode-exit cloud write FAILS, stop and do NOT emit a level the device
+    // never took (BP29): report and return. A slightly-stale mode read degrades gracefully either
+    // way — a false "sleep" just issues a harmless redundant manual write, a false non-"sleep" lets
+    // the firmware reject and reportWriteError surface it.
+    if (device.currentValue("mode") == "sleep") {
+        if (!setMode("manual")) {
+            logWarn "setMistLevel: could not exit sleep mode; mist level ${clamped} not applied"
+            return
+        }
+    }
     ensureSwitchOn()
     def resp = hubBypass("setVirtualLevel", [levelIdx: 0, virtualLevel: clamped, levelType: "mist"], "setVirtualLevel(${clamped})")
     if (httpOk(resp)) {

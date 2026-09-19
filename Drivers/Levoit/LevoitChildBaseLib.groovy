@@ -175,8 +175,12 @@ boolean isDuplicateWrite(String slot, value) {
 // isDuplicateWrite) otherwise. The turningOn/powerOnPending guard keeps an in-flight power-on's
 // establishment write from being suppressed. Callers keep their own `return` after a true result —
 // the value diverges by design (public setters return false = did-nothing; FanLib.sendLevel returns
-// true = already-at-target, a private helper whose callers discard the value). methodName + slot
-// only shape the debug line, matching each prior inline message byte-for-byte.
+// true = already-at-target, a private helper whose callers discard the value). A THIRD shape exists:
+// Superior 6000S.setMode is a PUBLIC setter whose dedup-suppress return value IS consumed by a
+// caller (setMistLevel's sleep-exit gates on it) — there it returns TRUE on dedup-suppress, because
+// an identical mode write within the window means the mode is already achieved, so the sleep-exit
+// should proceed rather than abort. methodName + slot only shape the debug line, matching each prior
+// inline message byte-for-byte.
 boolean stormDuplicate(String slot, value, String methodName) {
     if (!state.turningOn && !state.powerOnPending && isDuplicateWrite(slot, value)) {
         logDebug "${methodName}: identical ${slot} write within dedup window (storm duplicate); skipping"

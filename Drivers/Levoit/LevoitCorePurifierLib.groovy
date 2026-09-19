@@ -160,10 +160,21 @@ def off() {
 
 def toggle() {
     logDebug "toggle()"
-	if (device.currentValue("switch") == "on")
-		off()
-	else
-		on()
+    // WI-1: honor an in-flight power-on intent when choosing the toggle direction. The reported
+    // bug: from OFF, two rapid taps both read the switch attribute as "off" (the 1st tap's on() has
+    // not settled) and both call on() — the BP30 storm window then swallows the 2nd on(), leaving
+    // the device stuck ON when the user's 2nd tap meant OFF. state.powerOnPending persists for the
+    // whole BP30 power-on window (and singleThreaded serializes the taps), so a 2nd tap arriving
+    // during that window observes the pending power-on here and correctly toggles OFF. Outside an
+    // in-flight burst the device is settled, so device.currentValue("switch") is accurate — and
+    // reading it keeps toggle() consistent with ensureSwitchOn() and the rest of the fleet. Null
+    // (never-reported device) is treated as off.
+    String current = (state.turningOn || state.powerOnPending) ? "on"
+                     : (device.currentValue("switch") ?: "off")
+    if (current == "on")
+        off()
+    else
+        on()
 }
 
 // BP24: NO-ON — configures a device preference; powering on is not implied.
@@ -520,23 +531,16 @@ def handleDisplayOn(displayOn)
     logDebug "handleDisplayOn()"
     // displayOn is expected to be pre-normalized to lowercase by the setDisplay caller.
     // The payload coercion and event value both use it directly.
-
-    def result = false
-
-    parent.sendBypassRequest(device, [
-                data: [ "state": (displayOn == "on")],
-                "method": "setDisplay",
-                "source": "APP"
-            ]) { resp ->
-			if (checkHttpResponse("handleDisplayOn", resp))
-			{
-                logDebug "Set display"
-                device.sendEvent(name: "display", value: displayOn)
-                logInfo "Display: ${displayOn}"
-				result = true
-			}
-		}
-    return result
+    // BP29: httpOk()/reportWriteFailure() so a device-off inner rejection is a single WARN, not a
+    // false "Display" success (checkHttpResponse inspected HTTP status only). Matches Vital NO-ON.
+    def resp = hubBypass("setDisplay", ["state": (displayOn == "on")], "handleDisplayOn")
+    if (httpOk(resp)) {
+        logDebug "Set display"
+        device.sendEvent(name: "display", value: displayOn)
+        logInfo "Display: ${displayOn}"
+    } else {
+        reportWriteFailure("Display write failed", resp, [method:"handleDisplayOn"])
+    }
 }
 
 // BP24: NO-ON — configures a device preference; powering on is not implied.
@@ -552,19 +556,17 @@ def setChildLock(value) {
     String canon = canonOnOff(v)
     // C3 state-change gate: no-op when value matches current attribute (suppresses redundant events)
     if (device.currentValue("childLock") == canon) return
-    def result = false
-    parent.sendBypassRequest(device, [
-                data: [ child_lock: (canon == "on") ],
-                "method": "setChildLock",
-                "source": "APP"
-            ]) { resp ->
-        if (checkHttpResponse("setChildLock", resp)) {
-            device.sendEvent(name: "childLock", value: canon)
-            logInfo "Child lock (Display Lock): ${canon}"
-            result = true
-        }
+    // BP29: httpOk() detects a device-off inner rejection (11005000) that checkHttpResponse()
+    // (HTTP-status-only) silently treated as success — falsely emitting the attribute + logging
+    // success for a write the device rejected. reportWriteFailure() downgrades device-off to one
+    // WARN and logs/records genuine faults. Matches the blessed Vital NO-ON pattern.
+    def resp = hubBypass("setChildLock", [child_lock: (canon == "on")], "setChildLock(${canon})")
+    if (httpOk(resp)) {
+        device.sendEvent(name: "childLock", value: canon)
+        logInfo "Child lock (Display Lock): ${canon}"
+    } else {
+        reportWriteFailure("Child lock write failed", resp, [method:"setChildLock"])
     }
-    return result
 }
 
 def setTimer(seconds) {
@@ -572,55 +574,43 @@ def setTimer(seconds) {
     int secs = safeIntArg(seconds, 0)
     logDebug "setTimer(${secs}s)"
     if (secs <= 0) { cancelTimer(); return }
-    def result = false
-    parent.sendBypassRequest(device, [
-                data: [ action: "off", total: secs ],
-                "method": "addTimer",
-                "source": "APP"
-            ]) { resp ->
-        if (checkHttpResponse("setTimer", resp)) {
-            // Type-guard: a non-JSON body makes resp.data a String; the .result read would throw.
-            def tid = (resp?.data instanceof Map) ? resp.data.result?.id : null
-            if (tid != null) state.timerId = tid
-            logInfo "Timer set: power off in ${secs}s (id=${tid})"
-            result = true
-        }
+    // BP29: httpOk()/reportWriteFailure() so a device-off inner rejection is a single WARN, not a
+    // false "Timer set" success. Matches the blessed Vital NO-ON pattern.
+    def resp = hubBypass("addTimer", [action: "off", total: secs], "setTimer(${secs}s)")
+    if (httpOk(resp)) {
+        // Type-guard: a non-JSON body makes resp.data a String; the .result read would throw.
+        def tid = (resp?.data instanceof Map) ? resp.data.result?.id : null
+        if (tid != null) state.timerId = tid
+        logInfo "Timer set: power off in ${secs}s (id=${tid})"
+    } else {
+        reportWriteFailure("Timer set failed", resp, [method:"setTimer"])
     }
-    return result
 }
 
 def cancelTimer() {
     logDebug "cancelTimer()"
     if (!state.timerId) { logDebug "No active timer to cancel"; return }
-    def result = false
-    parent.sendBypassRequest(device, [
-                data: [ id: state.timerId ],
-                "method": "delTimer",
-                "source": "APP"
-            ]) { resp ->
-        if (checkHttpResponse("cancelTimer", resp)) {
-            state.remove("timerId")
-            logInfo "Timer cancelled"
-            result = true
-        }
+    // BP29: httpOk()/reportWriteFailure() so a device-off inner rejection is a single WARN, not a
+    // false "Timer cancelled" success. Matches the blessed Vital NO-ON pattern.
+    def resp = hubBypass("delTimer", [id: state.timerId], "cancelTimer")
+    if (httpOk(resp)) {
+        state.remove("timerId")
+        logInfo "Timer cancelled"
+    } else {
+        reportWriteFailure("Timer cancel failed", resp, [method:"cancelTimer"])
     }
-    return result
 }
 
 def resetFilter() {
     logDebug "resetFilter()"
-    def result = false
-    parent.sendBypassRequest(device, [
-                data: [:],
-                "method": "resetFilter",
-                "source": "APP"
-            ]) { resp ->
-        if (checkHttpResponse("resetFilter", resp)) {
-            logInfo "Filter life reset"
-            result = true
-        }
+    // BP29: httpOk()/reportWriteFailure() so a device-off inner rejection is a single WARN, not a
+    // false "Filter life reset" success. Matches the blessed Vital NO-ON pattern.
+    def resp = hubBypass("resetFilter", [:], "resetFilter")
+    if (httpOk(resp)) {
+        logInfo "Filter life reset"
+    } else {
+        reportWriteFailure("Filter reset failed", resp, [method:"resetFilter"])
     }
-    return result
 }
 
 def checkHttpResponse(action, resp) {

@@ -709,6 +709,31 @@ class LevoitOasisMist1000SSpec extends HubitatSpec {
         testParent.allRequests.find { it.method == "setNightLightStatus" } == null
     }
 
+    // WI-4 (BP25): the brightness path must canonicalize the on/off arg the same way the toggle
+    // path does. A truthy-variant / garbage OFF arg ("false", "0", "no", "disable") with a positive
+    // brightness must NOT invert into an ON write. The toggle path already uses canonOnOff(); the
+    // brightness path previously used a literal `nl == "off"` check that only matched the exact
+    // string "off", so any other off-form turned the nightlight ON.
+    // NON-VACUITY: reverting to `if (nl == "off") br = 0` leaves br positive for these inputs,
+    // so nightLightSwitch becomes 1 (ON) and the assertions go RED.
+    @Unroll
+    def "WI-4: setNightlight('#offArg', 70) canonicalizes to OFF (brightness 0, nightLightSwitch 0), not an inverted ON"() {
+        given:
+        state.deviceType = "LUH-M101S-WEUR"
+
+        when: "a truthy-variant/garbage off arg arrives with a positive brightness"
+        driver.setNightlight(offArg, 70)
+
+        then: "brightness path forces brightness 0 + nightLightSwitch 0 (OFF), never an ON write"
+        def call = testParent.allRequests.find { it.method == "setLightStatus" }
+        call != null
+        call.data.brightness       == 0
+        call.data.nightLightSwitch == 0
+
+        where:
+        offArg << ["false", "0", "no", "disable"]
+    }
+
     // -------------------------------------------------------------------------
     // No warm mist: driver has no setWarmMistLevel command
     // -------------------------------------------------------------------------

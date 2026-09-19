@@ -290,7 +290,10 @@ def setNightlight(onOff, brightness = null){
     } else {
         // Brightness control -- use setLightStatus (pyvesync set_nightlight_brightness path)
         br = Math.max(0, Math.min(100, br))
-        if (nl == "off") br = 0
+        // BP25: derive canonical on/off via the same helper the toggle path uses, so a truthy-variant
+        // or garbage off arg ("false", "0", "no", "disable") with a positive brightness cannot invert
+        // into an ON write. A literal `nl == "off"` check only caught the exact string "off".
+        if (canonOnOff(nl) != "on") br = 0
         Integer nlSwitch = (br > 0) ? 1 : 0
         def resp = hubBypass("setLightStatus", [brightness: br, nightLightSwitch: nlSwitch], "setLightStatus(brightness=${br})")
         if (httpOk(resp)) {

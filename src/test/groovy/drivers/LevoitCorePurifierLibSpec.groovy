@@ -26,7 +26,8 @@ import support.HubitatSpec
  *   setLevel(value, dur) — 2-arg overload delegates to per-driver 1-arg
  *
  * Group 1 dispatch-to-host helpers (load-bearing for Phase 2c):
- *   toggle()             — reads currentValue("switch") + dispatches on/off
+ *   toggle()             — resolves the switch direction (BP30 power-on intent gate, else
+ *                          currentValue("switch")) + dispatches on/off
  *   handleSpeed(speed)   — calls host's mapSpeedToInteger; sendBypassRequest
  *   handleMode(mode)     — sends setPurifierMode with raw mode string
  *   handlePower(on)      — sends setSwitch with enabled bool
@@ -226,7 +227,7 @@ class LevoitCorePurifierLibSpec extends HubitatSpec {
     }
 
     // -------------------------------------------------------------------------
-    // Group 1: toggle() — currentValue("switch") dispatch
+    // Group 1: toggle() — resolves switch direction (BP30 intent gate / currentValue) + dispatches
     // -------------------------------------------------------------------------
 
     def "toggle() when switch is on dispatches to off()"() {
@@ -250,6 +251,234 @@ class LevoitCorePurifierLibSpec extends HubitatSpec {
 
         then: "setSwitch enabled=true sent (on() path)"
         testParent.allRequests.any { it.method == "setSwitch" && it.data.enabled == true }
+    }
+
+    // WI-1: toggle() must decide direction from the freshest available state, never the
+    // request-cached device.currentValue("switch"). The canonical bug: a 1st tap from off calls
+    // on() (opening the BP30 power-on window); the switch attribute is still async-stale "off"; a
+    // 2nd rapid tap read that stale "off" via currentValue and called on() AGAIN, which the storm
+    // window then swallowed — leaving the device stuck ON when the 2nd tap meant OFF. The fix
+    // treats an in-flight power-on intent (state.turningOn / state.powerOnPending) as "on" so the
+    // 2nd tap turns the device off.
+    // NON-VACUITY: reverting to `device.currentValue("switch")` makes the read return the stale
+    // "off"; on() is then re-invoked and the open storm window suppresses it, so NO power-off is
+    // issued — the first assertion goes RED.
+    def "toggle() with an in-flight power-on (BP30 window open) turns OFF, not a swallowed 2nd on (WI-1)"() {
+        given: "a power-on is in flight (window open) while the switch attribute still reads stale 'off'"
+        testDevice.events.add([name: "switch", value: "off"])
+        state.powerOnPending = true
+        state.powerOnWindowAt = 1745000000000L   // now() in-harness -> window is open
+        state.remove("turningOn")
+        state.remove("turningOff")
+        testParent.allRequests.clear()
+
+        when: "a 2nd rapid tap arrives"
+        driver.toggle()
+
+        then: "toggle resolves the direction from the pending intent and issues a power-OFF"
+        testParent.allRequests.any { it.method == "setSwitch" && it.data.enabled == false }
+
+        and: "no redundant power-ON is issued (the cached-read bug would call on(), swallowed by the window -> stuck on)"
+        !testParent.allRequests.any { it.method == "setSwitch" && it.data.enabled == true }
+    }
+
+    // -------------------------------------------------------------------------
+    // WI-3: Core NO-ON setters detect device-off inner rejections (BP29)
+    //
+    // checkHttpResponse() inspected HTTP status only, so a device-off inner code (11005000)
+    // arriving as HTTP 200 was treated as SUCCESS — the setter emitted the attribute and logged
+    // success for a write the device actually rejected. The NO-ON setters now use httpOk() +
+    // reportWriteFailure(), matching the blessed Vital pattern: device-off -> one WARN, no ERROR,
+    // and NO attribute emit.
+    // NON-VACUITY: reverting setChildLock to the checkHttpResponse form makes the HTTP-200
+    // device-off response read as success -> childLock='on' IS emitted and no WARN fires -> both
+    // the no-emit and the WARN assertions go RED.
+    // -------------------------------------------------------------------------
+
+    private Map deviceOffResponse() {
+        // HTTP 200 + inner result.code == BYPASS_DEVICE_IS_OFF (11005000)
+        return [status: 200, data: [code: 0, result: [code: 11005000, result: [:], traceId: "t"], traceId: "t"]]
+    }
+
+    def "setChildLock device-off rejection (inner 11005000) does NOT emit childLock and WARNs, not ERRORs (WI-3 BP29)"() {
+        given: "childLock currently off; the cloud will reject with BYPASS_DEVICE_IS_OFF"
+        settings.descriptionTextEnable = true
+        testDevice.events.add([name: "childLock", value: "off"])
+        testParent.cannedResponse = deviceOffResponse()
+        testParent.allRequests.clear()
+
+        when:
+        driver.setChildLock("on")
+
+        then: "the write was attempted"
+        testParent.allRequests.any { it.method == "setChildLock" }
+
+        and: "no childLock='on' event emitted — a device-off rejection is NOT a success"
+        !testDevice.events.any { it.name == "childLock" && it.value == "on" }
+
+        and: "exactly the BP29 device-off signalling: one WARN, no ERROR"
+        testLog.warns.any { it.toLowerCase().contains("device is off") }
+        testLog.errors.isEmpty()
+    }
+
+    def "setChildLock success still emits childLock and logs info (WI-3 happy path unchanged)"() {
+        given: "childLock off; default OK response"
+        settings.descriptionTextEnable = true
+        testDevice.events.add([name: "childLock", value: "off"])
+        testParent.allRequests.clear()
+
+        when:
+        driver.setChildLock("on")
+
+        then: "the attribute is emitted on a genuine success"
+        testDevice.events.any { it.name == "childLock" && it.value == "on" }
+        testLog.errors.isEmpty()
+    }
+
+    // Per-site device-off regression guards for the OTHER 4 migrated NO-ON setters (handleDisplayOn,
+    // setTimer, cancelTimer, resetFilter) — the whole point of the WI-3 migration was that
+    // checkHttpResponse (HTTP-status-only) treated a device-off inner rejection (11005000, arriving
+    // as HTTP 200) as SUCCESS. Each pair proves: (device-off) NO state/attribute change + one WARN
+    // "device is off" + no ERROR; (success) the state/attribute change fires + no ERROR.
+    // NON-VACUITY: each device-off test goes RED if its setter is reverted to the checkHttpResponse
+    // form — HTTP 200 would then read as success, so the emit/state-change would happen and no WARN
+    // would fire.
+
+    def "handleDisplayOn device-off rejection does NOT emit display and WARNs, not ERRORs (WI-3 BP29)"() {
+        given:
+        settings.descriptionTextEnable = true
+        testParent.cannedResponse = deviceOffResponse()
+        testParent.allRequests.clear()
+
+        when:
+        driver.handleDisplayOn("on")
+
+        then: "the setDisplay write was attempted"
+        testParent.allRequests.any { it.method == "setDisplay" }
+
+        and: "no display event emitted — device-off is not a success"
+        !testDevice.events.any { it.name == "display" }
+
+        and: "one WARN (device off), no ERROR"
+        testLog.warns.any { it.toLowerCase().contains("device is off") }
+        testLog.errors.isEmpty()
+    }
+
+    def "handleDisplayOn success emits display and logs info (WI-3 happy path)"() {
+        given:
+        settings.descriptionTextEnable = true
+        testParent.allRequests.clear()
+
+        when:
+        driver.handleDisplayOn("on")
+
+        then:
+        testDevice.events.any { it.name == "display" && it.value == "on" }
+        testLog.errors.isEmpty()
+    }
+
+    def "setTimer device-off rejection does NOT set state.timerId and WARNs, not ERRORs (WI-3 BP29)"() {
+        given:
+        settings.descriptionTextEnable = true
+        state.remove("timerId")
+        testParent.cannedResponse = deviceOffResponse()
+        testParent.allRequests.clear()
+
+        when:
+        driver.setTimer(300)
+
+        then: "the addTimer write was attempted"
+        testParent.allRequests.any { it.method == "addTimer" }
+
+        and: "state.timerId was NOT set — device-off is not a success"
+        state.timerId == null
+
+        and: "one WARN (device off), no ERROR"
+        testLog.warns.any { it.toLowerCase().contains("device is off") }
+        testLog.errors.isEmpty()
+    }
+
+    def "setTimer success sets state.timerId and logs info (WI-3 happy path)"() {
+        given: "success envelope carrying a timer id at data.result.id (Core single-wrap shape)"
+        settings.descriptionTextEnable = true
+        state.remove("timerId")
+        testParent.cannedResponse = [status: 200, data: [code: 0, result: [code: 0, id: 42, result: [:], traceId: "t"], traceId: "t"]]
+        testParent.allRequests.clear()
+
+        when:
+        driver.setTimer(300)
+
+        then:
+        state.timerId == 42
+        testLog.errors.isEmpty()
+    }
+
+    def "cancelTimer device-off rejection retains state.timerId and WARNs, not ERRORs (WI-3 BP29)"() {
+        given: "an active timer to cancel"
+        settings.descriptionTextEnable = true
+        state.timerId = 99
+        testParent.cannedResponse = deviceOffResponse()
+        testParent.allRequests.clear()
+
+        when:
+        driver.cancelTimer()
+
+        then: "the delTimer write was attempted"
+        testParent.allRequests.any { it.method == "delTimer" }
+
+        and: "state.timerId is retained — device-off is not a success"
+        state.timerId == 99
+
+        and: "one WARN (device off), no ERROR"
+        testLog.warns.any { it.toLowerCase().contains("device is off") }
+        testLog.errors.isEmpty()
+    }
+
+    def "cancelTimer success removes state.timerId (WI-3 happy path)"() {
+        given:
+        settings.descriptionTextEnable = true
+        state.timerId = 99
+        testParent.allRequests.clear()
+
+        when:
+        driver.cancelTimer()
+
+        then:
+        state.timerId == null
+        testLog.errors.isEmpty()
+    }
+
+    def "resetFilter device-off rejection does NOT log success and WARNs, not ERRORs (WI-3 BP29)"() {
+        given:
+        settings.descriptionTextEnable = true
+        testParent.cannedResponse = deviceOffResponse()
+        testParent.allRequests.clear()
+
+        when:
+        driver.resetFilter()
+
+        then: "the resetFilter write was attempted"
+        testParent.allRequests.any { it.method == "resetFilter" }
+
+        and: "no success info logged — device-off is not a success"
+        !testLog.infos.any { it.contains("Filter life reset") }
+
+        and: "one WARN (device off), no ERROR"
+        testLog.warns.any { it.toLowerCase().contains("device is off") }
+        testLog.errors.isEmpty()
+    }
+
+    def "resetFilter success logs 'Filter life reset' (WI-3 happy path)"() {
+        given:
+        settings.descriptionTextEnable = true
+        testParent.allRequests.clear()
+
+        when:
+        driver.resetFilter()
+
+        then:
+        testLog.infos.any { it.contains("Filter life reset") }
+        testLog.errors.isEmpty()
     }
 
     // -------------------------------------------------------------------------
