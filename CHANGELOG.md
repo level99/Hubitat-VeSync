@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **EverestAir and Sprout Air no longer report a fan speed the device never reached when a "sleep", "auto", or "on" command fails.** Setting the fan-speed control to sleep, auto, or on optimistically updated the speed tile before the command was confirmed, so a failed cloud write left the dashboard (and any Rule Machine "if speed is …" rule) showing a speed the device never actually took. Those tiles now update only after the underlying mode/power-on write succeeds, matching the low/medium/high/off paths which already behaved this way.
+- **The Vital 100S/200S no longer show the fan running when a "sleep" command fails.** Setting the fan-speed control to sleep optimistically marked the device active before the sleep-mode change was confirmed, so a failed cloud write left the speed tile (and any Rule Machine speed condition) showing the device as on when it never entered sleep. The tile now updates only after the sleep-mode write succeeds, matching the low/medium/high paths.
 
 ## [2.10] - 2026-07-16
 

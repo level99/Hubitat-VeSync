@@ -297,7 +297,15 @@ def setSpeed(spd) {
     // A1-delegation: the "speed" slot is already recorded; if the delegated setMode("sleep") FAILS,
     // clear it so a same-value setSpeed("sleep") retry is not falsely suppressed.
     // B1 fail-safe: the delegated setter's false can mean a genuine failure OR its own dedup-suppress; clearing the outer slot on either is harmless (inner write stays deduped -> no extra cloud write).
-    if (s == "sleep") { if (!setMode("sleep")) clearDuplicateWrite("speed"); device.sendEvent(name:"speed", value:"on"); return }
+    // BP29: write-gate the optimistic speed emit on setMode's success. A failed sleep write must not
+    // report speed:"on" for a device that never entered sleep (matches the manual branch below, the
+    // Core setSpeed fix, and the V2-Air lib). setMode also emits speed:"on" itself on success, so the
+    // success path is unchanged (Hubitat dedupes the same-value event); only the failure path stops emitting.
+    if (s == "sleep") {
+        if (setMode("sleep")) device.sendEvent(name:"speed", value:"on")
+        else clearDuplicateWrite("speed")
+        return
+    }
 
     // setLevel establishes manual mode + speed atomically; no setMode("manual") pre-call needed (V2 quirk)
     def lvl = mapSpeedToInteger(s)

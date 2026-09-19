@@ -740,6 +740,25 @@ class LevoitVital200SSpec extends HubitatSpec {
         testLog.warns.any { it.contains("setSpeed") }
     }
 
+    def "setSpeed('sleep') does NOT emit speed 'on' when the sleep-mode write fails (BP29 write-gated)"() {
+        // The sleep branch delegates to setMode('sleep') and previously emitted speed:'on'
+        // UNCONDITIONALLY -- a failed mode write reported the device in sleep when it never got
+        // there. Now the emit is gated on setMode's success (same as the manual branch + the V2-Air lib).
+        given: "device on; the cloud rejects the sleep-mode write (inner -1)"
+        settings.descriptionTextEnable = false
+        testDevice.events.add([name: "switch", value: "on"])
+        testParent.cannedResponse = TestParent.innerErrorResponse()
+
+        when: "setSpeed('sleep') is called but the setPurifierMode write fails"
+        driver.setSpeed("sleep")
+
+        then: "the mode write was attempted"
+        testParent.allRequests.find { it.method == "setPurifierMode" } != null
+
+        and: "speed was NOT optimistically emitted as 'on' for a device that never entered sleep"
+        lastEventValue("speed") != "on"
+    }
+
     // -------------------------------------------------------------------------
     // C3: state-change gate — setChildLock and setDisplay
     // -------------------------------------------------------------------------
