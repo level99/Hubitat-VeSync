@@ -45,19 +45,27 @@ test {
     // are identical across all fork counts.
     maxParallelForks = 2
 
-    // The Spock harness reads driver/library source and pyvesync fixtures from the
-    // filesystem AT RUNTIME (HubitatSpec GroovyClassLoader.parseClass on
-    // Drivers/Levoit/*.groovy; loadFixture on tests/fixtures/*), NOT as
-    // compileTestGroovy inputs. Declare them as task inputs so Gradle's up-to-date
-    // check sees a driver/fixture edit and RE-EXECUTES the tests — without recompiling
-    // the specs — and correctly reports UP-TO-DATE when nothing changed. Without this,
-    // a bare `./gradlew test` reports UP-TO-DATE after a driver edit and skips (a false
-    // GREEN), which is why every driver-only change previously needed the blanket
-    // `--rerun-tasks` that recompiles all specs on every run.
+    // The Spock harness reads several trees from the filesystem AT RUNTIME (not as
+    // compileTestGroovy inputs), so Gradle can't see them change unless we declare
+    // them as task inputs. Every runtime-read path MUST be listed here — a missing
+    // one lets `./gradlew test` report UP-TO-DATE after that file changes and SKIP,
+    // a false GREEN (the exact failure this wiring exists to kill). The complete set
+    // of runtime reads, from a `new File(` sweep of src/test/groovy:
+    //   - Drivers/Levoit/*.groovy      — HubitatSpec GroovyClassLoader.parseClass (driver + libs)
+    //   - tests/fixtures/*             — loadFixture (our driver fixtures)
+    //   - tests/pyvesync-fixtures/*    — PyvesyncCoverageSpec (vendored pyvesync fixtures)
+    //   - .github/ISSUE_TEMPLATE/bug_report.yml — LevoitDiagnosticsLibSpec (field-id lockstep)
+    // Declaring them lets a driver/fixture/template edit RE-EXECUTE the tests without
+    // recompiling the specs, and report UP-TO-DATE only when nothing changed. If a new
+    // runtime read is added to any spec, add its path here too (re-run the sweep).
     inputs.files(fileTree('Drivers/Levoit') { include '**/*.groovy' })
         .withPropertyName('driverAndLibrarySources')
     inputs.files(fileTree('tests/fixtures'))
-        .withPropertyName('pyvesyncFixtures')
+        .withPropertyName('driverFixtures')
+    inputs.files(fileTree('tests/pyvesync-fixtures'))
+        .withPropertyName('vendoredPyvesyncFixtures')
+    inputs.file('.github/ISSUE_TEMPLATE/bug_report.yml')
+        .withPropertyName('issueTemplate')
 
     testLogging {
         events 'started', 'passed', 'skipped', 'failed'
