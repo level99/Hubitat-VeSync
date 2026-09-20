@@ -20,10 +20,11 @@ NOT walk `src/test/groovy` — a per-file rule gated there would never run.
 Escape hatch: a line carrying a trailing `// nofail-ok` comment is skipped (for the rare
 legitimate reflexivity/determinism assertion). Use sparingly, with a reason.
 
-Zero-false-positive by construction: the operand alternation is conservative (it does NOT
-match indexed `a[0]` or arg-bearing `foo(x)` operands), and a self-comparison is never a
-legitimate assertion. (Measured 2026-09-19: 0 occurrences across the spec corpus — this is
-a preventive guard.)
+Zero-false-positive by construction: comments AND string-literal contents are removed first
+(so `msg.contains("x == x")` — where `x == x` is string DATA, not an assertion — is not
+flagged), the operand alternation is conservative (it does NOT match indexed `a[0]` or
+arg-bearing `foo(x)` operands), and a self-comparison is never a legitimate assertion.
+(Measured: 0 occurrences across the spec corpus — this is a preventive guard.)
 """
 
 import re
@@ -47,8 +48,10 @@ def check_rule60_spec_vacuity(repo_root: Path, config: dict):
     if not spec_root.is_dir():
         return findings
 
-    # clean_source strips comments so a `//`-commented example is not scanned as code.
-    from lint_rules.groovy_lite import clean_source
+    # clean_source_and_strings strips comments AND blanks string-literal contents, so a
+    # `//`-commented example OR an identical-operand comparison that is really string data
+    # (e.g. `msg.contains("x == x")`) is not scanned as a real assertion.
+    from lint_rules.groovy_lite import clean_source_and_strings
 
     for path in sorted(spec_root.rglob("*.groovy")):
         try:
@@ -56,7 +59,7 @@ def check_rule60_spec_vacuity(repo_root: Path, config: dict):
         except OSError:
             continue
         raw_lines = raw_text.splitlines()
-        _, cleaned_lines = clean_source(raw_text)
+        _, cleaned_lines = clean_source_and_strings(raw_text)
         file_rel = str(path.relative_to(repo_root)).replace("\\", "/")
 
         for i, cleaned in enumerate(cleaned_lines):

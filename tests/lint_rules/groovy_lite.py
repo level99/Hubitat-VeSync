@@ -79,6 +79,64 @@ def clean_source(raw_text):
     return no_blocks, cleaned_lines
 
 
+def blank_string_literals(source):
+    """
+    Return ``source`` with the CONTENTS of string literals replaced by spaces,
+    keeping the delimiters and preserving line count. This lets structural
+    regexes avoid matching code-looking text that is really string DATA — e.g.
+    an assertion whose message contains ``x == x``, or a triple-quoted Groovy
+    snippet that contains ``class X extends Y``. Handles ``"``, ``'``, and
+    triple-quoted ``\"\"\"`` / ``'''`` strings, plus backslash escapes in the
+    single-line forms. Call on comment-stripped text (delimiters inside a
+    comment would otherwise be seen as a string opener).
+    """
+    out = []
+    i, n = 0, len(source)
+    while i < n:
+        three = source[i:i + 3]
+        if three == '"""' or three == "'''":
+            out.append(three)
+            i += 3
+            while i < n and source[i:i + 3] != three:
+                out.append('\n' if source[i] == '\n' else ' ')
+                i += 1
+            if i < n:                       # closing triple (absent = unterminated: fine)
+                out.append(three)
+                i += 3
+            continue
+        ch = source[i]
+        if ch == '"' or ch == "'":
+            out.append(ch)
+            i += 1
+            while i < n and source[i] != ch and source[i] != '\n':
+                if source[i] == '\\' and i + 1 < n:   # escape: blank the pair, keep length
+                    out.append('  ')
+                    i += 2
+                else:
+                    out.append(' ')
+                    i += 1
+            if i < n and source[i] == ch:   # closing quote (newline/EOF = unterminated: fine)
+                out.append(ch)
+                i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return ''.join(out)
+
+
+def clean_source_and_strings(raw_text):
+    """
+    Like clean_source but ALSO blanks string-literal contents. Returns
+    (cleaned_text, cleaned_lines) with block comments, string contents, and line
+    comments all removed — the right input for structural rules that must not
+    match code-looking text inside strings (spec_vacuity RULE60, spec_empty RULE61).
+    """
+    no_blocks = strip_block_comments(raw_text)
+    blanked = blank_string_literals(no_blocks)
+    cleaned_lines = strip_line_comments(blanked.splitlines())
+    return blanked, cleaned_lines
+
+
 def find_matching_brace(text, open_pos):
     """
     Given ``open_pos`` at (or before) an opening ``{`` in ``text``, return the

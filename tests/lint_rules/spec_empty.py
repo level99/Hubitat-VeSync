@@ -17,10 +17,13 @@ zero-false-positive by construction:
   - Only CONCRETE spec classes are checked (`extends …Spec` / `…Specification`);
     `abstract` base classes like `HubitatSpec` are excluded (they legitimately
     hold zero feature methods).
-  - A feature method is the Spock string-named form `def "..."(` / `void "..."(`;
-    helper methods (identifier names) are correctly not counted.
-  - Comments are stripped first, so a commented-out feature method does NOT keep a
-    hollow class alive.
+  - A feature method is the Spock string-named form `def "..."(` / `void "..."(`,
+    allowing same-line leading annotations (`@Unroll def "..."`); helper methods
+    (identifier names) are correctly not counted.
+  - Comments are stripped AND string-literal contents are blanked first, so a
+    commented-out feature method does NOT keep a hollow class alive, and a
+    `class X extends Y` appearing inside a triple-quoted string is NOT mistaken for
+    a real class declaration.
 
 Repo-level (globs the Spock spec tree itself) because `lint.py`'s per-file
 collection does NOT walk `src/test/groovy` — a per-file rule gated there would
@@ -39,9 +42,10 @@ from lint_rules._helpers import make_finding_for_file
 SPEC_GLOB_ROOT = ("src", "test", "groovy")
 
 _CLASS_RE = re.compile(r'^\s*(?P<abstract>abstract\s+)?class\s+(?P<name>\w+)\s+extends\s+(?P<parent>[\w.]+)')
-# Spock feature method: `def "text"(` or `void "text"(` (string-named). Helper methods
-# use identifier names and are correctly not matched.
-_FEATURE_RE = re.compile(r'^\s*(?:def|void)\s+"')
+# Spock feature method: `def "text"(` or `void "text"(` (string-named), optionally preceded
+# on the same line by one or more annotations (`@Unroll def "..."`, `@PendingFeature def "..."`).
+# Helper methods use identifier names and are correctly not matched.
+_FEATURE_RE = re.compile(r'^\s*(?:@\w+(?:\([^)]*\))?\s+)*(?:def|void)\s+"')
 _ANNOTATION_RE = re.compile(r'^\s*@')
 _IGNORE_RE = re.compile(r'^\s*@(?:spock\.lang\.)?Ignore\b')
 _SUPPRESS = "nofail-ok"
@@ -58,7 +62,7 @@ def check_rule61_spec_empty(repo_root: Path, config: dict):
     if not spec_root.is_dir():
         return findings
 
-    from lint_rules.groovy_lite import clean_source
+    from lint_rules.groovy_lite import clean_source_and_strings
 
     for path in sorted(spec_root.rglob("*Spec.groovy")):
         try:
@@ -66,7 +70,7 @@ def check_rule61_spec_empty(repo_root: Path, config: dict):
         except OSError:
             continue
         raw_lines = raw_text.splitlines()
-        _, cleaned_lines = clean_source(raw_text)
+        _, cleaned_lines = clean_source_and_strings(raw_text)
         file_rel = str(path.relative_to(repo_root)).replace("\\", "/")
 
         # Collect every class declaration in file order (classes here are flat /

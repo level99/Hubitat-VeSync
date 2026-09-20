@@ -10959,6 +10959,16 @@ class TestRule60SpecVacuity:
             findings = check_rule60_spec_vacuity(repo_root=root, config={})
         assert not self._fails(findings), "a `// nofail-ok` line must be skipped"
 
+    def test_identical_operands_inside_string_not_flagged(self):
+        # Identical operands that are string DATA (not a real assertion) must NOT be flagged.
+        from lint_rules.spec_vacuity import check_rule60_spec_vacuity
+        for line in ['ex.message.contains("a == a")', 'log.any { it.contains("5 == 5") }',
+                     'result.msg == "code x != x path"']:
+            with tempfile.TemporaryDirectory() as td:
+                root = self._build(td, f"then:\n    {line}\n")
+                findings = check_rule60_spec_vacuity(repo_root=root, config={})
+            assert not self._fails(findings), f"string-data operands must NOT be flagged: `{line}`"
+
     def test_real_specs_pass(self):
         # The real spec corpus must be clean today (measured: 0 structural-vacuity shapes).
         from lint_rules.spec_vacuity import check_rule60_spec_vacuity
@@ -11052,6 +11062,28 @@ class TestRule61SpecEmpty:
             root = self._build(td, body)
             findings = check_rule61_spec_empty(repo_root=root, config={})
         assert not self._fails(findings), "a `// nofail-ok` class line must be skipped"
+
+    def test_inline_annotated_feature_counts(self):
+        # A same-line-annotated feature (@Unroll def "...") is a real feature — must count.
+        from lint_rules.spec_empty import check_rule61_spec_empty
+        body = ("package drivers\nclass QuxSpec extends HubitatSpec {\n"
+                '    @Unroll def "inline annotated #x"() { expect: x }\n}\n')
+        with tempfile.TemporaryDirectory() as td:
+            root = self._build(td, body)
+            findings = check_rule61_spec_empty(repo_root=root, config={})
+        assert not self._fails(findings), "an inline-annotated feature must count (not flagged empty)"
+
+    def test_class_decl_inside_string_not_flagged(self):
+        # A `class X extends Y` inside a triple-quoted string is data, not a real class decl —
+        # it must not create a fake class span that leaves the real class looking empty.
+        from lint_rules.spec_empty import check_rule61_spec_empty
+        body = ('package drivers\nclass BarSpec extends HubitatSpec {\n'
+                '    def src = """\nclass Injected extends HubitatSpec { }\n"""\n'
+                + self._FEATURE + '}\n')
+        with tempfile.TemporaryDirectory() as td:
+            root = self._build(td, body)
+            findings = check_rule61_spec_empty(repo_root=root, config={})
+        assert not self._fails(findings), "a class decl inside a string must NOT trip RULE61"
 
     def test_real_specs_pass(self):
         # Every concrete spec class in the corpus must own >=1 feature method today.
