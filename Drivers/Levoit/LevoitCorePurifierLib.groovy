@@ -169,7 +169,16 @@ def toggle() {
     // in-flight burst the device is settled, so device.currentValue("switch") is accurate — and
     // reading it keeps toggle() consistent with ensureSwitchOn() and the rest of the fleet. Null
     // (never-reported device) is treated as off.
-    String current = (state.turningOn || state.powerOnPending) ? "on"
+    //
+    // The powerOnPending gate is bounded by the SAME staleness window beginPowerOnWindow() uses:
+    // powerOnPending persists in state, and Core declares no Initialize capability, so a lost
+    // clearPowerOnWindow timer or a hub reboot mid-window can leave it stale-true. Without the
+    // elapsed bound a later external OFF (which never clears the flag) would make the next tap
+    // toggle the wrong direction. Treating a >POWER_ON_WINDOW_MS-old pending as not-pending keeps
+    // toggle() and beginPowerOnWindow() consistent on what "in flight" means.
+    Long openedAt = (state.powerOnWindowAt ?: 0L) as Long
+    boolean powerOnInFlight = state.powerOnPending && (now() - openedAt) < POWER_ON_WINDOW_MS
+    String current = (state.turningOn || powerOnInFlight) ? "on"
                      : (device.currentValue("switch") ?: "off")
     if (current == "on")
         off()

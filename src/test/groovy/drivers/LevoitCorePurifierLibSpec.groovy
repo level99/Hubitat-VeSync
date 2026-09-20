@@ -291,6 +291,28 @@ class LevoitCorePurifierLibSpec extends HubitatSpec {
         !testParent.allRequests.any { it.method == "setSwitch" && it.data.enabled == true }
     }
 
+    def "toggle() ignores a STALE powerOnPending (window elapsed) and toggles from the real switch state (WI-1)"() {
+        given: "powerOnPending is left true but its window opened longer ago than POWER_ON_WINDOW_MS"
+        // Repro: the clearPowerOnWindow timer was lost (async boundary) or the hub rebooted mid-window
+        // (Core has no Initialize capability to clear persisted state); the device was then turned OFF
+        // externally, which never clears the flag. The switch attribute now correctly reads 'off'.
+        testDevice.events.add([name: "switch", value: "off"])
+        state.powerOnPending = true
+        state.powerOnWindowAt = 1745000000000L - 5000L   // opened 5s ago — stale (> POWER_ON_WINDOW_MS = 4000ms)
+        state.remove("turningOn")
+        state.remove("turningOff")
+        testParent.allRequests.clear()
+
+        when: "the user taps toggle intending ON"
+        driver.toggle()
+
+        then: "the stale pending is disregarded (bounded like beginPowerOnWindow) -> direction from switch='off' -> power-ON"
+        testParent.allRequests.any { it.method == "setSwitch" && it.data.enabled == true }
+
+        and: "no wrong-direction power-OFF is issued (the unbounded gate would have read 'on' and called off())"
+        !testParent.allRequests.any { it.method == "setSwitch" && it.data.enabled == false }
+    }
+
     // -------------------------------------------------------------------------
     // WI-3: Core NO-ON setters detect device-off inner rejections (BP29)
     //
