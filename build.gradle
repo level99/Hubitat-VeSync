@@ -64,8 +64,13 @@ test {
         .withPropertyName('driverFixtures')
     inputs.files(fileTree('tests/pyvesync-fixtures'))
         .withPropertyName('vendoredPyvesyncFixtures')
+    // optional(true): a fileTree tolerates an absent dir, but inputs.file() hard-requires the
+    // path — without this, a deleted/relocated template (or a sparse checkout) would fail the
+    // WHOLE test task with a cryptic Gradle error instead of letting LevoitDiagnosticsLibSpec
+    // fail with its own descriptive assertion.
     inputs.file('.github/ISSUE_TEMPLATE/bug_report.yml')
         .withPropertyName('issueTemplate')
+        .optional(true)
 
     testLogging {
         events 'started', 'passed', 'skipped', 'failed'

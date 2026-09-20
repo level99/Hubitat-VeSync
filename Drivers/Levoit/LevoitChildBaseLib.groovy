@@ -111,14 +111,23 @@ void ensureSwitchOn() {
 // This is the determinism layer; it is only sound BECAUSE the driver declares
 // singleThreaded:true (BP30 Layer 1) — that serializes command + async-callback
 // execution so these state reads/writes are race-free.
-boolean beginPowerOnWindow() {
-    Long nowMs = now()
+// Single source of truth for "a power-on is still in flight": the pending flag is set AND its
+// window opened less than POWER_ON_WINDOW_MS ago. The elapsed bound means a lost
+// clearPowerOnWindow timer or a hub reboot mid-window (Core declares no Initialize capability
+// to clear persisted state) cannot leave the window wedged open. Both beginPowerOnWindow()
+// (the storm guard) and toggle() (the direction gate) consult THIS so the two can never
+// disagree on what "in flight" means — a divergence would reintroduce the wrong-direction toggle.
+boolean powerOnWindowActive() {
     Long openedAt = (state.powerOnWindowAt ?: 0L) as Long
-    if (state.powerOnPending && (nowMs - openedAt) < POWER_ON_WINDOW_MS) {
+    return state.powerOnPending && (now() - openedAt) < POWER_ON_WINDOW_MS
+}
+
+boolean beginPowerOnWindow() {
+    if (powerOnWindowActive()) {
         return false
     }
     state.powerOnPending = true
-    state.powerOnWindowAt = nowMs
+    state.powerOnWindowAt = now()
     // B3: cancel any prior safety timer before arming a fresh one so timers cannot stack
     // (e.g. when the elapsed-time check reopens a window whose runInMillis is still pending).
     unschedule("clearPowerOnWindow")
