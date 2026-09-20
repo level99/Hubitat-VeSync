@@ -49,7 +49,7 @@ desktop.ini
 .env.local
 
 # Maintainer-local working notes. Public roadmap lives in ROADMAP.md.
-TODO.md
+TODO*.md
 
 # Scratch caches from research agents (HA cross-check, etc.)
 .tmp/
