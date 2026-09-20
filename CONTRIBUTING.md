@@ -47,7 +47,7 @@ Hubitat-VeSync/
 ├── src/test/groovy/drivers/              ← Spock unit-test specs (one per driver)
 ├── tests/
 │   ├── lint.py                            ← static lint orchestrator
-│   ├── lint_rules/                        ← 47 pluggable rules (BP1-30, RULE15-57)
+│   ├── lint_rules/                        ← pluggable lint rules (BP-pattern + convention checks)
 │   ├── lint_config.yaml                   ← frozen_driver_names, exemptions
 │   └── fixtures/*.yaml                    ← captured pyvesync API responses
 ├── levoitManifest.json                    ← HPM package manifest
@@ -258,7 +258,7 @@ The catalog itself lives in **`docs/BUG-PATTERNS.md`** (the single source of tru
 
 ## Conventions enforced by lint/tests
 
-The Spock harness + 47 lint rules catch a long tail of regressions. Most of these you don't need to memorize — you'll trip them, read the finding, fix. But a few are worth knowing up-front because they shape how a driver is written.
+The Spock harness + the lint rules catch a long tail of regressions. Most of these you don't need to memorize — you'll trip them, read the finding, fix. But a few are worth knowing up-front because they shape how a driver is written.
 
 ### High-leverage conventions
 
@@ -355,7 +355,7 @@ Two real instances where self-report failed and mechanical proof would have caug
 
 ### Bug-pattern catalog references
 
-The canonical bug-pattern catalog lives in **`docs/BUG-PATTERNS.md`** (BP1–BP29: symptom, root cause, fix scope, canonical fix, lint rule, regression coverage) — the single source of truth. Lint rules and Spock specs cite these numbers in finding/test-name strings; when you see `BP9` in a finding, that's catalog entry #9 (driver-name change orphan). **Read `docs/BUG-PATTERNS.md` before writing a new driver** — BP1 (3-signature `update()`), BP4 (V2-API field names), and BP12 (pref-seed) in particular shape how every driver is structured.
+The canonical bug-pattern catalog lives in **`docs/BUG-PATTERNS.md`** (symptom, root cause, fix scope, canonical fix, lint rule, regression coverage) — the single source of truth. Lint rules and Spock specs cite these numbers in finding/test-name strings; when you see `BP9` in a finding, that's catalog entry #9 (driver-name change orphan). **Read `docs/BUG-PATTERNS.md` before writing a new driver** — BP1 (3-signature `update()`), BP4 (V2-API field names), and BP12 (pref-seed) in particular shape how every driver is structured.
 
 ### Exemptions
 

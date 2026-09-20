@@ -10832,3 +10832,82 @@ class TestRule57SandboxForbiddenCalls:
         assert not self._fail_ids(findings), (
             f"A matching exemption must suppress the RULE57 finding, got: {findings}"
         )
+
+
+class TestRule59Docverify:
+    """
+    RULE59 (docverify): index docs name only things that exist.
+      check 1 — BP-catalog title range == highest BP entry
+      check 2 — every cited RULE<N> is defined (RULE<N>_example placeholders excluded)
+      check 3 — relative .md cross-refs resolve
+    """
+
+    @staticmethod
+    def _build(td, bp_doc=None, claude_doc=None, rule_ids=(13, 58)):
+        root = Path(td)
+        (root / "tests" / "lint_rules").mkdir(parents=True)
+        defs = "\n".join(f"def check_rule{n}(repo_root, config):\n    return []" for n in rule_ids)
+        (root / "tests" / "lint_rules" / "dummy.py").write_text(defs, encoding="utf-8")
+        (root / "docs").mkdir(parents=True, exist_ok=True)
+        if bp_doc is not None:
+            (root / "docs" / "BUG-PATTERNS.md").write_text(bp_doc, encoding="utf-8")
+        if claude_doc is not None:
+            (root / "CLAUDE.md").write_text(claude_doc, encoding="utf-8")
+        return root
+
+    @staticmethod
+    def _fail(findings, prefix):
+        return [f for f in findings if f["severity"] == "FAIL" and f["rule_id"].startswith(prefix)]
+
+    def test_real_repo_passes(self):
+        from lint_rules.docverify import check_rule59_docverify
+        fails = [f for f in check_rule59_docverify(repo_root=REPO_ROOT, config={})
+                 if f["severity"] == "FAIL"]
+        assert fails == [], f"RULE59 must pass on the real repo; got: {fails}"
+
+    def test_bp_catalog_extent_drift_fails(self):
+        from lint_rules.docverify import check_rule59_docverify
+        with tempfile.TemporaryDirectory() as td:
+            root = self._build(td, bp_doc="# Catalog (BP1-29)\n\n## BP1\n\n## BP30\n")
+            findings = check_rule59_docverify(repo_root=root, config={})
+        assert self._fail(findings, "RULE59_bp_catalog_extent"), (
+            f"Title BP1-29 but catalog defines BP30 — expected extent FAIL; got: {findings}")
+
+    def test_bp_subset_reference_not_flagged(self):
+        from lint_rules.docverify import check_rule59_docverify
+        with tempfile.TemporaryDirectory() as td:
+            root = self._build(
+                td, bp_doc="# Catalog (BP1-30)\n\n## BP1\n\n## BP30\n\nExisting BP1-23 get backfilled.\n")
+            findings = check_rule59_docverify(repo_root=root, config={})
+        assert not self._fail(findings, "RULE59_bp_catalog_extent"), (
+            f"Correct title + a BP1-23 subset reference must not FAIL; got: {findings}")
+
+    def test_undefined_rule_citation_fails_and_example_excluded(self):
+        from lint_rules.docverify import check_rule59_docverify
+        with tempfile.TemporaryDirectory() as td:
+            root = self._build(
+                td,
+                bp_doc="# Catalog (BP1-58)\n\n## BP58\n",
+                claude_doc="See RULE13 and RULE58. A bad ref RULE777. Template rule_id='RULE99_example'.\n",
+            )
+            findings = check_rule59_docverify(repo_root=root, config={})
+        exist = self._fail(findings, "RULE59_rule_id_exists")
+        assert any("RULE777" in f["title"] for f in exist), f"RULE777 must FAIL; got: {exist}"
+        assert not any("RULE99" in f["title"] for f in exist), (
+            f"RULE99_example placeholder must NOT be flagged; got: {exist}")
+        assert not any(("RULE13" in f["title"] or "RULE58" in f["title"]) for f in exist), (
+            f"Defined RULE13/RULE58 must NOT be flagged; got: {exist}")
+
+    def test_broken_md_crossref_fails_and_good_link_passes(self):
+        from lint_rules.docverify import check_rule59_docverify
+        with tempfile.TemporaryDirectory() as td:
+            root = self._build(
+                td,
+                bp_doc="# Catalog (BP1-58)\n\n## BP58\n",
+                claude_doc="Good [x](docs/BUG-PATTERNS.md). Bad [y](docs/ghost.md).\n",
+            )
+            findings = check_rule59_docverify(repo_root=root, config={})
+        xref = self._fail(findings, "RULE59_doc_crossref_exists")
+        assert any("ghost.md" in f["title"] for f in xref), f"Broken link must FAIL; got: {xref}"
+        assert not any("BUG-PATTERNS.md" in f["title"] for f in xref), (
+            f"Existing link must NOT FAIL; got: {xref}")
