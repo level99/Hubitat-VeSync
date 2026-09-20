@@ -10964,3 +10964,97 @@ class TestRule60SpecVacuity:
         from lint_rules.spec_vacuity import check_rule60_spec_vacuity
         findings = self._fails(check_rule60_spec_vacuity(repo_root=REPO_ROOT, config={}))
         assert findings == [], f"real specs must be vacuity-clean; got: {findings}"
+
+
+class TestRule61SpecEmpty:
+    """
+    RULE61 (spec empty): a concrete Spock spec class must contribute >=1 feature method.
+    Catches the silent shape — a compiling but hollow / class-@Ignore'd spec that runs 0
+    tests while the suite stays green. Per-class (files may hold several classes),
+    abstract bases excluded, repo-level.
+    """
+
+    _FEATURE = '    def "does a thing"() {\n        expect: 1 + 1 == 2\n    }\n'
+
+    @staticmethod
+    def _build(td, body, fname="drivers/FooSpec.groovy"):
+        root = Path(td)
+        p = root / "src" / "test" / "groovy" / fname
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body, encoding="utf-8")
+        return root
+
+    @staticmethod
+    def _fails(findings):
+        return [f for f in findings if f["severity"] == "FAIL" and f["rule_id"] == "RULE61_spec_empty"]
+
+    def test_empty_concrete_spec_fails(self):
+        from lint_rules.spec_empty import check_rule61_spec_empty
+        body = "package drivers\nclass FooSpec extends HubitatSpec {\n    def setup() { }\n}\n"
+        with tempfile.TemporaryDirectory() as td:
+            root = self._build(td, body)
+            findings = check_rule61_spec_empty(repo_root=root, config={})
+        assert self._fails(findings), "empty concrete spec (no feature methods) must FAIL"
+
+    def test_class_level_ignore_fails(self):
+        from lint_rules.spec_empty import check_rule61_spec_empty
+        body = f"package drivers\n@Ignore\nclass FooSpec extends HubitatSpec {{\n{self._FEATURE}}}\n"
+        with tempfile.TemporaryDirectory() as td:
+            root = self._build(td, body)
+            findings = check_rule61_spec_empty(repo_root=root, config={})
+        assert self._fails(findings), "class-level @Ignore'd spec must FAIL even with feature methods"
+
+    def test_multi_class_file_one_empty_fails(self):
+        # A file whose TOTAL feature count is >0 but one of its classes is hollow.
+        from lint_rules.spec_empty import check_rule61_spec_empty
+        body = (f"package drivers\nclass RealSpec extends HubitatSpec {{\n{self._FEATURE}}}\n"
+                "class HollowSpec extends HubitatSpec {\n    def helper() { }\n}\n")
+        with tempfile.TemporaryDirectory() as td:
+            root = self._build(td, body)
+            findings = check_rule61_spec_empty(repo_root=root, config={})
+        assert len(self._fails(findings)) == 1, "per-class: the hollow class in a multi-class file must FAIL"
+        assert "HollowSpec" in self._fails(findings)[0]["title"]
+
+    def test_concrete_spec_with_feature_passes(self):
+        from lint_rules.spec_empty import check_rule61_spec_empty
+        body = f"package drivers\nclass FooSpec extends HubitatSpec {{\n{self._FEATURE}}}\n"
+        with tempfile.TemporaryDirectory() as td:
+            root = self._build(td, body)
+            findings = check_rule61_spec_empty(repo_root=root, config={})
+        assert not self._fails(findings), "a spec with a feature method must PASS"
+
+    def test_abstract_base_not_flagged(self):
+        # HubitatSpec-shaped base: abstract, extends Specification, 0 features → must NOT fire.
+        from lint_rules.spec_empty import check_rule61_spec_empty
+        body = ("package support\nabstract class HubitatSpec extends Specification {\n"
+                "    def helper() { }\n}\n")
+        with tempfile.TemporaryDirectory() as td:
+            root = self._build(td, body, fname="support/HubitatSpec.groovy")
+            findings = check_rule61_spec_empty(repo_root=root, config={})
+        assert not self._fails(findings), "an abstract base class must NOT be flagged"
+
+    def test_method_level_ignore_not_flagged(self):
+        # @Ignore on a FEATURE method is legitimate (skip one test); only class-level is caught.
+        from lint_rules.spec_empty import check_rule61_spec_empty
+        body = ("package drivers\nclass FooSpec extends HubitatSpec {\n"
+                '    @Ignore\n    def "flaky one"() { expect: true }\n'
+                '    def "real one"() { expect: 1 == 1 }\n}\n')
+        with tempfile.TemporaryDirectory() as td:
+            root = self._build(td, body)
+            findings = check_rule61_spec_empty(repo_root=root, config={})
+        assert not self._fails(findings), "method-level @Ignore must NOT fire (class has features)"
+
+    def test_suppression_comment_skips(self):
+        from lint_rules.spec_empty import check_rule61_spec_empty
+        body = ("package drivers\nclass MarkerSpec extends HubitatSpec {  // nofail-ok placeholder\n"
+                "    def setup() { }\n}\n")
+        with tempfile.TemporaryDirectory() as td:
+            root = self._build(td, body)
+            findings = check_rule61_spec_empty(repo_root=root, config={})
+        assert not self._fails(findings), "a `// nofail-ok` class line must be skipped"
+
+    def test_real_specs_pass(self):
+        # Every concrete spec class in the corpus must own >=1 feature method today.
+        from lint_rules.spec_empty import check_rule61_spec_empty
+        findings = self._fails(check_rule61_spec_empty(repo_root=REPO_ROOT, config={}))
+        assert findings == [], f"real specs must all contribute tests; got: {findings}"
