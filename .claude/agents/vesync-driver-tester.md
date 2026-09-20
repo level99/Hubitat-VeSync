@@ -109,15 +109,15 @@ If `./gradlew test` errors with `"No matching toolchains found"` AND no auto-dow
 
 `--no-daemon` is intentional: prevents stale-daemon issues across iteration rounds and works identically on every OS. Slight startup cost (~3s), worth it for reliability.
 
-### Post-rebase / post-edit reminder — use `--rerun-tasks`
+### Post-rebase / post-edit reminder — `--rerun-tasks` is a fallback, not the default
 
-After a branch rebase or when a spec was edited but Gradle's input-hash check might short-circuit, force re-execution:
+`build.gradle` declares `Drivers/Levoit/**/*.groovy` and `tests/fixtures/**` as `test`-task inputs, so a bare `./gradlew test --no-daemon` correctly re-executes on any driver/lib/fixture **content** change (a rebase, an edit, a both-ways revert) — without recompiling the specs — and correctly reports `UP-TO-DATE` only when nothing changed. Prefer the bare command.
 
 ```bash
-./gradlew test --no-daemon --rerun-tasks
+./gradlew test --no-daemon
 ```
 
-If you see `BUILD SUCCESSFUL in <10s` on a run that should take ≥30s, Gradle short-circuited — re-run with `--rerun-tasks`.
+Reach for `--rerun-tasks` only as a fallback: if you ever see `BUILD SUCCESSFUL in <10s` on a run that should take ≥30s, Gradle short-circuited on an input it couldn't see — re-run with `./gradlew test --no-daemon --rerun-tasks` and flag it (some runtime input isn't wired). Note Gradle fingerprints by content hash, so a bare `touch` (mtime only) won't trigger a re-run — a real content edit does.
 
 ### Single-spec targeting (when orchestrator requests it)
 

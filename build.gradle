@@ -39,6 +39,21 @@ test {
     // on driver objects; parallel specs could race on the same class's
     // MetaClassRegistry entry.
     maxParallelForks = 1
+
+    // The Spock harness reads driver/library source and pyvesync fixtures from the
+    // filesystem AT RUNTIME (HubitatSpec GroovyClassLoader.parseClass on
+    // Drivers/Levoit/*.groovy; loadFixture on tests/fixtures/*), NOT as
+    // compileTestGroovy inputs. Declare them as task inputs so Gradle's up-to-date
+    // check sees a driver/fixture edit and RE-EXECUTES the tests — without recompiling
+    // the specs — and correctly reports UP-TO-DATE when nothing changed. Without this,
+    // a bare `./gradlew test` reports UP-TO-DATE after a driver edit and skips (a false
+    // GREEN), which is why every driver-only change previously needed the blanket
+    // `--rerun-tasks` that recompiles all specs on every run.
+    inputs.files(fileTree('Drivers/Levoit') { include '**/*.groovy' })
+        .withPropertyName('driverAndLibrarySources')
+    inputs.files(fileTree('tests/fixtures'))
+        .withPropertyName('pyvesyncFixtures')
+
     testLogging {
         events 'started', 'passed', 'skipped', 'failed'
         exceptionFormat = 'full'
