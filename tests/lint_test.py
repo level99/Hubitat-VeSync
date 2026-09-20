@@ -10911,3 +10911,56 @@ class TestRule59Docverify:
         assert any("ghost.md" in f["title"] for f in xref), f"Broken link must FAIL; got: {xref}"
         assert not any("BUG-PATTERNS.md" in f["title"] for f in xref), (
             f"Existing link must NOT FAIL; got: {xref}")
+
+
+class TestRule60SpecVacuity:
+    """
+    RULE60 (spec vacuity): a Spock assertion must be able to fail. Repo-level rule that
+    globs src/test/groovy and flags identical-operand comparisons (X==X, "on"=="on",
+    5==5). Does NOT catch semantic vacuity — that's the both-ways proof's job.
+    """
+
+    @staticmethod
+    def _build(td, spec, fname="drivers/FooSpec.groovy"):
+        root = Path(td)
+        p = root / "src" / "test" / "groovy" / fname
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(spec, encoding="utf-8")
+        return root
+
+    @staticmethod
+    def _fails(findings):
+        return [f for f in findings if f["severity"] == "FAIL" and f["rule_id"] == "RULE60_spec_vacuity"]
+
+    def test_identical_operand_variants_fail(self):
+        from lint_rules.spec_vacuity import check_rule60_spec_vacuity
+        for line in ['x == x', '"on" == "on"', '5 == 5', 'true == true',
+                     'a.b == a.b', 'foo() == foo()', 'x != x']:
+            with tempfile.TemporaryDirectory() as td:
+                root = self._build(td, f"then:\n    {line}\n")
+                findings = check_rule60_spec_vacuity(repo_root=root, config={})
+            assert self._fails(findings), f"expected RULE60 FAIL for `{line}`"
+
+    def test_legitimate_assertions_not_flagged(self):
+        from lint_rules.spec_vacuity import check_rule60_spec_vacuity
+        # 'true' bare and 'foo(x) == foo(x)' (arg-bearing) are deliberately NOT flagged.
+        for line in ['a == b', 'data.enabled == true', 'x != y', 'true',
+                     'driver.currentValue("switch") == "on"', 'result.size() == 3',
+                     'foo(x) == foo(x)']:
+            with tempfile.TemporaryDirectory() as td:
+                root = self._build(td, f"then:\n    {line}\n")
+                findings = check_rule60_spec_vacuity(repo_root=root, config={})
+            assert not self._fails(findings), f"false positive on legitimate `{line}`"
+
+    def test_suppression_comment_skips(self):
+        from lint_rules.spec_vacuity import check_rule60_spec_vacuity
+        with tempfile.TemporaryDirectory() as td:
+            root = self._build(td, "then:\n    x == x  // nofail-ok deliberate reflexivity\n")
+            findings = check_rule60_spec_vacuity(repo_root=root, config={})
+        assert not self._fails(findings), "a `// nofail-ok` line must be skipped"
+
+    def test_real_specs_pass(self):
+        # The real spec corpus must be clean today (measured: 0 structural-vacuity shapes).
+        from lint_rules.spec_vacuity import check_rule60_spec_vacuity
+        findings = self._fails(check_rule60_spec_vacuity(repo_root=REPO_ROOT, config={}))
+        assert findings == [], f"real specs must be vacuity-clean; got: {findings}"
