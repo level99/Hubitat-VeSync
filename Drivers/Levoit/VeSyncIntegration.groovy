@@ -1962,13 +1962,18 @@ Boolean getDevices() {
                     def dtype = deviceType(device.deviceType);
 
                     if (dtype == "200S") {
+                        // 200S is a night-light COMPOSITE (not a DTYPE_REGISTRY row): the base
+                        // device plus its "-nl" companion child. Kept as an explicit exception,
+                        // mirroring deviceType()/DTYPE_REGISTRY's documented 200S + GENERIC carve-outs.
                         newList[device.cid] = device.configModule;
                         newList[device.cid+"-nl"] = device.configModule;
                     }
-                    else if (dtype == "400S" || dtype == "300S" || dtype == "600S" || dtype == "V200S" || dtype == "V601S" ||
-                             dtype == "V100S" || dtype == "A601S" || dtype == "O451S" || dtype == "TOWERFAN" || dtype == "PEDESTALFAN" ||
-                             dtype == "A602S" || dtype == "D301S" || dtype == "C200S" || dtype == "A603S" || dtype == "OM1000S" ||
-                             dtype == "B381S" || dtype == "B851S" || dtype == "EL551S") {
+                    else if (DTYPE_REGISTRY.containsKey(dtype)) {
+                        // Single source of truth: every plain single-child dtype the parent
+                        // creates/updates is a DTYPE_REGISTRY row, and is polled. Deriving the
+                        // poll-list membership from the registry (rather than a parallel hardcoded
+                        // allowlist) means a future registry row is automatically tracked, closing
+                        // the drift trap where a new dtype would be created but never polled.
                         newList[device.cid] = device.configModule;
                     }
                     else if (dtype == "GENERIC" && isLevoitClimateDevice(device.deviceType)) {

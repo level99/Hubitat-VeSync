@@ -1491,6 +1491,63 @@ class VeSyncIntegrationSpec extends HubitatSpec {
         !state.deviceList.containsKey("vsaqGhost-nl")
     }
 
+    def "getDevices() poll-list (state.deviceList) membership is derived from DTYPE_REGISTRY (registry SSOT)"() {
+        // Finding 3 regression guard: the poll-tracking map (newList -> state.deviceList) is built
+        // by testing `DTYPE_REGISTRY.containsKey(dtype)`, NOT a parallel hardcoded dtype allowlist.
+        // Any dtype that is a DTYPE_REGISTRY key must land in state.deviceList (so it is polled);
+        // the 200S night-light COMPOSITE (base + "-nl") and the GENERIC-but-climate fallback remain
+        // explicit exceptions that must still populate.
+        //
+        // Non-vacuity (orchestrator both-ways): if the fold breaks so a registry dtype is dropped
+        // from the poll-list (e.g. reverting to a hardcoded allowlist that omits one), the
+        // corresponding "reg-*" cid below is absent from state.deviceList -> this goes RED.
+        given: "VeSync returns two registry-dtype devices, a 200S composite, and a GENERIC-climate device"
+        settings.descriptionTextEnable = true
+        settings.debugOutput = false
+        settings.refreshInterval = 30
+        state.token     = "tok-f3"
+        state.accountID = "acc-f3"
+        state.prefsSeeded = true
+
+        driver.metaClass.httpPost = { Map params, Closure callback ->
+            def r = new Expando()
+            r.status = 200
+            r.data = [
+                code: 0,
+                result: [
+                    code: 0,
+                    list: [
+                        [deviceType: "LEH-S601S-WUS", deviceName: "Sup 6000S", cid: "reg-v601s",
+                         configModule: "cfg-v601s", uuid: "uuid-v601s", macID: "AA:00:00:00:00:01"],
+                        [deviceType: "LAP-V201S-WUS", deviceName: "Vital 200S", cid: "reg-v200s",
+                         configModule: "cfg-v200s", uuid: "uuid-v200s", macID: "AA:00:00:00:00:02"],
+                        [deviceType: "LAP-C201S-WUSR", deviceName: "Core 200S", cid: "core-200s",
+                         configModule: "cfg-200s", uuid: "uuid-200s", macID: "AA:00:00:00:00:03"],
+                        [deviceType: "LAP-BAY-MAX01S", deviceName: "Mystery Levoit", cid: "generic-climate",
+                         configModule: "cfg-generic", uuid: "uuid-generic", macID: "AA:00:00:00:00:04"]
+                    ],
+                    total: 4
+                ],
+                traceId: "test-trace"
+            ]
+            callback(r)
+        }
+
+        when:
+        driver.getDevices()
+
+        then: "both registry-dtype devices are tracked for polling"
+        state.deviceList.containsKey("reg-v601s")   // V601S is a DTYPE_REGISTRY key
+        state.deviceList.containsKey("reg-v200s")   // V200S is a DTYPE_REGISTRY key
+
+        and: "the 200S night-light composite populates both its base and its -nl companion"
+        state.deviceList.containsKey("core-200s")
+        state.deviceList.containsKey("core-200s-nl")
+
+        and: "the GENERIC-but-climate device still populates"
+        state.deviceList.containsKey("generic-climate")
+    }
+
     // -------------------------------------------------------------------------
     // F: deviceType() — v2.1 new model codes
     //

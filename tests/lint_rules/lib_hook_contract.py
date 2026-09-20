@@ -25,6 +25,7 @@ contract, not drift from it).
 import re
 from pathlib import Path
 from lint_rules._helpers import make_finding_for_file
+from lint_rules.groovy_lite import clean_source
 
 DRIVER_DIR_FRAGMENT = "Drivers/Levoit/"
 
@@ -69,13 +70,23 @@ def check_rule58_lib_hook_contract(path, raw_lines, cleaned_lines, raw_text, con
 
     # Available hooks = defined in this driver + defined in any included lib (1 level; libs may in
     # turn include others, but a family driver includes the full chain it uses directly).
-    available = _methods_defined_in(raw_text)
+    #
+    # Detect hooks from COMMENT-STRIPPED text, never raw source: a commented-out
+    # `// def getValidModes() {...}` (or a block-commented hook) is NOT provided at runtime,
+    # so counting it would false-negative — the rule would pass while the driver throws
+    # MissingMethodException on first use. `cleaned_lines` is already comment-stripped by the
+    # lint framework (block + line comments); apply the same clean_source stripper to each
+    # sibling-lib body before scanning it.
+    available = _methods_defined_in("\n".join(cleaned_lines))
     drivers_dir = path.parent
     for inc in includes:
         lib_file = drivers_dir / f"{inc}Lib.groovy"
         if lib_file.exists():
             try:
-                available |= _methods_defined_in(lib_file.read_text(encoding='utf-8', errors='replace'))
+                _, lib_cleaned_lines = clean_source(
+                    lib_file.read_text(encoding='utf-8', errors='replace')
+                )
+                available |= _methods_defined_in("\n".join(lib_cleaned_lines))
             except OSError:
                 pass
 

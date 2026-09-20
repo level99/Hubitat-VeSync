@@ -4320,6 +4320,24 @@ class TestRule58LibHookContract:
         def setMode(mode) { if (!(mode in getValidModes())) return }
     """)
 
+    # MUST-CATCH: the required hook is only present as a COMMENTED-OUT definition. The lib
+    # still calls getValidModes() at runtime, so a commented-out def does NOT satisfy the
+    # contract — the driver throws MissingMethodException on first use. Pre-fix the rule
+    # scanned RAW source, so the block-commented `def getValidModes()` (on its own line inside
+    # /* */) matched _METHOD_DEF_RE and was falsely counted as provided (false negative).
+    # applyStatus IS really provided; only getValidModes is commented out, isolating the
+    # comment-blindness: RULE58 must fire for getValidModes.
+    BAD_COMMENTED_OUT_HOOK = textwrap.dedent("""\
+        #include level99.LevoitDiagnostics
+        #include level99.LevoitChildBase
+        #include level99.LevoitV2Air
+        metadata { definition(name: "Levoit Test Air", namespace: "NiklasGustafsson") {} }
+        def applyStatus(status) { }
+        /*
+        def getValidModes() { ["auto","sleep","manual"] }
+        */
+    """)
+
     def test_missing_hook_fails(self):
         findings = run_rule(TestRule58LibHookContract._rule, self.BAD_MISSING_HOOK, "LevoitTestAir")
         assert any(f['rule_id'] == 'RULE58_lib_hook_contract' for f in findings), findings
@@ -4331,6 +4349,15 @@ class TestRule58LibHookContract:
     def test_library_file_out_of_scope(self):
         findings = run_rule(TestRule58LibHookContract._rule, self.LIB_FILE, "LevoitV2AirLib")
         assert not any(f['rule_id'] == 'RULE58_lib_hook_contract' for f in findings), findings
+
+    def test_commented_out_hook_fails(self):
+        # A commented-out hook must NOT count as provided (comment-blind = false negative).
+        findings = run_rule(TestRule58LibHookContract._rule, self.BAD_COMMENTED_OUT_HOOK, "LevoitTestAir")
+        matches = [f for f in findings if f['rule_id'] == 'RULE58_lib_hook_contract']
+        assert matches, findings
+        # Specifically the commented-out getValidModes must be flagged; applyStatus is real.
+        assert any('getValidModes' in f['title'] for f in matches), matches
+        assert not any("'applyStatus()'" in f['title'] for f in matches), matches
 
 
 # ---------------------------------------------------------------------------
