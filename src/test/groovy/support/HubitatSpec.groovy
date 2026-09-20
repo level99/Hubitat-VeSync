@@ -52,9 +52,12 @@ import org.yaml.snakeyaml.Yaml
  *
  * ### Thread safety
  *
- * Build.gradle sets maxParallelForks = 1 — spec classes run sequentially.
- * metaClass mutations are per-instance (per driver object) so they do not
- * conflict across tests within the same spec.
+ * Build.gradle sets maxParallelForks = 2 — specs run across two JVM PROCESSES,
+ * each with its own static MetaClassRegistry, so there is no cross-fork race.
+ * (In-JVM parallelism via Spock @Execution is NOT enabled — that IS the case the
+ * per-instance metaClass overrides below could not tolerate.) Within a process,
+ * spec classes run sequentially and metaClass mutations are per-instance (per
+ * driver object), so they do not conflict across tests within the same spec.
  *
  * ### Fixture YAML loading
  *

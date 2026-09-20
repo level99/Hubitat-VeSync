@@ -27,7 +27,7 @@
  *  Reference:  pyvesync VeSyncHumid200300S + LUH-O451S-WUS.yaml fixture
  *              device_map.py line ~700 -- HumidifierMap entry confirms dev_types
  *              https://github.com/webdjoe/pyvesync
- *              pyvesync RGBNightlightColor (PR #502, merged upstream; color math verified 2026-09-19)
+ *              pyvesync RGBNightlightColor (PR #502, merged upstream 2026-07-11; color math verified 2026-09-19)
  *
  *  CROSS-CHECK [pyvesync device_map.py line ~700 / ST+HB cross-check finding #11]:
  *    Decision: all 5 model codes (LUH-O451S-WUS, LUH-O451S-WUSR, LUH-O451S-WEU,
@@ -50,7 +50,7 @@
  *    2026-04-29: v2.4  Phase 5 — captureDiagnostics + error ring-buffer via LevoitDiagnosticsLib.
  *    2026-04-27: v2.2  RGB nightlight support for LUH-O451S-WEU (EU variant only).
  *                      Ships as [PREVIEW] pending live-hardware validation. Based on
- *                      pyvesync PR #502 (OPEN/CHANGES_REQUESTED, stalled 2026-01).
+ *                      pyvesync PR #502 (OPEN/CHANGES_REQUESTED when v2.2 shipped; since merged upstream 2026-07-11).
  *                      Implementation: capability "ColorControl" declared in metadata
  *                      (visible to all variants -- Hubitat limitation); all RGB code
  *                      gated at runtime on state.deviceType == "LUH-O451S-WEU".
