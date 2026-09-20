@@ -35,10 +35,15 @@ java {
 
 test {
     useJUnitPlatform()
-    // Single-threaded: HubitatSpec installs per-class MetaClass overrides
-    // on driver objects; parallel specs could race on the same class's
-    // MetaClassRegistry entry.
-    maxParallelForks = 1
+    // Two forks. HubitatSpec installs per-class MetaClass overrides on driver
+    // objects; that is a concern only for IN-JVM parallelism (Spock @Execution),
+    // which we do NOT enable. maxParallelForks runs separate JVM PROCESSES, each
+    // with its own static MetaClassRegistry, so there is no cross-fork race.
+    // Measured sweet spot: 1→115s, 2→101s, 4→110s (the ~17s of test execution is
+    // too small to feed 4 forks past their per-fork harness-init overhead; total
+    // wall is dominated by compile + JVM startup). Test count (2373) and pass state
+    // are identical across all fork counts.
+    maxParallelForks = 2
 
     // The Spock harness reads driver/library source and pyvesync fixtures from the
     // filesystem AT RUNTIME (HubitatSpec GroovyClassLoader.parseClass on
