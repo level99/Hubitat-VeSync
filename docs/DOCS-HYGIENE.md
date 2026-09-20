@@ -48,6 +48,16 @@ those already apply repo-wide — this is repo-local *doc* discipline.
    doc) leaving a ≤10-line stub (status + pointer + grep keywords). A move must NOT also edit —
    "a move that also edits is two changes wearing one diff."
 
+9. **Content matches the doc's ROLE.** [discipline] Each doc has a job; content that doesn't
+   serve that job belongs elsewhere, even when it's true and freshly learned. Onboarding / index
+   docs (`CONTRIBUTING.md`, `README.md`, the `CLAUDE.md` tables) carry *durable how-to + pointers*;
+   **measurement and investigation output** — wall-times, benchmark numbers, machine specs, dates,
+   "why it's slow" analysis, before/after deltas — is completed-work archaeology (rule 3), so it
+   lives in commit messages + the private `TODO*.md`, never in onboarding prose. The tell: if a
+   line would read as stale or need re-measuring in six months, it's investigation output, not
+   guidance — keep the durable *shape* (e.g. a test-tier ordering and its caveats) and move the
+   numbers to git.
+
 ## Mechanical enforcers (the [enforced] half)
 
 - **RULE59** (`tests/lint_rules/docverify.py`) — the index docs name only things that exist:
@@ -59,3 +69,12 @@ those already apply repo-wide — this is repo-local *doc* discipline.
 
 > Illustrative RULE references in prose must use the literal `RULE-N` placeholder, never a
 > fake `RULE<digits>` token — RULE59 check 2 flags any cited rule id that isn't defined.
+
+**Deliberately NOT mechanized** (`[discipline]`-only): the semantic rules — 1 (canonical
+writeup), 7 (pointers not cargo), 9 (content matches the doc's role) — have no zero-FP textual
+signature. A lint for "measurement prose in an onboarding doc" would key on dates and a
+`~Ns`/`N-core` lexicon that appears legitimately throughout the corpus (version strings,
+timeouts, thresholds, discovery dates), so it would need endless exemptions — a hand-grep with a
+blind spot, which is precisely the anti-pattern `CLAUDE.md`'s closed-mechanism rule forbids.
+These are held at the ship gate by the `vesync-driver-qa-operator` review lens instead. Keep the
+mechanical floor (RULE59 & friends) narrow and zero-FP; do not expand it into judgment territory.
