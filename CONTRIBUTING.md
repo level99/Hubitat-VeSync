@@ -365,15 +365,18 @@ Some lint rules have legitimate per-file exemptions — e.g., `LevoitCore200S Li
 
 The "Setting up your dev environment" section covered the cold-start commands. This section goes deeper.
 
-### Run a single Spock spec
+### Test tiers (the edit loop)
 
-`./gradlew test` runs everything (~3s warm). To target one driver's specs:
+Run the cheapest tier that covers what you changed:
 
-```bash
-./gradlew test --tests "drivers.LevoitClassic300SSpec"
-```
+- **Lint** — `uv run --python 3.12 tests/lint.py --strict`. Structural / convention / BP-shape checks, no JVM. Run on every save.
+- **One driver's spec** — `./gradlew test --tests "drivers.LevoitCore200SSpec"`. For iterating on a single leaf driver. Use the spec class name (the `.groovy` filename without extension); add a second glob to filter methods: `--tests "drivers.LevoitClassic300SSpec.setMistLevel*"`.
+- **Full suite** — `./gradlew test` (add `--no-daemon` for ship-gate / CI parity / after a rebase).
 
-Use the spec class name (matches the `.groovy` filename without extension). Add `--tests "drivers.LevoitClassic300SSpec.setMistLevel*"` to filter to specific test methods within the spec (`*` is a glob).
+Two things decide the tier:
+
+- **Match the filter to the blast radius.** `--tests "*Core200S*"` covers a *leaf* driver edit. Editing a **shared library** (`*Lib.groovy`) affects every driver that `#include`s it — widen the filter to all dependents (e.g. `--tests "*Core*"` for a `LevoitCorePurifierLib` change) or run the full suite. A green single-spec run after a lib edit is false comfort.
+- **Daemon vs `--no-daemon`.** The Gradle daemon amortizes JVM/config startup across edit-loop runs, so it's the right default for interactive iteration. The ship-gate, CI, and the tester agent keep `--no-daemon` for reliability — a stale daemon can return ghost results after a code change (`./gradlew --stop` clears it). Both agree on results.
 
 ### Reading Spock failures
 
