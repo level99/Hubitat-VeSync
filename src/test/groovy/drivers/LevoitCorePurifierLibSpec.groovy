@@ -1,6 +1,7 @@
 package drivers
 
 import spock.lang.Unroll
+import spock.lang.Shared
 import support.HubitatSpec
 
 /**
@@ -60,6 +61,14 @@ class LevoitCorePurifierLibSpec extends HubitatSpec {
     Map defaultSettings() {
         return [descriptionTextEnable: true, debugOutput: false]
     }
+
+    // Parsing a driver + its libraries via GroovyClassLoader is ~1.4s; the 3-band /
+    // no-auto helpers below are called from dozens of feature methods, so the parsed
+    // CLASS is memoized once per spec (@Shared) and only a fresh INSTANCE is made per
+    // call (state isolation is per-instance, not per-parse). Without this the two
+    // helpers re-parsed on every call and dominated the whole suite's execution time.
+    @Shared Class band3DriverClass
+    @Shared Class noAutoDriverClass
 
     // -------------------------------------------------------------------------
     // Group 1: on() re-entrance guard (Phase 2a)
@@ -782,8 +791,8 @@ class LevoitCorePurifierLibSpec extends HubitatSpec {
 
     // Lazily-loaded, sandbox-wired Core 300S instance for 3-band assertions.
     private def band3Driver() {
-        def cls = loadDriverClass("Drivers/Levoit/LevoitCore300S.groovy")
-        def d = cls.getDeclaredConstructor().newInstance()
+        if (band3DriverClass == null) band3DriverClass = loadDriverClass("Drivers/Levoit/LevoitCore300S.groovy")
+        def d = band3DriverClass.getDeclaredConstructor().newInstance()
         wireSandbox(d)
         return d
     }
@@ -950,8 +959,8 @@ class LevoitCorePurifierLibSpec extends HubitatSpec {
 
     // Lazily-loaded, sandbox-wired Core 200S instance for no-auto assertions.
     private def noAutoDriver() {
-        def cls = loadDriverClass("Drivers/Levoit/LevoitCore200S.groovy")
-        def d = cls.getDeclaredConstructor().newInstance()
+        if (noAutoDriverClass == null) noAutoDriverClass = loadDriverClass("Drivers/Levoit/LevoitCore200S.groovy")
+        def d = noAutoDriverClass.getDeclaredConstructor().newInstance()
         wireSandbox(d)
         return d
     }
