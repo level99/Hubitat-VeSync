@@ -20,11 +20,13 @@ NOT walk `src/test/groovy` — a per-file rule gated there would never run.
 Escape hatch: a line carrying a trailing `// nofail-ok` comment is skipped (for the rare
 legitimate reflexivity/determinism assertion). Use sparingly, with a reason.
 
-Zero-false-positive by construction: comments AND string-literal contents are removed first
-(so `msg.contains("x == x")` — where `x == x` is string DATA, not an assertion — is not
-flagged), the operand alternation is conservative (it does NOT match indexed `a[0]` or
-arg-bearing `foo(x)` operands), and a self-comparison is never a legitimate assertion.
-(Measured: 0 occurrences across the spec corpus — this is a preventive guard.)
+Zero-false-positive by construction: comments are removed first; a match whose OPERATOR
+lies inside a string literal is rejected (so `msg.contains("x == x")` — where `x == x` is
+string DATA — is not flagged) while distinct literals are kept intact so two different
+equal-length operands (`"ab" == "cd"`) never collapse into a false self-comparison; the
+operand alternation is conservative (it does NOT match indexed `a[0]` or arg-bearing
+`foo(x)` operands); and a self-comparison is never a legitimate assertion. (Measured: 0
+occurrences across the spec corpus — this is a preventive guard.)
 """
 
 import re
@@ -48,10 +50,13 @@ def check_rule60_spec_vacuity(repo_root: Path, config: dict):
     if not spec_root.is_dir():
         return findings
 
-    # clean_source_and_strings strips comments AND blanks string-literal contents, so a
-    # `//`-commented example OR an identical-operand comparison that is really string data
-    # (e.g. `msg.contains("x == x")`) is not scanned as a real assertion.
-    from lint_rules.groovy_lite import clean_source_and_strings
+    # Comments are stripped, but string CONTENTS are left intact — we must NOT blank them:
+    # blanking collapses two distinct equal-length literals (`"ab" == "cd"`) into an identical
+    # self-comparison and false-flags a real assertion. Instead we keep the literals distinct
+    # (so the `\1` backreference only fires on genuinely identical operands) and reject a match
+    # whose OPERATOR sits inside a string span — that is the `msg.contains("x == x")` case, where
+    # the `==` is string data, not code.
+    from lint_rules.groovy_lite import clean_source, string_literal_spans
 
     for path in sorted(spec_root.rglob("*.groovy")):
         try:
@@ -59,15 +64,17 @@ def check_rule60_spec_vacuity(repo_root: Path, config: dict):
         except OSError:
             continue
         raw_lines = raw_text.splitlines()
-        _, cleaned_lines = clean_source_and_strings(raw_text)
+        _, cleaned_lines = clean_source(raw_text)     # comments gone, strings INTACT
+        cleaned_text = "\n".join(cleaned_lines)
+        spans = string_literal_spans(cleaned_text)
         file_rel = str(path.relative_to(repo_root)).replace("\\", "/")
 
-        for i, cleaned in enumerate(cleaned_lines):
-            raw = raw_lines[i] if i < len(raw_lines) else ""
+        for m in _IDENTICAL_CMP_RE.finditer(cleaned_text):
+            if any(s <= m.start(2) < e for s, e in spans):   # operator inside a string literal
+                continue                                     # -> the `==` is data, not an assertion
+            lineno = cleaned_text.count("\n", 0, m.start()) + 1
+            raw = raw_lines[lineno - 1] if lineno - 1 < len(raw_lines) else ""
             if _SUPPRESS in raw:            # escape hatch (checked on the raw line)
-                continue
-            m = _IDENTICAL_CMP_RE.search(cleaned)
-            if not m:
                 continue
             op = m.group(2)
             findings.append(make_finding_for_file(
@@ -76,7 +83,7 @@ def check_rule60_spec_vacuity(repo_root: Path, config: dict):
                 title=(f"assertion compares '{m.group(1)}' to itself ('{m.group(1)} {op} "
                        f"{m.group(1)}') — always {'true' if op == '==' else 'false'}, cannot fail"),
                 file_str=file_rel,
-                lineno=i + 1,
+                lineno=lineno,
                 context=raw.strip()[:160],
                 why="RULE60: a self-comparison is a structural tautology — the assertion "
                     "passes (or fails) regardless of the code under test, so it guards nothing.",

@@ -45,7 +45,7 @@ _CLASS_RE = re.compile(r'^\s*(?P<abstract>abstract\s+)?class\s+(?P<name>\w+)\s+e
 # Spock feature method: `def "text"(` or `void "text"(` (string-named), optionally preceded
 # on the same line by one or more annotations (`@Unroll def "..."`, `@PendingFeature def "..."`).
 # Helper methods use identifier names and are correctly not matched.
-_FEATURE_RE = re.compile(r'^\s*(?:@\w+(?:\([^)]*\))?\s+)*(?:def|void)\s+"')
+_FEATURE_RE = re.compile(r'^\s*(?:@[\w.]+(?:\([^)]*\))?\s+)*(?:def|void)\s+"')
 _ANNOTATION_RE = re.compile(r'^\s*@')
 _IGNORE_RE = re.compile(r'^\s*@(?:spock\.lang\.)?Ignore\b')
 _SUPPRESS = "nofail-ok"

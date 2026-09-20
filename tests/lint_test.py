@@ -10944,9 +10944,11 @@ class TestRule60SpecVacuity:
     def test_legitimate_assertions_not_flagged(self):
         from lint_rules.spec_vacuity import check_rule60_spec_vacuity
         # 'true' bare and 'foo(x) == foo(x)' (arg-bearing) are deliberately NOT flagged.
+        # Distinct string/char literals (even equal-length) must NOT collapse into a false
+        # self-comparison — the operands stay textually distinct, so the backreference won't match.
         for line in ['a == b', 'data.enabled == true', 'x != y', 'true',
                      'driver.currentValue("switch") == "on"', 'result.size() == 3',
-                     'foo(x) == foo(x)']:
+                     'foo(x) == foo(x)', '"ab" == "cd"', "'a' != 'b'", '"on" == "of"']:
             with tempfile.TemporaryDirectory() as td:
                 root = self._build(td, f"then:\n    {line}\n")
                 findings = check_rule60_spec_vacuity(repo_root=root, config={})
@@ -11064,14 +11066,16 @@ class TestRule61SpecEmpty:
         assert not self._fails(findings), "a `// nofail-ok` class line must be skipped"
 
     def test_inline_annotated_feature_counts(self):
-        # A same-line-annotated feature (@Unroll def "...") is a real feature — must count.
+        # A same-line-annotated feature (@Unroll def "...") is a real feature — must count,
+        # including a fully-qualified annotation (@spock.lang.Unroll, with dots).
         from lint_rules.spec_empty import check_rule61_spec_empty
-        body = ("package drivers\nclass QuxSpec extends HubitatSpec {\n"
-                '    @Unroll def "inline annotated #x"() { expect: x }\n}\n')
-        with tempfile.TemporaryDirectory() as td:
-            root = self._build(td, body)
-            findings = check_rule61_spec_empty(repo_root=root, config={})
-        assert not self._fails(findings), "an inline-annotated feature must count (not flagged empty)"
+        for ann in ['@Unroll', '@spock.lang.Unroll', '@PendingFeature']:
+            body = ("package drivers\nclass QuxSpec extends HubitatSpec {\n"
+                    f'    {ann} def "inline annotated #x"() {{ expect: x }}\n}}\n')
+            with tempfile.TemporaryDirectory() as td:
+                root = self._build(td, body)
+                findings = check_rule61_spec_empty(repo_root=root, config={})
+            assert not self._fails(findings), f"inline-annotated feature must count: {ann}"
 
     def test_class_decl_inside_string_not_flagged(self):
         # A `class X extends Y` inside a triple-quoted string is data, not a real class decl —

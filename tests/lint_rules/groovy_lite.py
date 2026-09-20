@@ -124,6 +124,43 @@ def blank_string_literals(source):
     return ''.join(out)
 
 
+def string_literal_spans(source):
+    """
+    Return a list of (start, end) char spans (end exclusive) covering every string
+    literal in ``source`` — single ``"``/``'``, triple-quoted, delimiters included.
+    Lets a rule tell whether an operator lies INSIDE a string (data) vs between two
+    string operands (code), WITHOUT collapsing distinct literals the way blanking
+    does — needed by RULE60, whose backreference match would otherwise treat two
+    different equal-length literals (`"ab" == "cd"`) as an identical self-comparison.
+    Call on comment-stripped text.
+    """
+    spans = []
+    i, n = 0, len(source)
+    while i < n:
+        three = source[i:i + 3]
+        if three == '"""' or three == "'''":
+            start = i
+            i += 3
+            while i < n and source[i:i + 3] != three:
+                i += 1
+            if i < n:
+                i += 3
+            spans.append((start, i))
+            continue
+        ch = source[i]
+        if ch == '"' or ch == "'":
+            start = i
+            i += 1
+            while i < n and source[i] != ch and source[i] != '\n':
+                i += 2 if (source[i] == '\\' and i + 1 < n) else 1
+            if i < n and source[i] == ch:
+                i += 1
+            spans.append((start, i))
+            continue
+        i += 1
+    return spans
+
+
 def clean_source_and_strings(raw_text):
     """
     Like clean_source but ALSO blanks string-literal contents. Returns
