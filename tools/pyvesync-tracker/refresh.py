@@ -7,7 +7,9 @@
 
 Usage: uv run --python 3.12 tools/pyvesync-tracker/refresh.py <new_tag>
 
-For each of the 19 vendored fixtures listed in tests/pyvesync-fixtures/README.md:
+For each vendored fixture in FIXTURES below (mirrored by the table in
+tests/pyvesync-fixtures/README.md; tests/test_pyvesync_vendoring.py keeps the
+directory, this list and that table in agreement):
 
   1. Fetch the upstream YAML from
      https://raw.githubusercontent.com/webdjoe/pyvesync/<new_tag>/src/tests/api/<subdir>/<file>.yaml
@@ -55,6 +57,7 @@ FIXTURES: list[tuple[str, str]] = [
     ("vesynchumidifier", "LUH-A602S-WUS"),
     ("vesynchumidifier", "LUH-A603S-WUS"),
     ("vesynchumidifier", "LUH-O451S-WUS"),
+    ("vesynchumidifier", "LUH-O451S-WEU"),
     ("vesynchumidifier", "LUH-M101S-WUS"),
     ("vesynchumidifier", "LEH-B381S"),
     ("vesynchumidifier", "LEH-S601S"),
@@ -169,7 +172,7 @@ def update_readme(new_tag: str, sha: str, date: str) -> None:
         f"https://github.com/webdjoe/pyvesync/tree/{new_tag}/src/tests/api/",
         new_text,
     )
-    README.write_text(new_text, encoding="utf-8")
+    README.write_text(new_text, encoding="utf-8", newline="\n")
 
 
 def main() -> int:
@@ -213,7 +216,7 @@ def main() -> int:
                 f"# Tag: {new_tag} (commit {sha} — {date})\n"
                 f"# Original path: src/tests/api/{subdir}/{name}.yaml\n\n"
             )
-        dest.write_text(header + body, encoding="utf-8")
+        dest.write_text(header + body, encoding="utf-8", newline="\n")
         print(f"  refreshed {name}.yaml")
 
     update_readme(new_tag, sha, date)
@@ -230,7 +233,7 @@ def main() -> int:
         sys.path.insert(0, str(REPO_ROOT / "tools"))
         try:
             import regenerate_virtual_parent  # noqa: PLC0415 — deferred import
-            rc = regenerate_virtual_parent.main()
+            rc = regenerate_virtual_parent.main([])
             if rc != 0:
                 print(f"Regenerator returned non-zero ({rc})", file=sys.stderr)
                 return rc

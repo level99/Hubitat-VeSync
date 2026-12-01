@@ -237,8 +237,10 @@ def patch_driver(driver_source: str, generated_block: str) -> str:
     return pattern.sub(replacement, driver_source, count=1)
 
 
-def main() -> int:
-    check_only = "--check" in sys.argv
+def main(argv=None) -> int:
+    # argv defaults to this process's own arguments; a caller that imports this
+    # module (refresh.py) passes its own list so its arguments are not misread.
+    check_only = "--check" in (sys.argv[1:] if argv is None else argv)
 
     if not PYVESYNC_FIXTURES_DIR.is_dir():
         raise SystemExit(f"fixtures dir not found: {PYVESYNC_FIXTURES_DIR}")
@@ -296,7 +298,9 @@ def main() -> int:
         print(generated_block)
         return 1  # non-zero so CI/precommit can detect uncommitted regen
 
-    DRIVER_FILE.write_text(new_source, encoding="utf-8")
+    # newline="\n": the repo stores LF (.gitattributes); the platform default
+    # would rewrite every line as CRLF on Windows.
+    DRIVER_FILE.write_text(new_source, encoding="utf-8", newline="\n")
     print(f"{DRIVER_FILE.name}: regenerated FIXTURE_OPS — "
           f"{len(fixture_to_methods)} fixtures, "
           f"{sum(len(m) for m in fixture_to_methods.values())} ops total")

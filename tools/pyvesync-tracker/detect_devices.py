@@ -100,7 +100,7 @@ def write_outputs(outputs: dict[str, str]) -> None:
         for k, v in outputs.items():
             print(f"{k}={v}")
         return
-    with open(out_path, "a", encoding="utf-8") as f:
+    with open(out_path, "a", encoding="utf-8", newline="\n") as f:
         for k, v in outputs.items():
             f.write(f"{k}={v}\n")
 
@@ -164,12 +164,12 @@ def main() -> int:
 
     out_md = Path("new-devices.md")
     if not added:
-        out_md.write_text("", encoding="utf-8")
+        out_md.write_text("", encoding="utf-8", newline="\n")
         write_outputs({"new-devices": "false", "new-count": "0"})
         return 0
 
     body = render_issue_body(old_tag, new_tag, added, new_src)
-    out_md.write_text(body, encoding="utf-8")
+    out_md.write_text(body, encoding="utf-8", newline="\n")
     print(f"Wrote new-devices.md ({len(body)} bytes)")
     write_outputs({"new-devices": "true", "new-count": str(len(added))})
     return 0

@@ -4,8 +4,11 @@ name: Pyvesync tracker
 # in tests/pyvesync-fixtures/README.md. When a newer tag exists, this workflow:
 #
 #   Output A — Opens (or refreshes) a "chore: bump pyvesync to <tag>" PR that
-#              re-pulls the 19 vendored YAMLs and updates the pinned reference.
-#              Existing CI (Lint + Spock + PyvesyncCoverageSpec) gates the merge.
+#              re-pulls the vendored YAMLs, updates the pinned reference, and
+#              regenerates FIXTURE_OPS in the virtual parent. Because a PR made
+#              with GITHUB_TOKEN triggers no pull_request workflows, the job
+#              dispatches Lint + Spock (incl. PyvesyncCoverageSpec) on the branch
+#              via workflow_dispatch; those runs gate the merge.
 #
 #   Output B — If new Levoit device codes appeared in pyvesync's device_map.py,
 #              opens a `new-device-support` issue listing them with class
@@ -24,6 +27,8 @@ permissions:
   contents: write
   pull-requests: write
   issues: write
+  # `gh workflow run` dispatches Lint + Spock on the auto-bump branch.
+  actions: write
 
 concurrency:
   group: pyvesync-tracker
@@ -98,13 +103,15 @@ jobs:
             echo "No fixture changes between ${OLD_TAG} and ${NEW_TAG} — skipping PR."
             exit 0
           fi
-          git add tests/pyvesync-fixtures/
+          # refresh.py (previous step) rewrote both the vendored fixtures and the
+          # FIXTURE_OPS block in the virtual parent; commit both.
+          git add tests/pyvesync-fixtures/ Drivers/Levoit/VeSyncIntegrationVirtual.groovy
           git commit -m "chore: bump pyvesync to ${NEW_TAG}"
           git push --force-with-lease origin "${BRANCH}"
+          RUNS_URL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions?query=branch%3A${BRANCH}"
           if gh pr view "${BRANCH}" --json state --jq '.state' 2>/dev/null | grep -q OPEN; then
             echo "PR for ${BRANCH} already open — push refreshed it."
-            exit 0
-          fi
+          else
           BODY_FILE="$(mktemp)"
           cat > "${BODY_FILE}" <<EOF
           Auto-filed by \`.github/workflows/pyvesync-tracker.yml\`.
@@ -115,7 +122,7 @@ jobs:
           - Pinned-tag reference updated in \`tests/pyvesync-fixtures/README.md\`.
           - \`FIXTURE_OPS\` @Field block in \`Drivers/Levoit/VeSyncIntegrationVirtual.groovy\` regenerated to match (via \`tools/regenerate_virtual_parent.py\`).
 
-          CI (Lint + Spock + PyvesyncCoverageSpec) runs on this PR. Green = safe to merge; red = real divergence between this fork's drivers and upstream — investigate per failure.
+          CI does not start on its own here: this PR was opened with the workflow's \`GITHUB_TOKEN\`, which GitHub does not let trigger \`pull_request\` workflows. After filing (and after each later refresh of this branch), the tracker dispatches Lint and Spock (which includes PyvesyncCoverageSpec) on the \`${BRANCH}\` branch via \`workflow_dispatch\`; those runs are listed at ${RUNS_URL} and may not appear in this PR's Checks tab. If none are listed, the dispatch failed (the tracker run shows a warning): start both workflows on this branch from the Actions tab. Green = safe to merge; red = real divergence between this fork's drivers and upstream — investigate per failure.
 
           Pyvesync diff: https://github.com/webdjoe/pyvesync/compare/${OLD_TAG}...${NEW_TAG}
           EOF
@@ -125,6 +132,17 @@ jobs:
             --title "chore: bump pyvesync to ${NEW_TAG}" \
             --body-file "${BODY_FILE}" \
             --label "auto-filed,upstream-tracking"
+          fi
+          # A PR opened or updated with GITHUB_TOKEN does not trigger the pull_request
+          # workflows, but a workflow_dispatch started with it does. Dispatch last, and
+          # never fail the step on it: the PR above must not depend on the dispatch.
+          for WF in lint.yml spock.yml; do
+            if gh workflow run "${WF}" --ref "${BRANCH}"; then
+              echo "Dispatched ${WF} on ${BRANCH}."
+            else
+              echo "::warning::Could not dispatch ${WF} on ${BRANCH}; start it from the Actions tab (${RUNS_URL})."
+            fi
+          done
 
       - name: Open new-device-support issue (Output B)
         if: steps.detect.outputs.has-update == 'true' && steps.devices.outputs.new-devices == 'true'

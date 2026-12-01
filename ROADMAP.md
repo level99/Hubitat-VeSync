@@ -18,7 +18,7 @@ Items locked to the next release because they're internally actionable (no exter
 
 ### Device / feature (upstream now unblocked)
 
-- **Pyvesync PR #502 fold-in — RGB nightlight (OasisMist 450S WEU / `VeSyncHumid200300S`).** **MERGED upstream 2026-07-11** (was blocked; now actionable). Reconcile our `LevoitOasisMist450S` WEU `colorSliderLocation` anchor table + re-verify the HSV-brightness math against pyvesync's merged `_apply_brightness_to_rgb`. Merged to pyvesync `main` (not yet in a release tag, so the auto-tracker won't surface it) — reference the merged source directly.
+- **Pyvesync PR #502 fold-in — RGB nightlight (OasisMist 450S WEU / `VeSyncHumid200300S`).** Shipped in pyvesync 3.5.0 and 3.5.1. Reconcile our `LevoitOasisMist450S` WEU `colorSliderLocation` anchor table and re-verify the HSV-brightness math against pyvesync's `_apply_brightness_to_rgb`. pyvesync's author reports that the cloud returns the old nightlight values for several minutes after a change, so check how our post-write events and the next poll interact before trusting a poll right after a write.
 
 ---
 
@@ -49,6 +49,8 @@ Items here can ship in any future release once the external signal arrives. List
 - **Sprout Air VOC/CO2 attribute population verification** — driver declares `voc` + `co2` attributes (Sprout Air is Levoit's air-quality flagship per marketing) but pyvesync's device_map.py doesn't list explicit VOC/CO2 features. Driver is null-safe — attributes stay null if API doesn't return them. Action if community reports null values: confirm pyvesync feature gap + drop attributes (or document as marketing-aspirational).
 
 ### Hardware / API capture availability
+
+- **Core-line purifiers: `setMode("manual")` sends a different request from pyvesync.** Our Core 200S/300S/400S/600S drivers send `setPurifierMode {mode: "manual"}` (`LevoitCorePurifierLib.groovy` `handleMode`); pyvesync instead switches to manual by setting fan level 1 (`setLevel {id, level: 1, type: "wind"}`). The driver-vs-fixture spec records it as an open mismatch for Core 200S. Our Core 300S/400S/600S request fixtures don't list the operation, so neither spec checks them yet. If the cloud rejects our request, manual mode fails on all four models. Needs a Core owner to run `setMode("manual")` with debug logging and report the response; switch to pyvesync's request if it fails.
 
 - **Plain (non-RGB) brightness nightlight for `LUH-O451S-WUSR`** — per pyvesync issue #500 refutation of the v2.1 "no nightlight (hardware lacks it)" CROSS-CHECK decision. WUSR variant DOES have a nightlight per the user report; investigate, capture/validate, re-add nightlight conditionally for that specific variant.
 - **V2-line humidifier `setMode` BP24 classification (4 drivers).** LV600SHC, OasisMist 1000S, Sprout, Sup6000S — currently SKIP-OK pending live-capture. V2 firmware is suspected to reject mode changes while off (same as Vital line); needs confirmation via mitmproxy.

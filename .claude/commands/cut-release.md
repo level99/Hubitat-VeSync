@@ -13,6 +13,8 @@ Run these in parallel and report any failure:
 - `uv run --python 3.12 tests/lint.py --strict` — lint must PASS clean. (Requires `uv` on PATH — install via [astral.sh/uv](https://docs.astral.sh/uv/) if not already present.)
 - `PYTHONIOENCODING=utf-8 uv run --python 3.12 --with pytest --with pyyaml -m pytest tests/lint_test.py -q` — lint rule pytest suite must PASS (must-catch + must-not-catch fixtures for every rule).
 - `PYTHONIOENCODING=utf-8 uv run --python 3.12 --with pytest -m pytest tests/test_no_process_pii_leak.py -q` — outbound-text hygiene guard must PASS (no "cluster N" process-tokens or "device NNNN" install-ids in shipped driver/spec/lint source; covers the Spock specs that lint.py cannot scan).
+- `uv run --python 3.12 tools/regenerate_virtual_parent.py --check` — must exit 0 (the virtual parent's `FIXTURE_OPS` matches the vendored pyvesync fixtures plus `tools/virtual_parent_extensions.json`).
+- `PYTHONIOENCODING=utf-8 uv run --python 3.12 --with pytest -m pytest tests/test_tools_lf_writes.py -q` — must PASS (every text write in `tools/` pins `newline`, so generated files keep LF on Windows).
 - `uv run --python 3.12 tests/check_bp24_classification.py` — BP24 classification verifier must exit 0 (every on/off setter has its BP24 comment).
 - `uv run --python 3.12 tests/check_c3_gate_coverage.py` — C3 gate coverage verifier must exit 0 (every attribute-emitting on/off setter has the idempotency gate).
 - `uv run --python 3.12 tests/check_bp26_spec_coverage.py` — BP26 spec coverage verifier must exit 0 (every safeIntArg command method has a Spock regression spec).

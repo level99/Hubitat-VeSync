@@ -1536,7 +1536,7 @@ class LevoitOasisMist450SSpec extends HubitatSpec {
 
     @Unroll
     def "applyBrightnessToRgb(0,0,0,#b) returns black -- guard-first short-circuit before the [40,100] floor"() {
-        // Regression guard for the PR #502 max()==0 short-circuit. It must fire BEFORE the
+        // Regression guard for the pyvesync PR #502 max()==0 short-circuit. It must fire BEFORE the
         // [40,100] brightness clamp: without the guard, (0,0,0) with an s==0 (achromatic) HSV
         // would return round((b_floored/100)*255) gray on every channel (e.g. ~[102,102,102]
         // at the 40 floor), never black.
@@ -1578,7 +1578,7 @@ class LevoitOasisMist450SSpec extends HubitatSpec {
         // (0,0,255) -- pure blue. The nearest point on the gradient POLYLINE is a hair past
         // the Blue anchor (0,40,255, position 71.43) along the Blue->Purple segment (fraction
         // ~0.032), which drops the green error just below the plain-Blue-anchor distance.
-        // Projected position = 5*(100/7) + 0.032*(100/7) ~= 71.89 -> round 72.
+        // Projected position = 5*(100/7) + 0.032*(100/7) ~= 71.89 -> rounds to 72.
         // (A nearest-ANCHOR implementation would return the Blue anchor's 71; segment
         // projection interpolates to 72.)
         when:
@@ -1609,10 +1609,10 @@ class LevoitOasisMist450SSpec extends HubitatSpec {
     }
 
     def "colorSliderLocation INTERPOLATES between two anchors (segment projection, NOT nearest-anchor snap)"() {
-        // Regression guard for the PR #502 segment-projection reconciliation.
+        // Regression guard for the pyvesync PR #502 segment-projection reconciliation.
         // The exact midpoint of the Orange(255,171,2)->Yellow-Green(181,255,0) segment is
         // (218, 213, 1). It lies ON that segment (distance 0), at fraction 0.5, so the
-        // projected position is 1.5*(100/7) = 21.4286 -> round 21 -- strictly between the
+        // projected position is 1.5*(100/7) = 21.4286 -> rounds to 21 -- strictly between the
         // Orange anchor (14) and the Yellow-Green anchor (29).
         //
         // A nearest-ANCHOR implementation would snap to an anchor endpoint: (218,213,1) is

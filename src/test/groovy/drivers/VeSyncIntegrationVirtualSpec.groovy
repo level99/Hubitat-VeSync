@@ -913,8 +913,8 @@ class VeSyncIntegrationVirtualSpec extends HubitatSpec {
 
     // -------------------------------------------------------------------------
     // Test 11a: v2_humidifier nightlight — LEH-B381S (Sprout Humidifier) setLightStatus
-    // Exercises the SproutNightlight setLightStatus op (driver-side extension, absent
-    // from pyvesync's upstream LEH-B381S.yaml; reachable via virtual_parent_extensions.json).
+    // Exercises the SproutNightlight setLightStatus op (supplied by pyvesync's canonical
+    // LEH-B381S.yaml since pyvesync 3.5.1).
     // Verifies the key-set validates (no mismatch ERROR) and the nightLight sub-object
     // is present in the canned getHumidifierStatus response so a spawned child can read it.
     // -------------------------------------------------------------------------
@@ -973,8 +973,8 @@ class VeSyncIntegrationVirtualSpec extends HubitatSpec {
 
     // -------------------------------------------------------------------------
     // Test 11b: v1_humidifier RGB nightlight — LUH-O451S-WEU (OasisMist 450S EU variant)
-    // Exercises the RGB-nightlight setLightStatus op (driver-side extension per
-    // pyvesync PR #502, absent from upstream YAML; reachable via virtual_parent_extensions.json).
+    // Exercises the RGB-nightlight setLightStatus op (supplied by pyvesync's canonical
+    // LUH-O451S-WEU.yaml set_rgb_nightlight since pyvesync 3.5.0).
     // The WEU fixture maps to deviceType LUH-O451S-WEU so the driver's runtime RGB gate
     // engages on a real hub; here we verify the parent-side key-set validation + the
     // rgbNightLight sub-object in the canned getHumidifierStatus response.

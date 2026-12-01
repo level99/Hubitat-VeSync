@@ -63,7 +63,7 @@ def write_outputs(outputs: dict[str, str]) -> None:
         for k, v in outputs.items():
             print(f"{k}={v}")
         return
-    with open(out_path, "a", encoding="utf-8") as f:
+    with open(out_path, "a", encoding="utf-8", newline="\n") as f:
         for k, v in outputs.items():
             f.write(f"{k}={v}\n")
 

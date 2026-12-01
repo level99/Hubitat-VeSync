@@ -468,12 +468,11 @@ import groovy.transform.Field
         [methodName: "setHumidityMode",      dataKeys: ["mode"] as Set],
         [methodName: "setTargetHumidity",    dataKeys: ["target_humidity"] as Set],
         [methodName: "setVirtualLevel",      dataKeys: ["id", "level", "type"] as Set],
+        [methodName: "setLightStatus",       dataKeys: ["action", "blue", "brightness", "colorMode", "colorSliderLocation", "green", "red", "speed"] as Set],
         [methodName: "setSwitch",            dataKeys: ["enabled", "id"] as Set],
         [methodName: "setAutomaticStop",     dataKeys: ["enabled"] as Set],
         [methodName: "setDisplay",           dataKeys: ["state"] as Set],
-        [methodName: "getHumidifierStatus",  dataKeys: [] as Set],
-        // EU/RGB variant. pyvesync vendored fixture (no LUH-O451S-WEU.yaml upstream; based on PR #502, OPEN) omits setLightStatus — the RGB nightlight command is a driver-side v2.x addition (LevoitOasisMist450S.setNightlightSwitch/setColor send {action, brightness, red, green, blue, colorMode, speed, colorSliderLocation}). RGB hardware is LUH-O451S-WEU only; runtime-gated on state.deviceType in the driver.
-        [methodName: "setLightStatus",       dataKeys: ["action", "blue", "brightness", "colorMode", "colorSliderLocation", "green", "red", "speed"] as Set]
+        [methodName: "getHumidifierStatus",  dataKeys: [] as Set]
     ],
     "LUH-O451S-WUS": [
         [methodName: "setHumidityMode",      dataKeys: ["mode"] as Set],
