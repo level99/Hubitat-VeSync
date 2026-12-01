@@ -62,6 +62,9 @@ HARDCODED_PASSWORD = re.compile(
 ALWAYS_SKIP_FILES = {
     # The linter config uses placeholder examples — allow those
     "tests/lint_config.yaml",
+    # The gitignored local overlay lists the private domains themselves; it is
+    # never committed, so scanning it would only flag its own block list.
+    "tests/lint_config.local.yaml",
     # README examples sometimes show placeholder IPs
     # (we rely on the allow_pattern config for those instead)
     # Linter test file: intentionally contains fake IPs, emails, and MACs as test fixtures
@@ -104,9 +107,11 @@ def check_rule16_pii_scan(path, raw_lines, cleaned_lines, raw_text, config, rel_
         return findings
 
     allow_patterns = [re.compile(p) for p in config.get('pii_allow_patterns', [])]
-    blocked_domains = config.get('blocked_domains', [])
+    # Public list from lint_config.yaml, already merged by lint.load_config()
+    # with any gitignored lint_config.local.yaml overlay.
+    blocked_domains = config.get('blocked_domains') or []
     personal_domain_patterns = [
-        re.compile(re.escape(d).replace(r'\*', r'[\w.-]+'))
+        re.compile(re.escape(d).replace(r'\*', r'[\w.-]+'), re.IGNORECASE)
         for d in blocked_domains
     ]
 

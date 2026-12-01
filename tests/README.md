@@ -92,7 +92,7 @@ Exit codes:
 `tests/lint_config.yaml` controls:
 - **`frozen_driver_names`**: maps each driver filename to its expected metadata `name` value. This enforces Bug Pattern #9 (don't change driver names on existing files).
 - **`pii_allow_patterns`**: regex patterns that suppress PII findings on matching lines (for documentation that uses placeholder values).
-- **`blocked_domains`**: personal domains to flag if found in committed files.
+- **`blocked_domains`**: domains to flag if found in committed files. The public list holds placeholders only; real private domains go in the gitignored `tests/lint_config.local.yaml` (same key), which `lint.py` merges in when it exists.
 - **`pii_token_allowlist`**: specific strings to exclude from the token-shaped-string check.
 
 ### Running the lint rule tests (pytest)

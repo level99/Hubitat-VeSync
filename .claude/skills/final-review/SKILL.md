@@ -49,10 +49,12 @@ codex login status 2>&1
 - Output indicates the ChatGPT plan's usage window is exhausted / rate-limited (substrings `usage limit`, `rate limit`, `quota`, `429`, `reset at`) → `codex_available = false`. Warn once: *"Codex authenticated but ChatGPT usage window exhausted (resets later). Proceeding without it."* Do NOT burn a probe message to confirm.
 
 **OpenCode pack (`opencode_available`) — via the direct client; MAINTAINER-LOCAL, fail-safe:**
-The pack runs through the **non-agentic direct client** `/z/claude/bin/opencode_go_qa_client.py` (handoff §5b-pre, mandatory 2026-06-13) — ONE HTTPS call per model, NO agent loop, NO `opencode run`. The agentic CLI is retired for review (it silently truncated at the read→write boundary and swallowed provider errors). **The client is a maintainer-local tool — it lives in Z:/claude/bin, NOT in the repo** — so this entire family is OPTIONAL and gated: a 3rd-party contributor who doesn't have it gets the Claude fan-out (+ Codex if they have it) and nothing breaks.
+The pack runs through the **non-agentic direct client** `$OPENCODE_QA_CLIENT` (handoff §5b-pre, mandatory 2026-06-13) — ONE HTTPS call per model, NO agent loop, NO `opencode run`. The agentic CLI is retired for review (it silently truncated at the read→write boundary and swallowed provider errors). **The client is a maintainer-local tool, NOT in the repo** — so this entire family is OPTIONAL and gated: a 3rd-party contributor who doesn't have it gets the Claude fan-out (+ Codex if they have it) and nothing breaks.
+
+**Paths come from the gitignored `PERSONAL.md`** at the repo root: set `OPENCODE_QA_CLIENT` (the client script) and `QA_SCRATCH` (a scratch directory outside the checkout) from it before running any command below. No `PERSONAL.md`, or no `OPENCODE_QA_CLIENT` in it → the client is absent (the 3rd-party case below). No `QA_SCRATCH` in it → set `QA_SCRATCH` to any temp directory outside the checkout yourself; the staging command below stops if it is unset.
 ```bash
-test -f /z/claude/bin/opencode_go_qa_client.py && echo PRESENT || echo ABSENT      # client present?
-uv run --no-project --python 3.12 /z/claude/bin/opencode_go_qa_client.py --models >/dev/null 2>&1 && echo AUTHOK || echo AUTHFAIL   # OpenCode authed?
+test -n "$OPENCODE_QA_CLIENT" && test -f "$OPENCODE_QA_CLIENT" && echo PRESENT || echo ABSENT      # client present? (unset counts as absent)
+uv run --no-project --python 3.12 "$OPENCODE_QA_CLIENT" --models >/dev/null 2>&1 && echo AUTHOK || echo AUTHFAIL   # OpenCode authed?
 ```
 - client PRESENT AND `--models` AUTHOK → `opencode_available = true`.
 - client ABSENT (the 3rd-party-contributor case) → `opencode_available = false`. Warn once: *"OpenCode direct QA client not present (maintainer-only tool, not in-repo). Proceeding without the pack — the Claude lenses (+ Codex if available) carry the review."* This is NOT an error — it's the expected path for any non-maintainer clone.
@@ -134,17 +136,18 @@ External-reviewer (`codex` column) rationale: `maybe` for pure-docs (externals a
 
 The two families consume context differently:
 
-- **Codex** is CONTENT-FED read-only on the ChatGPT subscription: a self-contained prompt (shared prompt + convention docs + the FULL diff, all inlined) via stdin, run from a LOCAL cwd (`/c/tmp/qa`) — it never touches the repo/share. The old `-C <repo>` recipe is DEAD on this `Z:`/UNC+SMB host (Codex's restricted-token sandbox can't reach the share and dies `CreateRestrictedToken: 87` the moment it spawns any child command; handoff §5b-ter, 2026-06-17). `REVIEW_CWD` below is for diff STAGING + the OpenCode client's cwd, NOT Codex.
+- **Codex** is CONTENT-FED read-only on the ChatGPT subscription: a self-contained prompt (shared prompt + convention docs + the FULL diff, all inlined) via stdin, run from a LOCAL cwd (`$QA_SCRATCH`) — it never touches the repo/share. The old `-C <repo>` recipe is DEAD on this `Z:`/UNC+SMB host (Codex's restricted-token sandbox can't reach the share and dies `CreateRestrictedToken: 87` the moment it spawns any child command; handoff §5b-ter, 2026-06-17). `REVIEW_CWD` below is for diff STAGING + the OpenCode client's cwd, NOT Codex.
 - **OpenCode direct client** reads any path you hand it — **NO `--dir`/`/tmp`-sandbox, NO pre-stage-to-dodge-rejection dance, NO worktree requirement** (all retired with `opencode run`). It makes ONE HTTPS POST per model and **reads the attached files itself — their bytes never enter THIS session's context, only paths do.** Context is the caller's job now: a diff-only review false-positives (e.g. a phantom "missing import" for a symbol 190 lines above the hunk), so you ATTACH the FULL changed files + convention docs, not just the diff.
 
 **Pick `REVIEW_CWD`** (diff-staging cwd + the OpenCode client's cwd for relative `-a` paths; Mode A/B — Codex no longer uses it, it's content-fed):
 - *Mode A* — audit SHA == current HEAD and tree clean (`git status --porcelain -- '*.groovy' '*.md' 'tests/**'` empty): `REVIEW_CWD=<repo-root>`, no worktree.
 - *Mode B* (cross-PR / historical SHA / dirty tree): `git worktree add ../review_<short-sha> <HEAD-SHA>`; `REVIEW_CWD=<repo-parent>/review_<short-sha>`. Remove it in Step 6.
 
-**Stage the diff + list the changed files** (off the repo, so OneDrive doesn't churn — the direct client reads any path):
+**Stage the diff + list the changed files** (off the repo, so the tree stays clean — the direct client reads any path):
 ```bash
-mkdir -p /c/tmp/qa
-git -C $REVIEW_CWD diff <BASE_SHA>..<HEAD_SHA> > /c/tmp/qa/review_diff_<short-sha>.txt
+: "${QA_SCRATCH:?set QA_SCRATCH from PERSONAL.md, or to any temp dir outside the checkout}"
+mkdir -p "$QA_SCRATCH"
+git -C "$REVIEW_CWD" diff <BASE_SHA>..<HEAD_SHA> > "$QA_SCRATCH/review_diff_<short-sha>.txt"
 git -C $REVIEW_CWD diff --name-only <BASE_SHA>..<HEAD_SHA>     # → the changed files to attach IN FULL (Step 4b)
 ```
 
@@ -152,7 +155,7 @@ git -C $REVIEW_CWD diff --name-only <BASE_SHA>..<HEAD_SHA>     # → the changed
 
 ### Step 4b — Issue the parallel fan-out
 
-**First author the shared prompt file (ONCE).** Codex AND every OpenCode pack member consume the SAME prompt — identical input makes the cross-reviewer comparison meaningful and saves authoring N prompts. Build the Step-4c prompt (with `<BASE_SHA>`/`<HEAD_SHA>`, the explicit changed-file list, and the per-diff HUNT invariants substituted) and `Write` it to `/c/tmp/qa/final_review_prompt_<short-sha>.md`. The prompt tells reviewers the diff + changed files + convention docs are **provided** to them — Codex gets them inlined into its self-contained prompt (built below); the OpenCode client gets them as `-a` attachments (Step 4a staged the diff; attach the changed files + docs in full below).
+**First author the shared prompt file (ONCE).** Codex AND every OpenCode pack member consume the SAME prompt — identical input makes the cross-reviewer comparison meaningful and saves authoring N prompts. Build the Step-4c prompt (with `<BASE_SHA>`/`<HEAD_SHA>`, the explicit changed-file list, and the per-diff HUNT invariants substituted) and `Write` it to `$QA_SCRATCH/final_review_prompt_<short-sha>.md`. The prompt tells reviewers the diff + changed files + convention docs are **provided** to them — Codex gets them inlined into its self-contained prompt (built below); the OpenCode client gets them as `-a` attachments (Step 4a staged the diff; attach the changed files + docs in full below).
 
 Then dispatch the YES Claude sub-agents in a SINGLE message with multiple `Agent({...})` calls, AND in the same message fire Codex (if `codex_available`) + one background `Bash` call per OpenCode pack member (if `opencode_available`). All run concurrently. Each Claude sub-agent gets the same diff context but its scope is its specialization:
 
@@ -179,16 +182,16 @@ Agent({ subagent_type: 'vesync-driver-qa-platform', name: 'qa-platform', prompt:
 // the share and dies `CreateRestrictedToken: 87` the instant it spawns ANY child command. Feed it INLINE
 // (like the OpenCode client) so it never touches the repo/share. FIRST build a self-contained prompt =
 // shared prompt + convention docs + the FULL diff, all inline (run from the repo cwd so the doc paths resolve):
-//   { cat /c/tmp/qa/final_review_prompt_<short-sha>.md; printf '\n\n## Convention docs (inline)\n\n'; \
-//     cat docs/BUG-PATTERNS.md CONTRIBUTING.md; printf '\n```diff\n'; cat /c/tmp/qa/review_diff_<short-sha>.txt; \
-//     printf '\n```\n'; } > /c/tmp/qa/codex_prompt_<short-sha>.md
-// THEN run from a LOCAL cwd (C:\tmp\qa, NOT the repo), read-only, prompt via stdin, SUBSCRIPTION auth
+//   { cat $QA_SCRATCH/final_review_prompt_<short-sha>.md; printf '\n\n## Convention docs (inline)\n\n'; \
+//     cat docs/BUG-PATTERNS.md CONTRIBUTING.md; printf '\n```diff\n'; cat $QA_SCRATCH/review_diff_<short-sha>.txt; \
+//     printf '\n```\n'; } > $QA_SCRATCH/codex_prompt_<short-sha>.md
+// THEN run from a LOCAL cwd ($QA_SCRATCH, NOT the repo), read-only, prompt via stdin, SUBSCRIPTION auth
 // (do NOT set OPENAI_API_KEY — that silently switches to pay-per-token billing):
 Bash({
-  command: `cd /c/tmp/qa && codex exec --sandbox read-only --skip-git-repo-check --model gpt-5.5 -o /c/tmp/qa/codex_review_<short-sha>.md - < /c/tmp/qa/codex_prompt_<short-sha>.md > /c/tmp/qa/codex_run_<short-sha>.log 2>&1`,
+  command: `cd $QA_SCRATCH && codex exec --sandbox read-only --skip-git-repo-check --model gpt-5.5 -o $QA_SCRATCH/codex_review_<short-sha>.md - < $QA_SCRATCH/codex_prompt_<short-sha>.md > $QA_SCRATCH/codex_run_<short-sha>.log 2>&1`,
   run_in_background: true, timeout: 1200000, description: 'Codex CLI second-opinion pass (content-fed, read-only)'
 })   // only if codex_available
-//   --skip-git-repo-check  REQUIRED — C:\tmp\qa is not a git repo
+//   --skip-git-repo-check  REQUIRED — $QA_SCRATCH is not a git repo
 //   --model gpt-5.5        current Codex subscription model
 //   everything inline → Codex spawns no command → no UNC/share denial, no wander.
 //   GOTCHA: if a run dies `CreateRestrictedToken: 87` or starts enumerating disk, the model tried to spawn a
@@ -202,24 +205,24 @@ Bash({
 // attached files ITSELF (bytes never enter THIS session — only paths do), returns clean markdown,
 // and cannot side-write or step-cap-truncate. Context is the caller's job → ATTACH the convention
 // docs + the FULL changed files + the staged diff (a diff-only review false-positives).
-//   CLI="uv run --no-project --python 3.12 /z/claude/bin/opencode_go_qa_client.py"  # absolute Z: path —
+//   CLI="uv run --no-project --python 3.12 $OPENCODE_QA_CLIENT"  # an absolute path from PERSONAL.md —
 //        no tilde to expand (sidesteps the $HOME-vs-~ var-expansion gotcha entirely); --no-project so the
 //        repo's pyproject requires-python doesn't block --python 3.12 when run from the repo cwd.
-//   PROMPT=/c/tmp/qa/final_review_prompt_<short-sha>.md
+//   PROMPT=$QA_SCRATCH/final_review_prompt_<short-sha>.md
 //   ATTACH="-a bugpatterns=docs/BUG-PATTERNS.md -a contributing=CONTRIBUTING.md -a claudemd=CLAUDE.md \
-//           -a diff=/c/tmp/qa/review_diff_<short-sha>.txt <one  -a label=<path>  per changed file, IN FULL>"
+//           -a diff=$QA_SCRATCH/review_diff_<short-sha>.txt <one  -a label=<path>  per changed file, IN FULL>"
 //   ROUTING (§5b-pre): every seat uses the DEFAULT base (the paid Go plan's /zen/go/v1 quota). Bare
 //   model ids — the opencode/ or opencode-go/ CLI prefix 401s the API. Do not pass --max-tokens: the
-//   client refuses anything under 64000. Outputs to /c/tmp/qa (off the repo / OneDrive).
-Bash({ command: `cd $REVIEW_CWD && $CLI -m gpt-6-luna          --user-file $PROMPT $ATTACH > /c/tmp/qa/oc_luna_<short-sha>.md    2>&1`, run_in_background: true, timeout: 1500000, description: 'OpenCode — gpt-6-luna (OpenAI family, the household alternative reviewer)' })
-Bash({ command: `cd $REVIEW_CWD && $CLI -m deepseek-v4.1-flash --user-file $PROMPT $ATTACH > /c/tmp/qa/oc_dsflash_<short-sha>.md 2>&1`, run_in_background: true, timeout: 1500000, description: 'OpenCode — deepseek-v4.1-flash (DeepSeek, recall/breadth)' })
-Bash({ command: `cd $REVIEW_CWD && $CLI -m deepseek-v4-pro     --user-file $PROMPT $ATTACH > /c/tmp/qa/oc_dspro_<short-sha>.md   2>&1`, run_in_background: true, timeout: 1500000, description: 'OpenCode — deepseek-v4-pro (DeepSeek, precision/judgment)' })
+//   client refuses anything under 64000. Outputs to $QA_SCRATCH (off the repo).
+Bash({ command: `cd $REVIEW_CWD && $CLI -m gpt-6-luna          --user-file $PROMPT $ATTACH > $QA_SCRATCH/oc_luna_<short-sha>.md    2>&1`, run_in_background: true, timeout: 1500000, description: 'OpenCode — gpt-6-luna (OpenAI family, the household alternative reviewer)' })
+Bash({ command: `cd $REVIEW_CWD && $CLI -m deepseek-v4.1-flash --user-file $PROMPT $ATTACH > $QA_SCRATCH/oc_dsflash_<short-sha>.md 2>&1`, run_in_background: true, timeout: 1500000, description: 'OpenCode — deepseek-v4.1-flash (DeepSeek, recall/breadth)' })
+Bash({ command: `cd $REVIEW_CWD && $CLI -m deepseek-v4-pro     --user-file $PROMPT $ATTACH > $QA_SCRATCH/oc_dspro_<short-sha>.md   2>&1`, run_in_background: true, timeout: 1500000, description: 'OpenCode — deepseek-v4-pro (DeepSeek, precision/judgment)' })
 // All three only if opencode_available; dispatch ALL if the gate is YES (no cherry-pick). Luna adds a
 // second OpenAI voice beside Codex; the DeepSeek pair keeps a third family at the gate (flash=recall,
 // pro=judgment).
 ```
 
-Each `Bash` uses `run_in_background: true` so it returns immediately; you're notified when each job exits. All outputs go to `/c/tmp/qa/` (off the repo, so they survive Mode B worktree cleanup and don't churn OneDrive). Per-family differences (do NOT assume one recipe transfers): **Codex** reads the self-contained prompt (diff + convention docs inlined) via stdin redirect (`- < file`) and runs NO commands — everything is inline, so it never touches the repo/share (the `-C <repo>` recipe is dead on this UNC+SMB host). **OpenCode pack members** run through the direct client — a single HTTPS POST that reads `--user-file` + every `-a` attachment itself and writes clean markdown to stdout. None of the old `opencode run` machinery applies: no `< /dev/null` (no agentic stdin hang), no `timeout 2700` exit-wedge (the client exits cleanly; its own `--timeout`, default 1200s, is the per-call ceiling — the Bash-tool `timeout:` just bounds the wrapper), no `OPENCODE_DB` (one HTTPS call, no shared SQLite WAL to race), no `--dir`/ANSI-strip/side-write/step-cap-truncation. The client also surfaces real HTTP errors (a quota limit, a retired model, an auth fail) as clean text in its output instead of hanging. Pack members are stateless (no resume); cherry-picking members at dispatch is a process bug — dispatch all if the gate is YES.
+Each `Bash` uses `run_in_background: true` so it returns immediately; you're notified when each job exits. All outputs go to `$QA_SCRATCH/` (off the repo, so they survive Mode B worktree cleanup). Per-family differences (do NOT assume one recipe transfers): **Codex** reads the self-contained prompt (diff + convention docs inlined) via stdin redirect (`- < file`) and runs NO commands — everything is inline, so it never touches the repo/share (the `-C <repo>` recipe is dead on this UNC+SMB host). **OpenCode pack members** run through the direct client — a single HTTPS POST that reads `--user-file` + every `-a` attachment itself and writes clean markdown to stdout. None of the old `opencode run` machinery applies: no `< /dev/null` (no agentic stdin hang), no `timeout 2700` exit-wedge (the client exits cleanly; its own `--timeout`, default 1200s, is the per-call ceiling — the Bash-tool `timeout:` just bounds the wrapper), no `OPENCODE_DB` (one HTTPS call, no shared SQLite WAL to race), no `--dir`/ANSI-strip/side-write/step-cap-truncation. The client also surfaces real HTTP errors (a quota limit, a retired model, an auth fail) as clean text in its output instead of hanging. Pack members are stateless (no resume); cherry-picking members at dispatch is a process bug — dispatch all if the gate is YES.
 
 **Capture each Claude sub-agent's agent ID** from the dispatch result. Store for SendMessage on re-review rounds. The pattern:
 
@@ -231,7 +234,7 @@ Record these in your working memory for this skill invocation. Neither external 
 
 ### Step 4c — Shared external-reviewer prompt (Codex + every OpenCode pack member consume it)
 
-This is the SINGLE prompt all external reviewers read (authored to `/c/tmp/qa/final_review_prompt_<short-sha>.md` in Step 4b), and it's the SAME template the §5c pipeline-tier parallel external reuses — author it once, don't fork a second prompt. Substitute `<BASE_SHA>`/`<HEAD_SHA>` with the Step-1 refs, the explicit changed-file list, and a per-diff **HUNT** list of the load-bearing invariants THIS change must preserve. (The diff + changed files reach the reviewer as attachments / git, not a path baked into the prompt.)
+This is the SINGLE prompt all external reviewers read (authored to `$QA_SCRATCH/final_review_prompt_<short-sha>.md` in Step 4b), and it's the SAME template the §5c pipeline-tier parallel external reuses — author it once, don't fork a second prompt. Substitute `<BASE_SHA>`/`<HEAD_SHA>` with the Step-1 refs, the explicit changed-file list, and a per-diff **HUNT** list of the load-bearing invariants THIS change must preserve. (The diff + changed files reach the reviewer as attachments / git, not a path baked into the prompt.)
 
 **Frame it as a FULL independent review — NOT "find what our lenses missed."** This is the load-bearing reframe: the external reviewers' highest-value catches are INDEPENDENT findings (in this project: cross-variant correctness bugs and a missed state-freshness gate — none flagged by the in-house lenses). Priming with the full invariant set AND an open-ended "flag anything beyond this" surfaces those; narrowing to "just the gaps" suppresses the second-opinion value they exist to provide. (This broad-and-doc-loading framing applies to the EXTERNAL reviewers ONLY — the Claude lenses stay durably specialized per their per-lens defs; do not collapse them into freeform prompts.) A *soft* "our in-house lenses already cover X well" hint is fine to cut duplicate noise, but never as a scope boundary.
 
@@ -306,14 +309,14 @@ If the PR is large and the user is doing other work, dispatch each sub-agent wit
 
 ### Step 6 — Gather reports + synthesize
 
-When all dispatched Claude sub-agents return AND each dispatched external background job notifies completion, read each available external output into your context: `/c/tmp/qa/codex_review_<short-sha>.md` and each `/c/tmp/qa/oc_<model>_<short-sha>.md`. Skip the merge logic for any family/member not dispatched.
+When all dispatched Claude sub-agents return AND each dispatched external background job notifies completion, read each available external output into your context: `$QA_SCRATCH/codex_review_<short-sha>.md` and each `$QA_SCRATCH/oc_<model>_<short-sha>.md`. Skip the merge logic for any family/member not dispatched.
 
 **Pull the verdict out.** Codex's log is noisy (spinner/banner); the OpenCode direct-client outputs are CLEAN markdown (no ANSI, no TUI frames — read them whole or grep the severity blocks):
 ```bash
 # Codex: content follows the final `codex` banner line
-awk '/^codex$/{f=1} f' /c/tmp/qa/codex_review_<short-sha>.md | tail -40
+awk '/^codex$/{f=1} f' $QA_SCRATCH/codex_review_<short-sha>.md | tail -40
 # OpenCode (per member): clean markdown — just read it, or grep the severity/verdict blocks
-grep -E "BLOCKING|WARNING|NIT|Verdict|shippable" /c/tmp/qa/oc_<model>_<short-sha>.md | tail -40
+grep -E "BLOCKING|WARNING|NIT|Verdict|shippable" $QA_SCRATCH/oc_<model>_<short-sha>.md | tail -40
 ```
 
 **OpenCode per-member failure modes (drop the member, keep the pack).** The direct client surfaces real HTTP error bodies as clean text — no silent hang, no side-write, no truncation to diagnose:
@@ -375,7 +378,7 @@ Produce a unified report with this structure:
 - **Preserve reviewer voice**: cite the original reports verbatim in the appendix when clear. Don't paraphrase if it loses precision.
 - **External-only findings**: if an external reviewer caught something no Claude lens flagged, label it `[codex-only]` / `[opencode-<model>-only]` in the unified report. This is exactly the second-opinion value the integration exists to capture — surface it prominently, not buried. **Verify each external finding against the actual code before acting on it** (permanent, per-finding, every family — a hallucinated finding caught late costs a wasted fix round; doc/narration claims especially, per the stale-narration guard above).
 - **Disagreement — reviewer-vs-reviewer too, not just external-vs-Claude**: if any two reviewers contradict on the same finding (Claude-vs-external, OR two externals **split** — including two siblings *inside* the OpenCode pack calling it BLOCKING vs WARN — they reason independently and will sometimes disagree), present both perspectives, adjudicate against the actual code first, and surface the residual to the user. Don't auto-pick a side.
-- **Worktree cleanup**: if Step 4a chose Mode B (temporary worktree), run `git worktree remove ../review_<short-sha>` after the unified report is delivered. Skip in Mode A. The `/c/tmp/qa/` scratch (each `oc_<model>_<short-sha>.md` + `codex_review_<short-sha>.md`, the `review_diff_<short-sha>.txt`, the `final_review_prompt_<short-sha>.md`) lives off the repo, so it never dirties the tree — clean up `/c/tmp/qa/*_<short-sha>.*` when no longer needed.
+- **Worktree cleanup**: if Step 4a chose Mode B (temporary worktree), run `git worktree remove ../review_<short-sha>` after the unified report is delivered. Skip in Mode A. The `$QA_SCRATCH/` scratch (each `oc_<model>_<short-sha>.md` + `codex_review_<short-sha>.md`, the `review_diff_<short-sha>.txt`, the `final_review_prompt_<short-sha>.md`) lives off the repo, so it never dirties the tree — clean up `$QA_SCRATCH/*_<short-sha>.*` when no longer needed.
 
 ### Verdict rules
 
@@ -447,5 +450,5 @@ If you (main session) start doing the audit work directly instead of dispatching
 | `vesync-driver-qa-design` | Claude / Opus | Claude sub-agent | Parallel | Lib boundary integrity (Phase 1-5 architecture), cross-line consistency (Core/Vital/Classic/V2/Fan family), helper-extraction opportunities, intentional-asymmetry rationale, BP24 SHOULD-ON/NO-ON/SKIP-OK classification |
 | `vesync-driver-qa-operator` | Claude / Opus | Claude sub-agent | Parallel | BREAKING flag honesty (what breaks vs what's preserved), TMI filter (no impl-detail in user-facing prose), CHANGELOG `[Unreleased]` per-commit discipline, dashboard/RM impact disclosure, log discipline + PII sanitize routing, `Drivers/Levoit/readme.md` device-row updates, cut-release invariant trips |
 | Codex CLI | OpenAI / GPT family | Skill-orchestrated `Bash` call (NOT a Claude sub-agent) | Parallel | FULL independent second-opinion review (runs git in its read-only sandbox). Highest-value catches are independent findings — cross-variant correctness, doc-vs-code drift, sibling-pattern incompleteness, vacuous guards, stale narration, HPM-bundle integrity. Consumes the shared prompt (Step 4b/4c). |
-| OpenCode pack (via direct client) | 3 paid Go seats via `/z/claude/bin/opencode_go_qa_client.py` (bare model ids): `gpt-6-luna` (OpenAI, the household alternative reviewer) + `deepseek-v4.1-flash` (DeepSeek, recall) + `deepseek-v4-pro` (DeepSeek, judgment) | Skill-orchestrated `Bash` call PER MEMBER (NOT Claude sub-agents; **MAINTAINER-LOCAL client — absent for 3rd parties → whole family gated off, fail-safe**) | Parallel | FULL independent second-opinion review from other model families — blind-spot benefit compounds. ONE HTTPS POST per model (NO `opencode run` → no `--dir`/`< /dev/null`/`timeout`/`OPENCODE_DB`/ANSI/side-write/step-cap); reads the attached diff + full changed files + convention docs itself (bytes never enter this session). All seats use the Go plan's default `/zen/go/v1` route. Dispatch ALL members if the gate is YES (no cherry-pick); a member that errors or is retired is dropped and the rest run (Step 6). Consumes the SAME shared prompt. |
+| OpenCode pack (via direct client) | 3 paid Go seats via `$OPENCODE_QA_CLIENT` (bare model ids): `gpt-6-luna` (OpenAI, the household alternative reviewer) + `deepseek-v4.1-flash` (DeepSeek, recall) + `deepseek-v4-pro` (DeepSeek, judgment) | Skill-orchestrated `Bash` call PER MEMBER (NOT Claude sub-agents; **MAINTAINER-LOCAL client — absent for 3rd parties → whole family gated off, fail-safe**) | Parallel | FULL independent second-opinion review from other model families — blind-spot benefit compounds. ONE HTTPS POST per model (NO `opencode run` → no `--dir`/`< /dev/null`/`timeout`/`OPENCODE_DB`/ANSI/side-write/step-cap); reads the attached diff + full changed files + convention docs itself (bytes never enter this session). All seats use the Go plan's default `/zen/go/v1` route. Dispatch ALL members if the gate is YES (no cherry-pick); a member that errors or is retired is dropped and the rest run (Step 6). Consumes the SAME shared prompt. |
 | ~~Gemini CLI~~ | Google / Gemini family | — | **DEFERRED** | Not in the active fan-out — its required paid Google AI/Vertex tier is cost-uncompetitive vs the OpenCode pack at ship-gate scale. Recipe preserved (documented-but-dormant) in handoff doc §5b-ter; re-evaluate if pricing/usage changes. |

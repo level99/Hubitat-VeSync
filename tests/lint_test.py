@@ -870,6 +870,146 @@ class TestRule16PIIScan:
         assert email_findings == []
 
 
+class TestRule16PrivateDomainOverlay:
+    """
+    RULE16_personal_domain enforcement through the gitignored local overlay.
+
+    The public tests/lint_config.yaml must not name a private domain (doing so
+    publishes it), so private entries live in a sibling lint_config.local.yaml
+    that lint.load_config() merges in. These tests drive lint.main() end to end
+    against a temp config + temp overlay, so they exercise the real load path
+    and never depend on (or name) the maintainer's actual overlay contents.
+    """
+
+    # A domain that appears ONLY in the temp overlay, never in a public list.
+    OVERLAY_ONLY_ENTRY = "*.overlay-only.invalid"
+    HOST_LINE = "Point the client at hub.overlay-only.invalid for the test.\n"
+    PUBLIC_CFG = "blocked_domains: []\n"
+
+    def _run_lint(self, monkeypatch, capsys, tmp_path, public_cfg, overlay, file_text):
+        """
+        Build a throwaway repo in tmp_path (tests/lint.py copied verbatim, the
+        config at its default location, an optional overlay beside it, one file
+        to scan) and run main() with no --config, so the default config path and
+        the overlay discovery are both the production code paths.
+        """
+        import importlib.util
+        import shutil
+        tests_dir = tmp_path / "tests"
+        tests_dir.mkdir()
+        shutil.copy(TESTS_DIR / "lint.py", tests_dir / "lint.py")
+        (tests_dir / "lint_config.yaml").write_text(public_cfg, encoding="utf-8")
+        if overlay is not None:
+            (tests_dir / "lint_config.local.yaml").write_text(overlay, encoding="utf-8")
+        target = tmp_path / "docs" / "notes.md"
+        target.parent.mkdir()
+        target.write_text(file_text, encoding="utf-8")
+
+        spec = importlib.util.spec_from_file_location("lint_overlay_t", tests_dir / "lint.py")
+        lint_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(lint_mod)
+        monkeypatch.setattr(lint_mod, '_collect_per_file_rules', lambda: [check_rule16_pii_scan])
+        monkeypatch.setattr(lint_mod, '_collect_repo_level_rules', lambda: [])
+        monkeypatch.setattr(sys, 'argv', ['lint.py', '--json', '--paths', str(target)])
+        with pytest.raises(SystemExit) as exc:
+            lint_mod.main()
+        if isinstance(exc.value.code, str):
+            # A message exit (an unusable overlay) aborts before any findings; let the caller see it.
+            raise exc.value
+        out = json.loads(capsys.readouterr().out)
+        return [f for f in out["findings"] if f["rule_id"] == "RULE16_personal_domain"]
+
+    def test_overlay_only_domain_is_flagged(self, monkeypatch, capsys, tmp_path):
+        """must-catch: a domain listed only in the overlay is enforced."""
+        overlay = f'blocked_domains:\n  - "{self.OVERLAY_ONLY_ENTRY}"\n'
+        hits = self._run_lint(monkeypatch, capsys, tmp_path, self.PUBLIC_CFG, overlay,
+                              self.HOST_LINE)
+        assert len(hits) == 1, hits
+        assert hits[0]["severity"] == "FAIL"
+
+    def test_overlay_match_is_case_insensitive(self, monkeypatch, capsys, tmp_path):
+        """must-catch: the config documents the match as case-insensitive."""
+        overlay = f'blocked_domains:\n  - "{self.OVERLAY_ONLY_ENTRY}"\n'
+        hits = self._run_lint(monkeypatch, capsys, tmp_path, self.PUBLIC_CFG, overlay,
+                              self.HOST_LINE.upper())
+        assert len(hits) == 1, hits
+
+    def test_overlay_merges_with_public_list(self, monkeypatch, capsys, tmp_path):
+        """must-catch: a public entry still fires when an overlay is also present."""
+        public = 'blocked_domains:\n  - "*.public-entry.invalid"\n'
+        overlay = f'blocked_domains:\n  - "{self.OVERLAY_ONLY_ENTRY}"\n'
+        hits = self._run_lint(monkeypatch, capsys, tmp_path, public, overlay,
+                              "see hub.public-entry.invalid\n")
+        assert len(hits) == 1, hits
+
+    def test_no_overlay_does_not_flag(self, monkeypatch, capsys, tmp_path):
+        """must-not-catch: without the overlay the same file is clean for this rule."""
+        hits = self._run_lint(monkeypatch, capsys, tmp_path, self.PUBLIC_CFG, None,
+                              self.HOST_LINE)
+        assert hits == []
+
+    def test_placeholder_prose_not_flagged_by_public_config(self, monkeypatch, capsys, tmp_path):
+        """must-not-catch: the public config's placeholder examples are not enforced."""
+        public = (TESTS_DIR / "lint_config.yaml").read_text(encoding="utf-8")
+        hits = self._run_lint(monkeypatch, capsys, tmp_path, public, None,
+                              'Example entry: "*.example.internal" or host.example.internal\n')
+        assert hits == []
+
+    def test_overlay_cannot_add_other_keys(self, monkeypatch, capsys, tmp_path):
+        """An overlay may only add blocked_domains; anything else is ignored."""
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("lint_overlay_k", TESTS_DIR / "lint.py")
+        lint_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(lint_mod)
+        cfg = tmp_path / "lint_config.yaml"
+        cfg.write_text("pii_allow_patterns: []\n", encoding="utf-8")
+        (tmp_path / "lint_config.local.yaml").write_text(
+            'pii_allow_patterns: [".*"]\nblocked_domains: ["*.x.invalid"]\n', encoding="utf-8")
+        loaded = lint_mod.load_config(cfg)
+        assert loaded["pii_allow_patterns"] == []
+        assert loaded["blocked_domains"] == ["*.x.invalid"]
+        assert "not overlay-mergeable" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("overlay_text, expect", [
+        # Parse error: must not be swallowed (it would silently disable local enforcement).
+        ('blocked_domains: ["*.x.invalid"\n', "cannot be read or parsed"),
+        # Non-list values.
+        ("blocked_domains: 5\n", "must be a list of non-empty strings"),
+        ('blocked_domains: "*.x.invalid"\n', "must be a list of non-empty strings"),
+        ("blocked_domains: [5]\n", "must be a list of non-empty strings"),
+        ('blocked_domains: [""]\n', "must be a list of non-empty strings"),
+        ("blocked_domains:\n", "must be a list of non-empty strings"),
+        # Not a usable mapping.
+        ("", "must be a non-empty YAML mapping"),
+        ("- just\n- a list\n", "must be a non-empty YAML mapping"),
+    ])
+    def test_unusable_overlay_fails_loudly(self, monkeypatch, capsys, tmp_path, overlay_text, expect):
+        """An overlay that exists but can't be used exits non-zero naming the file."""
+        with pytest.raises(SystemExit) as exc:
+            self._run_lint(monkeypatch, capsys, tmp_path, self.PUBLIC_CFG, overlay_text,
+                           self.HOST_LINE)
+        msg = str(exc.value.code)
+        assert exc.value.code not in (0, None)
+        assert "lint_config.local.yaml" in msg, msg
+        assert expect in msg, msg
+
+    def test_public_blocked_domains_are_placeholders_only(self):
+        """
+        The committed list must never name a real domain: every entry must sit
+        under a reserved / non-routable suffix (RFC 2606 / RFC 6761 / .internal).
+        """
+        import yaml
+        cfg = yaml.safe_load((TESTS_DIR / "lint_config.yaml").read_text(encoding="utf-8")) or {}
+        placeholder_suffixes = ('.invalid', '.example', '.test', '.localhost', '.local',
+                                '.internal', '.example.com', '.example.org', '.example.net')
+        offenders = [d for d in (cfg.get('blocked_domains') or [])
+                     if not str(d).lower().endswith(placeholder_suffixes)]
+        assert offenders == [], (
+            f"tests/lint_config.yaml blocked_domains names non-placeholder domain(s) {offenders}; "
+            "private domains belong in the gitignored tests/lint_config.local.yaml"
+        )
+
+
 # ---------------------------------------------------------------------------
 # Rule 20 — Re-entrance guards
 # ---------------------------------------------------------------------------

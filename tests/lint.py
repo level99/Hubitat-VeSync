@@ -136,8 +136,76 @@ def _apply_exemptions(findings: list, exemption_set: set, repo_root: Path) -> tu
 # Load config
 # ---------------------------------------------------------------------------
 
+# Keys a gitignored local overlay may contribute, and how. Only list-valued
+# privacy keys belong here: an overlay must never be able to add exemptions or
+# change rule behavior, or a local run would disagree with CI.
+OVERLAY_MERGE_KEYS = ('blocked_domains',)
+
+
+def local_overlay_path(config_path: Path) -> Path:
+    """Sibling overlay for a config file: lint_config.yaml -> lint_config.local.yaml."""
+    return config_path.with_name(f"{config_path.stem}.local{config_path.suffix}")
+
+
 def load_config(config_path: Path) -> dict:
-    """Load YAML config, falling back to empty dict if pyyaml unavailable."""
+    """Load the public config, then merge the gitignored local overlay if present.
+
+    The overlay (``<stem>.local.yaml`` beside the config) holds values that must
+    be enforced locally but never published, such as the maintainer's private
+    domains. Only keys in OVERLAY_MERGE_KEYS are merged (list union, public
+    entries first); any other overlay key is reported on stderr and ignored. A
+    missing overlay is the normal case for a contributor clone.
+
+    An overlay that exists but cannot be used (YAML parse error, not a mapping,
+    empty, or a merge key that is not a list of non-empty strings) exits lint
+    non-zero naming the file: carrying on would silently drop the local
+    enforcement the file exists to provide.
+    """
+    config = _load_yaml_file(config_path)
+    overlay_path = local_overlay_path(config_path)
+    if overlay_path.exists():
+        overlay = _load_overlay_strict(overlay_path)
+        for key, value in overlay.items():
+            if key not in OVERLAY_MERGE_KEYS:
+                print(f"[WARN] {overlay_path.name}: key {key!r} is not overlay-mergeable; ignored",
+                      file=sys.stderr)
+                continue
+            if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() for v in value):
+                _overlay_fail(overlay_path, f"{key!r} must be a list of non-empty strings, "
+                                            f"got {type(value).__name__}: {value!r}")
+            merged = list(config.get(key) or [])
+            for item in value:
+                if item not in merged:
+                    merged.append(item)
+            config[key] = merged
+    return config
+
+
+def _overlay_fail(overlay_path: Path, problem: str):
+    raise SystemExit(
+        f"[ERROR] local lint overlay {overlay_path}: {problem}. Fix or delete the file; "
+        f"lint will not run with its private entries silently dropped."
+    )
+
+
+def _load_overlay_strict(overlay_path: Path) -> dict:
+    """Parse the local overlay, exiting non-zero on any problem instead of returning {}."""
+    try:
+        import yaml
+    except ImportError:
+        _overlay_fail(overlay_path, "pyyaml is not available to read it")
+    try:
+        with open(overlay_path, encoding='utf-8') as f:
+            overlay = yaml.safe_load(f)
+    except (OSError, yaml.YAMLError) as e:
+        _overlay_fail(overlay_path, f"cannot be read or parsed ({e})")
+    if not isinstance(overlay, dict) or not overlay:
+        _overlay_fail(overlay_path, "must be a non-empty YAML mapping (e.g. blocked_domains: [...])")
+    return overlay
+
+
+def _load_yaml_file(config_path: Path) -> dict:
+    """Load one YAML config file, falling back to empty dict if pyyaml unavailable."""
     if not config_path.exists():
         return {}
     try:
@@ -448,7 +516,8 @@ def main():
     )
     parser.add_argument(
         '--config', type=Path,
-        help="Path to lint_config.yaml (default: tests/lint_config.yaml next to this script).",
+        help="Path to lint_config.yaml (default: tests/lint_config.yaml next to this script). "
+             "A gitignored <stem>.local.yaml beside it is merged if present.",
     )
     args = parser.parse_args()
 
