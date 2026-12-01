@@ -53,7 +53,7 @@ Beyond `CLAUDE.md` (always loaded), the following docs live in the repo. **Read 
    ┌──────────────────┐
    │ vesync-driver-   │
    │ developer        │ ← writes code, returns diff summary
-   │ (Sonnet)         │
+   │ (Opus)           │
    └─────────┬────────┘
              │ 2. Diff returned to main
              ▼
@@ -66,9 +66,7 @@ Beyond `CLAUDE.md` (always loaded), the following docs live in the repo. **Read 
              ▼
    ┌──────────────────┐
    │ vesync-driver-qa │ ← reviews diff against bug-pattern catalog + canonical pyvesync
-   │ (Sonnet by       │   returns APPROVE or ISSUES (BLOCKING/NIT)
-   │  default; Opus   │   See "QA dispatch: model selection" below for elevation criteria
-   │  on elevation)   │
+   │ (Opus)           │   returns APPROVE or ISSUES (BLOCKING/NIT)
    └─────────┬────────┘
              │ 4. Verdict returned to main
              ▼
@@ -164,11 +162,11 @@ Beyond `CLAUDE.md` (always loaded), the following docs live in the repo. **Read 
 
     Silent skipping is a process bug. The v2.2.1 cycle had a NIT almost lost between QA round 2 and round 3 — that triggered the TaskCreate-for-multi-fix-releases discipline; this rule extends that lesson into a hard default. Bias toward fixing; require an explicit decision to defer.
 
-12. **Parallel external Flash-pair alongside QA — SHOULD, every round.** Each QA round, the orchestrator SHOULD dispatch a **Flash-tier pair** in parallel with the `vesync-driver-qa` agent, **via the non-agentic direct client** `/z/claude/bin/opencode_go_qa_client.py` (handoff §5b-pre, mandatory 2026-06-13 — NOT `opencode run`): **`deepseek-v4-flash`** (PAID Go, ~$0.033/round, 1M context, default `/zen/go/v1` base — the primary reliable voice, $/finding-dominant) **plus `deepseek-v4-flash-free`** (FREE, $0, 200K context, `--base https://opencode.ai/zen/v1` — bonus voice). The same model architecture under two context budgets surfaces different findings (bake-off 2026-06-05: ~4 unique substantive findings each). Both run concurrently with Sonnet QA in the same Bash beat; combined they're rounding-error on the Sonnet QA cost (~$0.50-1), and the distinct-family voices catch what Sonnet misses (sibling-pattern gaps, doc-vs-code drift, vacuous-guard tests). This is the *iteration-tier* analogue of the ship gate's fan-out — the Flash pair, not the full 5-pack; per-round, not per-PR. **The slower free seats (`mimo-v2.5-free`, `nemotron-3-ultra-free`) are RESERVED for the ship-gate** — Flash returns fastest, which matters at iteration cadence where every loop waits on the slowest reviewer. **Fail-safe: the client is maintainer-local (in Z:/claude/bin, not the repo)** — a 3rd-party contributor without it just runs Sonnet QA alone; gate on `test -f /z/claude/bin/opencode_go_qa_client.py` and skip the pair silently if absent.
+12. **Parallel external Flash-pair alongside QA — SHOULD, every round.** Each QA round, the orchestrator SHOULD dispatch a **Flash-tier pair** in parallel with the `vesync-driver-qa` agent, **via the non-agentic direct client** `/z/claude/bin/opencode_go_qa_client.py` (handoff §5b-pre, mandatory 2026-06-13 — NOT `opencode run`): **`deepseek-v4-flash`** (PAID Go, ~$0.033/round, 1M context, default `/zen/go/v1` base — the primary reliable voice, $/finding-dominant) **plus `deepseek-v4-flash-free`** (FREE, $0, 200K context, `--base https://opencode.ai/zen/v1` — bonus voice). The same model architecture under two context budgets surfaces different findings (bake-off 2026-06-05: ~4 unique substantive findings each). Both run concurrently with the QA agent in the same Bash beat; combined they're rounding-error on the QA agent's cost, and the distinct-family voices catch what the Claude QA misses (sibling-pattern gaps, doc-vs-code drift, vacuous-guard tests). This is the *iteration-tier* analogue of the ship gate's fan-out — the Flash pair, not the full 5-pack; per-round, not per-PR. **The slower free seats (`mimo-v2.5-free`, `nemotron-3-ultra-free`) are RESERVED for the ship-gate** — Flash returns fastest, which matters at iteration cadence where every loop waits on the slowest reviewer. **Fail-safe: the client is maintainer-local (in Z:/claude/bin, not the repo)** — a 3rd-party contributor without it just runs the QA agent alone; gate on `test -f /z/claude/bin/opencode_go_qa_client.py` and skip the pair silently if absent.
     - **SHOULD, not MAY.** A MAY-framed rule lets the model rationalize skipping ("small change, skip the parallel pair this round") and it silently never runs. Skipping is allowed only as an *explicit* decision (doc-only change, late-round tiny delta, paid Flash unavailable / near monthly cap), surfaced to the user — never silent omission. The FREE Flash is "best-effort dispatch" — never block the loop waiting for it to recover from a 429.
     - **It's a `Bash` invocation, NOT a Claude sub-agent** — no agent file, no `agentId`, no `SendMessage`; fresh dispatch each round. Reuse the SAME shared external-reviewer prompt template as `/final-review` Step 4c — don't author a second prompt. Invocation (direct client, ONE HTTPS POST — none of the old `opencode run` plumbing): `uv run --no-project --python 3.12 /z/claude/bin/opencode_go_qa_client.py -m <model> [--base https://opencode.ai/zen/v1 for the FREE seat] --user-file <prompt> -a diff=<staged.diff> -a <changed-file>=<path>… -a bugpatterns=docs/BUG-PATTERNS.md > /c/tmp/qa/<out> 2>&1`. **Context is the caller's job** — stage the diff + attach the FULL changed files + convention docs (a diff-only review false-positives); the client reads the attachments itself, their bytes never enter this session. **NO `< /dev/null`, NO `timeout 2700`/exit-wedge, NO `OPENCODE_DB`, NO `--dir`/ANSI-strip** — that entire agentic gotcha pile is retired; the client exits cleanly (its own `--timeout`, default 1200s, is the ceiling) and surfaces real HTTP errors (`FreeUsageLimitError`, 404, auth) as clean text instead of hanging. Write output to `/c/tmp/qa` (off the repo / OneDrive). External-CLI invocations CANNOT live in `.claude/agents/` — dispatch inline from the orchestrator. **Co-launch the `vesync-driver-qa` Agent AND both Flash Bash calls in ONE message** (multiple tool blocks, one response) — a sub-agent dispatched alone holds the foreground turn and the Flash launches don't fire until it's force-backgrounded (the "parallel" pair sits idle); they have no dependency once the diff is staged, so fire all three together.
-    - **Reconcile across THREE voices (Sonnet QA + paid Flash + free Flash) each round:** all three clean → tester; Sonnet APPROVE + either Flash flags BLOCKING/WARN → verify against source (hallucination risk, esp. *doc-drift* claims — open the file and read the line) and if real treat as a QA finding; Sonnet ISSUES + both Flashes clean → trust Sonnet (it knows project conventions + sibling parity the externals sometimes miss); either Flash errors/auth-fails → drop that voice silently for the round, proceed with the rest; voices flag the same thing → high-confidence. **Free-Flash cap signature:** with the direct client the free daily cap surfaces as a **clean `FreeUsageLimitError`** in that seat's output (no silent hang — the client returns the real error body), so just scan for it and drop the seat for the round (resets in hours; the paid Flash draws a separate Go quota and is unaffected). No DEBUG cap-detector probe needed — that was an `opencode run`-only workaround.
-    - **Cost ceiling:** Sonnet QA + Flash pair ≈ $0.55-1.05/round (paid Flash ~$0.033 + free Flash $0). If the paid external ever exceeds the QA cost, something's wrong (wrong model tier / runaway prompt size) — escalate the architecture, don't just absorb it.
+    - **Reconcile across THREE voices (Claude QA + paid Flash + free Flash) each round:** all three clean → tester; QA APPROVE + either Flash flags BLOCKING/WARN → verify against source (hallucination risk, esp. *doc-drift* claims — open the file and read the line) and if real treat as a QA finding; QA ISSUES + both Flashes clean → trust QA (it knows project conventions + sibling parity the externals sometimes miss); either Flash errors/auth-fails → drop that voice silently for the round, proceed with the rest; voices flag the same thing → high-confidence. **Free-Flash cap signature:** with the direct client the free daily cap surfaces as a **clean `FreeUsageLimitError`** in that seat's output (no silent hang — the client returns the real error body), so just scan for it and drop the seat for the round (resets in hours; the paid Flash draws a separate Go quota and is unaffected). No DEBUG cap-detector probe needed — that was an `opencode run`-only workaround.
+    - **Cost ceiling:** the QA agent dominates a round's cost; the paid Flash is cents and the free Flash is $0. If the paid external ever exceeds the QA cost, something's wrong (wrong model tier / runaway prompt size) — escalate the architecture, don't just absorb it.
 
 ---
 
@@ -178,17 +176,17 @@ This codebase ships TWO QA entry points, with deliberate cost-quality tiering:
 
 | Tier | Tool | When to use | Cost | Catch rate |
 |---|---|---|---|---|
-| **Iteration** | `Agent({vesync-driver-qa})` | Inside dev↔qa↔tester↔ops pipeline loops, many times per PR during active development | ~$1-2 per round (Sonnet, SendMessage-resumed) | ~60-70% per round; cache + context accumulates across rounds |
-| **Ship gate** | `/final-review` skill | ONCE before opening a PR or flipping draft → ready-for-review | ~$8-10 per run (Haiku pre-flight + 6 specialized Claude sub-agents in parallel fan-out + external different-family reviewers — OpenAI Codex CLI + the OpenCode standard 5-pack **via the direct client** `/z/claude/bin/opencode_go_qa_client.py`: `mimo-v2.5-free`+`deepseek-v4-flash-free`+`nemotron-3-ultra-free` FREE, `deepseek-v4-flash`+`deepseek-v4-pro` paid Go ≈ $0.34) + 1 ChatGPT Plus message. The OpenCode client is maintainer-local (not in-repo) → gated, fail-safe for 3rd parties. Gemini deferred (cost-uncompetitive on its required paid tier) | ~100% per run against this fork's review style |
+| **Iteration** | `Agent({vesync-driver-qa})` | Inside dev↔qa↔tester↔ops pipeline loops, many times per PR during active development | One Opus reviewer per round, SendMessage-resumed | One reviewer's view per round; cache + context accumulates across rounds |
+| **Ship gate** | `/final-review` skill | ONCE before opening a PR or flipping draft → ready-for-review | Several times an iteration round (Haiku pre-flight + 6 specialized Opus sub-agents in parallel fan-out + external different-family reviewers — OpenAI Codex CLI + the OpenCode standard 5-pack **via the direct client** `/z/claude/bin/opencode_go_qa_client.py`: `mimo-v2.5-free`+`deepseek-v4-flash-free`+`nemotron-3-ultra-free` FREE, `deepseek-v4-flash`+`deepseek-v4-pro` paid Go ≈ $0.34) + 1 ChatGPT Plus message. The OpenCode client is maintainer-local (not in-repo) → gated, fail-safe for 3rd parties. Gemini deferred (cost-uncompetitive on its required paid tier) | ~100% per run against this fork's review style |
 
 Typical PR cycle:
-1. Dev iterates: `vesync-driver-developer` → `vesync-driver-qa` (Sonnet, cheap iteration) → `vesync-driver-tester` → `vesync-driver-operations`. Loop 3-5×.
+1. Dev iterates: `vesync-driver-developer` → `vesync-driver-qa` → `vesync-driver-tester` → `vesync-driver-operations`. Loop 3-5×.
 2. Before opening PR or flipping ready: run `/final-review` once. Address findings.
 3. Open / mark ready. Maintainer reviews.
 
 Don't invoke `/final-review` mid-iteration — it's the ship gate, not the iteration partner. Don't try to push the pipeline agent to skill-level rigor — that's what the skill exists for. The tiering is the whole point.
 
-Reviewers that the skill fans out to: the 6 Claude sub-agents defined under `.claude/agents/vesync-driver-qa-*.md` — `coverage` (Opus, `effort: xhigh`), `platform` (Sonnet), `protocol` (Sonnet), `adversarial` (Opus, `effort: max`), `design` (Sonnet, `effort: max` — the synthesis lens), `operator` (Sonnet) — plus `preflight` (Haiku) as the sequential gate, plus **two external families** orchestrated by the skill as parallel `Bash` calls (NOT Claude sub-agents): the **OpenAI Codex CLI** and the **OpenCode standard 5-pack via the non-agentic direct client** `/z/claude/bin/opencode_go_qa_client.py` (one HTTPS POST per model — NOT `opencode run`; 5 model siblings dispatched in one beat: `mimo-v2.5-free` + `deepseek-v4-flash-free` + `nemotron-3-ultra-free` FREE, `deepseek-v4-flash` + `deepseek-v4-pro` paid Go ≈ $0.34/run). All consume one shared prompt and review the FULL change independently — their highest-value catches are independent findings, not gap-fills; the blind-spot benefit compounds across families. Each is independently optional and gated by its own Step-1b flag: absent/unauth/usage-blocked → the skill skips it (per-member for the pack) and runs with the rest — graceful, per-reviewer degrade. **The OpenCode direct client is maintainer-local (in Z:/claude/bin, not the repo)**, so for a 3rd-party contributor the whole pack gates off and the Claude lenses (+ Codex if present) carry the review. **Google Gemini is deferred** — its required paid Google AI/Vertex tier is cost-uncompetitive vs the OpenCode pack at ship-gate scale; recipe preserved documented-but-dormant in the handoff doc.
+Reviewers that the skill fans out to: the 6 Claude sub-agents defined under `.claude/agents/vesync-driver-qa-*.md` — `coverage` (`effort: xhigh`), `platform`, `protocol`, `adversarial` (`effort: max`), `design` (`effort: max` — the synthesis lens), `operator`, all on Opus — plus `preflight` (Haiku) as the sequential gate, plus **two external families** orchestrated by the skill as parallel `Bash` calls (NOT Claude sub-agents): the **OpenAI Codex CLI** and the **OpenCode standard 5-pack via the non-agentic direct client** `/z/claude/bin/opencode_go_qa_client.py` (one HTTPS POST per model — NOT `opencode run`; 5 model siblings dispatched in one beat: `mimo-v2.5-free` + `deepseek-v4-flash-free` + `nemotron-3-ultra-free` FREE, `deepseek-v4-flash` + `deepseek-v4-pro` paid Go ≈ $0.34/run). All consume one shared prompt and review the FULL change independently — their highest-value catches are independent findings, not gap-fills; the blind-spot benefit compounds across families. Each is independently optional and gated by its own Step-1b flag: absent/unauth/usage-blocked → the skill skips it (per-member for the pack) and runs with the rest — graceful, per-reviewer degrade. **The OpenCode direct client is maintainer-local (in Z:/claude/bin, not the repo)**, so for a 3rd-party contributor the whole pack gates off and the Claude lenses (+ Codex if present) carry the review. **Google Gemini is deferred** — its required paid Google AI/Vertex tier is cost-uncompetitive vs the OpenCode pack at ship-gate scale; recipe preserved documented-but-dormant in the handoff doc.
 
 | Sub-agent | Scope |
 |---|---|
@@ -272,7 +270,7 @@ Before dispatching tester (or sending SendMessage to resume tester), confirm:
 
 If neither holds — STOP. Dispatch QA first.
 
-Drift pattern observed in v2.2.1: dev returned with fix → orchestrator went directly to tester to save round-trip → user caught the missing QA step → had to backfill QA. The QA step is cheap (Sonnet, small diff); skipping creates rework when QA finds something tester wouldn't catch (logging discipline, design quality, cross-pattern interactions, PII routing).
+Drift pattern observed in v2.2.1: dev returned with fix → orchestrator went directly to tester to save round-trip → user caught the missing QA step → had to backfill QA. A QA round on a small diff costs far less than the rework it prevents; skipping creates rework when QA finds something tester wouldn't catch (logging discipline, design quality, cross-pattern interactions, PII routing).
 
 ### Verify before citing an in-codebase pattern as canonical
 
@@ -314,7 +312,7 @@ This applies to: lint choke-point call-site guards, Spock regression tests for n
 
 - **Orchestrator (you, Opus):** OWN the mutation design and the discriminating pass-criterion. You decide the exact revert (`git stash push -- fileX`, or "replace line N with `pass`") AND the exact signal that proves the guard real ("proves out *only* if `TestFoo::test_bar` fails with an `AssertionError` naming `<X>` — NOT merely if exit≠0"). You apply the revert, run each leg (dispatch the Haiku tester for a full-suite leg; run directly for a single targeted test — whichever is cheaper), judge whether the failure is the *right* failure, restore, and confirm clean (`git diff --stat`). This judgment is Opus-tier and **never delegated** — it is exactly the work that was being done ad-hoc each round; making it an explicit owned protocol is what removes the rounds.
 - **Tester (Haiku):** runs the harness on whatever tree state it is handed and reports **strictly verbatim**. It does NOT design the mutation, does NOT judge "should this be failing", does NOT reconcile two runs. A dirty working tree it sees during a both-ways sequence is the orchestrator's intentional mutation — it reports what the harness says on the tree as-given. If a dispatch asks it to *invent* the mutation or pass-criterion, it returns UNCERTAIN and asks — never improvises (a safe failure, not a fabricated "both-ways PASSED").
-- **QA (Sonnet/Opus):** vacuity-by-construction is **NOT QA's burden** — static reading cannot detect it (T11-1 was QA-APPROVED "sound" on two passes and was vacuous). QA reviews scope, correctness, wording, cross-pattern interaction; it explicitly **defers the vacuity verdict to the orchestrator-driven both-ways** and must not certify "this guard is non-vacuous" by reasoning.
+- **QA (Opus):** vacuity-by-construction is **NOT QA's burden** — static reading cannot detect it (T11-1 was QA-APPROVED "sound" on two passes and was vacuous). QA reviews scope, correctness, wording, cross-pattern interaction; it explicitly **defers the vacuity verdict to the orchestrator-driven both-ways** and must not certify "this guard is non-vacuous" by reasoning.
 
 **A single-direction run is never proof.** A guard observed only PASSING on the correct tree proves nothing — a hollow guard and a real guard are indistinguishable in that direction. Accepting a single-direction tester run as "the guard works" is the exact defect this protocol exists to kill.
 
@@ -399,27 +397,10 @@ The `vesync-driver-developer` agent uses **Opus**, always. No per-dispatch overr
 
 ## QA dispatch: model selection
 
-The `vesync-driver-qa` agent defaults to **Sonnet** as of v2.2 (was Opus through v2.1). Per the agent's own self-analysis after the v2.1 review cycles, Sonnet produces equivalent verdicts at ~5× lower per-token cost for most diffs in this codebase. Opus remains worth the cost for a specific subset.
-
-### Default: Sonnet
-
-Use Sonnet for the typical case (no `model:` override needed; agent definition's `model: sonnet` frontmatter handles it):
-
-- Pure refactors with bit-identical-behavior claims
-- Single-pattern bug fixes that match a documented catalog entry (BP1, BP4, BP6, etc.)
-- Doc-only changes
-- Spec-only changes (test additions, fixture updates)
-- Per-driver `version:` lockstep bumps, manifest updates, frozen_driver_names additions
-
-### Elevate to Opus
-
-Pass `model: "opus"` in the `Agent({...})` dispatch (or `model: "opus"` override on `SendMessage` resume — whatever the runtime supports) for:
-
-- **Auth / credential / token-handling code paths.** Catastrophic-failure cost; rare; Opus's nuanced judgment is worth it.
-- **New bug pattern being introduced.** First instance of a pattern that may become a catalog entry.
-- **Multiple bug patterns in interaction.** E.g., the v2.1 round-1 Theme A/B/C across 3 drivers — interaction effects need cross-pattern reasoning.
-- **3rd+ consecutive iteration on the same diff.** Subtle drift between rounds is what Opus catches.
-- **Substantial parent-driver routing or polling logic changes.** Affects every device family; missed regression hits all users.
+<!-- History: QA ran on Sonnet from v2.2 through the v2.11 cycle (Opus through v2.1); the maintainer moved
+     the pipeline QA and every /final-review lens to Opus on 2026-12-01. The Sonnet-era cost and catch-rate
+     figures were dropped then, not carried over: they were measured on Sonnet. -->
+The `vesync-driver-qa` agent and every `/final-review` lens run on **Opus** (each agent's `model: opus` frontmatter), because a review that misses a defect costs a whole extra dev → QA → tester round, which outweighs the per-token saving of a cheaper tier. To strengthen a lens further, raise its `effort:` in the frontmatter. An agent definition is cached when a session starts, so after changing one, either restart or pass `model:` on the `Agent` call for the rest of that session.
 
 ### Cost-saving levers (input-side, where 97% of tokens live)
 
@@ -430,7 +411,7 @@ The QA agent's self-analysis after the v2.1 review cycles attributed token cost 
 - ~3% output verdict
 - ~5% genuinely fresh content for the current review
 
-Output is only ~3% of total. **Do not reduce verdict verbosity** — output fidelity is the dev agent's signal for what to fix; cutting it sacrifices clarity for negligible cost savings. The leverage is on the input side: model default (Sonnet, applies multiplicatively to all input + output), cache hygiene (the resume-vs-fresh discipline above), and tighter briefs (don't ask for "verify all 13 driver names" if a representative sampling produces the same correctness signal).
+Output is only ~3% of total. **Do not reduce verdict verbosity** — output fidelity is the dev agent's signal for what to fix; cutting it sacrifices clarity for negligible cost savings. The leverage is on the input side: cache hygiene (the resume-vs-fresh discipline above) and tighter briefs (don't ask for "verify all 13 driver names" if a representative sampling produces the same correctness signal).
 
 ---
 
@@ -608,7 +589,7 @@ See `CONTRIBUTING.md` "Fork remotes (`gh` CLI gotcha)" — this fork has two rem
 
 ## Cost optimization notes
 
-The 4-agent pipeline is shaped around model-cost asymmetry: dev Opus (full per-token cost, fewer defects — see "Developer dispatch: model selection" above), QA Sonnet (~5× cheaper than Opus per token), tester/ops Haiku (~19× cheaper than Opus). Resume via `SendMessage` on warm cache preserves ~60-70% of input tokens. Tester/ops contain raw output into ~1KB structured summaries — main + dev + QA contexts stay lean. See "QA dispatch: model selection" above for QA cost-attribution detail (48/29/15/3/5).
+The 4-agent pipeline puts the judgment work on Opus and the mechanical work on Haiku: dev and QA on Opus (see "Developer dispatch: model selection" and "QA dispatch: model selection" above), tester and ops on Haiku (~19× cheaper than Opus per token). Resume via `SendMessage` on warm cache preserves ~60-70% of input tokens. Tester/ops contain raw output into ~1KB structured summaries — main + dev + QA contexts stay lean. See "QA dispatch: model selection" above for QA cost-attribution detail (48/29/15/3/5).
 
 ---
 

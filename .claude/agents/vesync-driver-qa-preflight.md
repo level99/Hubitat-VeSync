@@ -22,7 +22,7 @@ This work is purely mechanical:
 - Grep a pattern, count matches.
 - Inspect `git diff --stat` and apply a matrix lookup.
 
-No judgment, no synthesis, no adversarial reasoning. Haiku handles this efficiently and cheaply — ~15× cheaper than Sonnet per token. The deep-audit agents (Opus and Sonnet) need their model tiers; pre-flight does not.
+No judgment, no synthesis, no adversarial reasoning. Haiku handles this efficiently and cheaply — ~15× cheaper than Sonnet per token. The deep-audit agents run on Opus; pre-flight does not need to.
 
 ## Audit workflow
 
