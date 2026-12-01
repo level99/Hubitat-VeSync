@@ -14,7 +14,7 @@ This is a **community fork** of [NiklasGustafsson/Hubitat](https://github.com/Ni
 - **Levoit Classic 200S Humidifier** (Classic200S) — VeSyncHumid200S class, mist 1-9, auto-stop, no nightlight *(v2.3 preview)*
 - **Levoit LV600S Hub Connect Humidifier** (LUH-A603S-WUS) — VeSyncLV600S class, V2 payloads, warm mist 0-3 *(v2.3 preview)*
 - **Levoit OasisMist 1000S Humidifier** (LUH-M101S, US + EU) — VeSyncHumid1000S class, EU adds nightlight *(v2.3 preview)*
-- **Levoit Sprout Humidifier** (LEH-B381S) — VeSyncSproutHumid, drying mode, color-temp nightlight (EU only) *(v2.3 preview)*
+- **Levoit Sprout Humidifier** (LEH-B381S) — VeSyncSproutHumid, drying mode, color-temp nightlight *(v2.3 preview)*
 - **Levoit Sprout Air Purifier** (LAP-B851S, LAP-BAY-MAX01S) — VeSyncAirSprout, full AQ suite (PM2.5/PM1/PM10/VOC/CO2) *(v2.3 preview)*
 - **Levoit EverestAir Air Purifier** (LAP-EL551S, all 4 regional variants) — VeSyncAirBaseV2, first TURBO mode + VENT_ANGLE feature *(v2.3 preview)*
 - **Levoit Tower Fan** (LTF-F422S) — 12-speed fan, oscillation, mute, ambient temperature *(v2.1)*
@@ -444,7 +444,7 @@ Commands: `setMode` (auto/sleep/manual), `setMistLevel` (1-9), `setHumidity` (30
 
 ### Sprout Humidifier (LEH-B381S-WUS, LEH-B381S-WEU) *— v2.3 preview*
 
-pyvesync class: `VeSyncSproutHumid` (inherits `BypassV2Mixin` + `VeSyncHumidifier` directly — **not** a subclass of `VeSyncHumid200300S`). V2-style payload conventions (camelCase field names, `powerSwitch`/`switchIdx`). Both WUS and WEU model codes are supported by this single driver; WEU adds nightlight hardware with full color-temperature control.
+pyvesync class: `VeSyncSproutHumid` (inherits `BypassV2Mixin` + `VeSyncHumidifier` directly — **not** a subclass of `VeSyncHumid200300S`). V2-style payload conventions (camelCase field names, `powerSwitch`/`switchIdx`). Both WUS and WEU model codes are supported by this single driver with the same feature set, including the nightlight with full color-temperature control (pyvesync `device_map.py` lists both codes under one entry with no per-variant feature gating).
 
 **CROSS-CHECK — Sprout Humidifier vs siblings:**
 - Auto mode wire value is `"autoPro"` (NOT `"auto"` — different from Classic/LV600S A602S/Dual 200S). Driver normalizes `"autoPro"` → `"auto"` in state and events.
@@ -452,7 +452,6 @@ pyvesync class: `VeSyncSproutHumid` (inherits `BypassV2Mixin` + `VeSyncHumidifie
 - Mist range: **1-2 only** (2-level hardware per pyvesync `device_map.py`).
 - Nightlight API: `setLightStatus {brightness, colorTemperature, nightLightSwitch}` — colorTemperature in Kelvin (2000-3500). This is distinct from OasisMist 1000S nightlight which omits colorTemperature.
 - No warm mist hardware.
-- No auto-stop command.
 
 | event | Values | Description |
 | --- | --- | --- |
@@ -464,18 +463,20 @@ pyvesync class: `VeSyncSproutHumid` (inherits `BypassV2Mixin` + `VeSyncHumidifie
 | waterLacks | yes, no | Water-tank low/empty indicator |
 | displayOn | on, off | Front-panel display state |
 | childLock | on, off | Child-lock state |
-| autoStopEnabled | on, off | Auto-stop config (passive read — no setter) |
+| autoStopEnabled | on, off | Auto-stop config (set with `setAutoStop`) |
 | autoStopReached | yes, no | Whether auto-stop is currently active (passive read) |
 | dryingEnabled | on, off | Whether auto-drying mode is enabled |
 | filterLife | 0-100 | Primary filter life (%) |
 | hepaFilterLife | 0-100 | HEPA filter life (%), if separately tracked by firmware |
-| nightlightOn | on, off | Nightlight power state (**WEU only**; passive read on WUS) |
-| nightlightBrightness | 0-100 | Nightlight brightness (**WEU only**; passive read on WUS) |
-| nightlightColorTemp | 2000-3500 | Nightlight color temperature in Kelvin (**WEU only**) |
+| nightlightOn | on, off | Nightlight power state |
+| nightlightBrightness | 0-100 | Nightlight brightness: the level the light is on at, or comes back at while it is off (use `nightlightOn` to check whether it is on) |
+| nightlightColorTemp | 2000-3500 | Nightlight color temperature in Kelvin |
 | temperature | °F | Ambient temperature from onboard sensor (raw value / 10) |
 | info | HTML | Tile summary |
 
-Commands: `setMode` (auto/sleep/manual), `setMistLevel` (1-2), `setHumidity` (30-80), `setDisplay`, `setChildLock`, `setAutoStop`, `setDryingMode` (on/off), `setNightlight` (on/off + optional brightness 0-100 + optional colorTemp 2000-3500; **WEU only** — no-ops with INFO log on WUS), `toggle`.
+Commands: `setMode` (auto/sleep/manual), `setMistLevel` (1-2), `setHumidity` (30-80), `setDisplay`, `setChildLock`, `setAutoStop`, `setDryingMode` (on/off), `setNightlight` (on/off + optional brightness 0-100 + optional colorTemp 2000-3500), `toggle`.
+
+Nightlight brightness is remembered across off and on: `setNightlight("off")` turns the light off without resetting its brightness, and a later `setNightlight("on")` with no brightness comes back at the last level (100 if none is known yet). `nightlightBrightness` keeps that level while the light is off, so use `nightlightOn` to check whether it is on.
 
 ### Sprout Air Purifier (LAP-B851S-*, LAP-BAY-MAX01S) *— v2.3 preview*
 

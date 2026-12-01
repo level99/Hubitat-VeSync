@@ -73,7 +73,12 @@ def installed() {
 
 def updated() {
     logDebug "Updated ${settings}"
+    // Preserve state.nightlightLastBrightness across state.clear(): it is the level the
+    // nightlight returns to on a plain "on" (set only by drivers with a dimmable nightlight;
+    // absent, and so untouched, on every other humidifier).
+    def savedNightlightBrightness = state.nightlightLastBrightness
     state.clear(); unschedule(); initialize()
+    if (savedNightlightBrightness != null) state.nightlightLastBrightness = savedNightlightBrightness
     runIn(3, "refresh")
     // Turn off debug log in 30 minutes (happy path — no hub reboot)
     if (settings?.debugOutput) {

@@ -7,7 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **When device discovery gets an incomplete answer from VeSync, the error log now includes VeSync's own error code and message.** Previously the log only said the response was missing data, which made a refused or malformed discovery reply hard to diagnose. The same detail now also appears in the parent device's `captureDiagnostics` output. Discovery still stops safely in that case and removes no devices.
+
 ### Fixed
+
+- **The Sprout Humidifier nightlight now remembers its brightness when switched off and back on.** Turning the nightlight off used to reset its brightness to 0, so turning it back on without choosing a brightness always came back at full brightness. It now stays at the level it was last set to (full brightness only if no level is known yet). Turning it on with an explicit brightness works as before. The `nightlightBrightness` attribute now keeps that level while the light is off, so a rule that checks whether the nightlight is on should use `nightlightOn`.
 
 - **Setting the mist level on the OasisMist 1000S now works.** Setting a mist level (1–9) on this humidifier, from the device page or a Rule Machine action, previously failed every time, because the driver sent a command name the VeSync cloud rejects. It now sends the command the cloud accepts; the level values themselves are unchanged. Power, mode, target humidity, display, auto-stop, and nightlight were never affected.
 - **OasisMist 450S (EU RGB nightlight): the color-slider position now interpolates smoothly along the VeSync gradient instead of snapping to the nearest of 8 fixed points**, matching the VeSync app, so an in-between color lands where the app would put it. Also aligns the color math's rounding with the app (a sub-1-per-channel adjustment that's visually imperceptible). Non-EU 450S models are unaffected (no RGB nightlight hardware).

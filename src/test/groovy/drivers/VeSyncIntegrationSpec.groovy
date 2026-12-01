@@ -3496,6 +3496,103 @@ class VeSyncIntegrationSpec extends HubitatSpec {
     }
 
     // -------------------------------------------------------------------------
+    // Malformed getDevices response: the early-return branches keep the cloud's own
+    // code / msg / traceId beside our classification (pyvesync 3.5.1 keeps them too),
+    // in the error log AND the captureDiagnostics error ring, and still delete no child.
+    // -------------------------------------------------------------------------
+
+    def "getDevices() with #label logs and records the cloud code/msg/traceId and deletes no child"() {
+        given: "a child exists and the cloud returns a malformed discovery response"
+        settings.descriptionTextEnable = true
+        settings.debugOutput = false
+        settings.refreshInterval = 30
+        state.token     = "tok-shape"
+        state.accountID = "acc-shape"
+        state.prefsSeeded = true
+
+        def child = new TestDevice(); child.deviceNetworkId = "cid-shape"
+        childDevices["cid-shape"] = child
+
+        List<String> deletedDnis = []
+        driver.metaClass.getChildDevice  = { String dni -> childDevices[dni] }
+        driver.metaClass.getChildDevices = { -> childDevices.values() as List }
+        driver.metaClass.deleteChildDevice = { String dni -> deletedDnis << dni }
+
+        def resp = new Expando()
+        resp.status = 200
+        resp.data = [code: -11300030, msg: "device list unavailable", result: result, traceId: "trace-shape-1"]
+        driver.metaClass.httpPost = { Map params, Closure callback -> callback(resp) }
+
+        when:
+        def ok = driver.getDevices()
+
+        then: "the error log carries our classification AND the cloud's code, msg and traceId verbatim"
+        testLog.errors.any {
+            it.contains(classification) && it.contains("code=-11300030") &&
+                it.contains("msg='device list unavailable'") && it.contains("traceId=trace-shape-1")
+        }
+
+        and: "the same detail reaches the diagnostics error ring"
+        def recorded = ((state.errorHistory ?: [:]) as Map).values().flatten()
+        recorded.any {
+            it.msg.contains(classification) && it.msg.contains("code=-11300030") &&
+                it.msg.contains("msg='device list unavailable'") && it.ctx?.method == "getDevices"
+        }
+
+        and: "no child was deleted and discovery reports failure"
+        deletedDnis.isEmpty()
+        !ok
+
+        where:
+        label                 | result                 | classification
+        "result: null"        | null                   | "No result in response data"
+        "result.list == null" | [code: 0, total: 0]    | "No list in response result"
+    }
+
+    def "getDevices() with #label logs 'No data in response' without throwing and deletes no child"() {
+        given: "a child exists and the discovery response carries no usable JSON body"
+        settings.descriptionTextEnable = true
+        settings.debugOutput = false
+        settings.refreshInterval = 30
+        state.token     = "tok-nodata"
+        state.accountID = "acc-nodata"
+        state.prefsSeeded = true
+
+        def child = new TestDevice(); child.deviceNetworkId = "cid-nodata"
+        childDevices["cid-nodata"] = child
+
+        List<String> deletedDnis = []
+        driver.metaClass.getChildDevice  = { String dni -> childDevices[dni] }
+        driver.metaClass.getChildDevices = { -> childDevices.values() as List }
+        driver.metaClass.deleteChildDevice = { String dni -> deletedDnis << dni }
+
+        def resp = new Expando()
+        resp.status = 200
+        resp.data = body
+        driver.metaClass.httpPost = { Map params, Closure callback -> callback(resp) }
+
+        when:
+        def ok = driver.getDevices()
+
+        then:
+        noExceptionThrown()
+        testLog.errors.any {
+            it.contains("getDevices: No data in response") && it.contains("no code/msg in response")
+        }
+        ((state.errorHistory ?: [:]) as Map).values().flatten().any {
+            it.msg.contains("No data in response") && it.ctx?.method == "getDevices"
+        }
+        deletedDnis.isEmpty()
+        !ok
+
+        where:
+        label                  | body
+        "data null"            | null
+        "data empty map"       | [:]
+        "data a non-Map body"  | "<html>Service Unavailable</html>"
+    }
+
+    // -------------------------------------------------------------------------
     // H2 partial-degenerate: a present-but-unclassified device (null/blank deviceType) is
     // absent from newList (no dtype branch matched) yet still present in the raw response.
     // Its child must NOT be deleted -- the cloud still reports the device; we just couldn't

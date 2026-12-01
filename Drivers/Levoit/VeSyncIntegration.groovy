@@ -1931,17 +1931,20 @@ Boolean getDevices() {
         def resultHolder = [false]
         Closure processResponse = { resp ->
             if (checkHttpResponse("getDevices", resp)) {
-                // Defensive null checks for API response structure
-                if (!resp.data) {
-                    logError "getDevices: No data in response"
+                // Defensive null checks for API response structure. Each early return keeps
+                // the cloud's own code/msg/traceId next to our classification, so a malformed
+                // or refused discovery response is diagnosable from the log and captureDiagnostics.
+                // A non-Map body (e.g. a plain-text error page) has no JSON fields to read.
+                if (!resp.data || !(resp.data instanceof Map)) {
+                    reportGetDevicesShapeError("No data in response", resp)
                     return
                 }
                 if (!resp.data.result) {
-                    logError "getDevices: No result in response data"
+                    reportGetDevicesShapeError("No result in response data", resp)
                     return
                 }
                 if (resp.data.result.list == null) {
-                    logError "getDevices: No list in response result"
+                    reportGetDevicesShapeError("No list in response result", resp)
                     return
                 }
 
@@ -2780,6 +2783,24 @@ def checkHttpResponse(action, resp) {
 		logError "${action}: unexpected HTTP response: ${resp.status}"
 		return false
 	}
+}
+
+// Logs and records a malformed getDevices response. The cloud's code, msg and traceId
+// (whichever the response carries) are appended verbatim after our classification and
+// never replace it. Routed through logError so sanitize() applies; the recorded copy is
+// sanitized explicitly because recordError expects a caller-sanitized message.
+def reportGetDevicesShapeError(String classification, resp) {
+    def d = resp?.data
+    List parts = []
+    if (d instanceof Map) {
+        if (d.code != null)    parts << "code=${d.code}"
+        if (d.msg != null)     parts << "msg='${d.msg}'"
+        if (d.traceId != null) parts << "traceId=${d.traceId}"
+    }
+    String detail = parts ? parts.join(" ") : "no code/msg in response"
+    String msg = "getDevices: ${classification} (${detail})"
+    logError msg
+    recordError(sanitize(msg), [method:"getDevices"])
 }
 
 def timeOutLevoit() {

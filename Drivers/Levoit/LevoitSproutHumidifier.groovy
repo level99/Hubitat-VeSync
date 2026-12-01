@@ -298,9 +298,16 @@ def setDryingMode(onOff){
 // VeSyncSproutHumid _set_nightlight_state: {brightness, colorTemperature, nightLightSwitch}
 // via setLightStatus.
 // brightness: 0-100; colorTemperature: 2000-3500 K (warm to cool white).
-// nightLightSwitch=1 when on, 0 when off.
-// brightness=0 with nightLightSwitch=0 means off.
-// NOTE: colorTemperature is optional — defaults to prior state (or 3500 if unknown).
+// nightLightSwitch=1 when on, 0 when off. nightLightSwitch alone turns the light off.
+// The brightness is remembered across off/on (pyvesync 3.5.1 parity): "off" sends
+// nightLightSwitch=0 with the remembered brightness instead of 0, and "on" with no
+// brightness restores it. Remembered brightness = the last positive brightness this driver
+// sent or the cloud reported with the light on (state.nightlightLastBrightness, falling back to the
+// nightlightBrightness attribute); a known 0 counts as unknown and falls back to 100.
+// An explicit positive brightness passed with "off" is sent and remembered, so the light
+// comes back at that level on the next plain "on" (pyvesync: brightness or last or 100).
+// "on" with an explicit 0 is floored to 50 so the light visibly turns on.
+// NOTE: colorTemperature is optional — defaults to 3500 if not supplied.
 //
 // No C3 idempotency gate: the payload carries brightness and colorTemperature in addition
 // to the on/off switch. Two calls with the same on/off value but different brightness or
@@ -315,13 +322,16 @@ def setNightlight(onOff, brightness = null, colorTemp = null){
     String nl = canonOnOff(v)
     Integer br   = (brightness  != null) ? Math.max(0, Math.min(100, safeIntArg(brightness, 0)))       : null   // BP26
     Integer ct   = (colorTemp   != null) ? Math.max(2000, Math.min(3500, safeIntArg(colorTemp, 3500))) : null   // BP26
-    if (nl == "off") { br = 0; ct = ct ?: 3500 }
-    else {
-        // on: if no brightness supplied default to 100; clamp floor to 1
-        br = (br == null) ? 100 : (br == 0 ? 50 : br)
-        ct = ct ?: 3500
+    Integer remembered = rememberedNightlightBrightness()
+    if (nl == "off") {
+        // off: keep the brightness; an explicit positive value is sent and remembered.
+        br = (br != null && br > 0) ? br : remembered
+    } else {
+        // on: no brightness -> restore the remembered one; explicit 0 -> 50 floor.
+        br = (br == null) ? remembered : (br == 0 ? 50 : br)
     }
-    Integer nlSwitch = (nl == "on" && br > 0) ? 1 : 0
+    ct = ct ?: 3500
+    Integer nlSwitch = (nl == "on") ? 1 : 0
     def resp = hubBypass("setLightStatus",
         [brightness: br, colorTemperature: ct, nightLightSwitch: nlSwitch],
         "setLightStatus(br=${br},ct=${ct},nl=${nlSwitch})")
@@ -330,10 +340,23 @@ def setNightlight(onOff, brightness = null, colorTemp = null){
         device.sendEvent(name:"nightlightOn",         value: onOffStr)
         device.sendEvent(name:"nightlightBrightness", value: br)
         device.sendEvent(name:"nightlightColorTemp",  value: ct)
+        state.nightlightLastBrightness = br
         logInfo "Nightlight: ${onOffStr}, brightness=${br}, colorTemp=${ct}K"
     } else {
         reportWriteFailure("Nightlight write failed", resp, [method:"setLightStatus"])
     }
+}
+
+// Last known positive nightlight brightness, or 100 when none is known (0 counts as unknown).
+// state.nightlightLastBrightness is written only by a successful setNightlight or by a poll
+// reporting the light on, so a poll of an off light cannot change it; LevoitHumidifierLib's
+// updated() keeps it across Save Preferences. The attribute fallback covers devices upgraded
+// from a version that did not keep the state.
+private Integer rememberedNightlightBrightness() {
+    Integer last = safeIntArg(state.nightlightLastBrightness, 0)
+    if (last > 0) return Math.min(100, last)
+    Integer attr = safeIntArg(device.currentValue("nightlightBrightness"), 0)
+    return (attr > 0) ? Math.min(100, attr) : 100
 }
 
 // refresh, update (0/1/2-arg): provided by #include level99.LevoitHumidifier
@@ -450,11 +473,21 @@ def applyStatus(status){
     def nl = r?.nightLight
     if (nl instanceof Map) {
         def nlSwitchRaw = nl.nightLightSwitch
+        Boolean nlOn = null
         if (nlSwitchRaw != null) {
-            boolean nlOn = asBool(nlSwitchRaw)
+            nlOn = asBool(nlSwitchRaw)
             device.sendEvent(name:"nightlightOn", value: nlOn ? "on" : "off")
         }
-        if (nl.brightness != null)       device.sendEvent(name:"nightlightBrightness", value: nl.brightness as Integer)
+        if (nl.brightness != null) {
+            Integer nlBr = nl.brightness as Integer
+            // nightlightBrightness is the level the light comes back at: an off light shows the
+            // remembered level, whatever brightness the cloud reports for it.
+            Integer shownBr = (nlOn == false) ? rememberedNightlightBrightness() : nlBr
+            device.sendEvent(name:"nightlightBrightness", value: shownBr)
+            // Remember only a level the light is actually on at: a cloud reporting a positive
+            // brightness while off (pyvesync's own off sends 100) must not overwrite it.
+            if (nlOn == true && nlBr > 0) state.nightlightLastBrightness = nlBr
+        }
         if (nl.colorTemperature != null) device.sendEvent(name:"nightlightColorTemp",  value: nl.colorTemperature as Integer)
     }
 
