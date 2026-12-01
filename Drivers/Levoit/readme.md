@@ -419,7 +419,7 @@ Commands: `setMode` (auto/sleep/manual), `setMistLevel` (1-9), `setWarmMistLevel
 pyvesync class: `VeSyncHumid1000S` (inherits `VeSyncHumid200300S`; overrides key write methods). All three model codes route to this single driver. EU variant (`LUH-M101S-WEUR`) adds nightlight hardware.
 
 **CROSS-CHECK — OasisMist 1000S vs sibling classes:**
-- vs `VeSyncHumid200300S` (Classic 300S, OasisMist 450S, LV600S A602S, Dual 200S): switch uses `powerSwitch/switchIdx` (not `enabled/id`); mode uses `workMode` field (not `mode`); mist level uses API method `virtualLevel` with `levelIdx/virtualLevel/levelType` payload (not `setVirtualLevel` + `id/level/type`); target humidity is camelCase top-level `targetHumidity` (not nested `configuration.auto_target_humidity`); display uses `screenSwitch` integer (not `state: bool`); auto-stop uses `setAutoStopSwitch` method (not `setAutomaticStop`).
+- vs `VeSyncHumid200300S` (Classic 300S, OasisMist 450S, LV600S A602S, Dual 200S): switch uses `powerSwitch/switchIdx` (not `enabled/id`); mode uses `workMode` field (not `mode`); mist level uses the same API method `setVirtualLevel` but with a `levelIdx/virtualLevel/levelType` payload (not `id/level/type`); target humidity is camelCase top-level `targetHumidity` (not nested `configuration.auto_target_humidity`); display uses `screenSwitch` integer (not `state: bool`); auto-stop uses `setAutoStopSwitch` method (not `setAutomaticStop`).
 - vs `VeSyncLV600S` (LV600S Hub Connect LUH-A603S): both use V2-style payloads; 1000S auto mode wire value is `'auto'` (A603S uses `'humidity'`); 1000S has nightlight (WEUR only); A603S has warm mist; 1000S has auto-stop, A603S does not.
 - vs `VeSyncHumid200S` (Classic 200S): same V2-payload divergences from 200300S base, but Classic 200S display is `setIndicatorLightSwitch`; 1000S display is `setDisplay {screenSwitch}`.
 
@@ -448,7 +448,7 @@ pyvesync class: `VeSyncSproutHumid` (inherits `BypassV2Mixin` + `VeSyncHumidifie
 
 **CROSS-CHECK — Sprout Humidifier vs siblings:**
 - Auto mode wire value is `"autoPro"` (NOT `"auto"` — different from Classic/LV600S A602S/Dual 200S). Driver normalizes `"autoPro"` → `"auto"` in state and events.
-- Mist API method is `setVirtualLevel` (NOT `virtualLevel` as used by OasisMist 1000S). Payload: `{levelIdx:0, virtualLevel:1-2, levelType:"mist"}`.
+- Mist API method is `setVirtualLevel` (same as OasisMist 1000S). Payload: `{levelIdx:0, virtualLevel:1-2, levelType:"mist"}`.
 - Mist range: **1-2 only** (2-level hardware per pyvesync `device_map.py`).
 - Nightlight API: `setLightStatus {brightness, colorTemperature, nightLightSwitch}` — colorTemperature in Kelvin (2000-3500). This is distinct from OasisMist 1000S nightlight which omits colorTemperature.
 - No warm mist hardware.

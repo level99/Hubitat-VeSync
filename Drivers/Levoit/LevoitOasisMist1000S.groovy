@@ -36,8 +36,10 @@
  *       LV600S A602S LUH-A602S-*, Dual 200S LUH-D301S-*):
  *      - Switch: {powerSwitch: int, switchIdx: 0} NOT {enabled: bool, id: 0}
  *      - Mode: {workMode: value} NOT {mode: value}
- *      - Mist level: API method 'virtualLevel' (NOT 'setVirtualLevel'), payload
- *        {levelIdx: 0, virtualLevel: N, levelType: 'mist'} NOT {id, level, type}
+ *      - Mist level: API method 'setVirtualLevel', payload
+ *        {levelIdx: 0, virtualLevel: N, levelType: 'mist'} NOT {id, level, type}.
+ *        pyvesync <=3.4.2 sent method 'virtualLevel', which the cloud rejects
+ *        (fixed upstream in pyvesync 3.5.1, PR #566).
  *      - Target humidity: {targetHumidity: N} top-level camelCase NOT nested
  *        {configuration: {auto_target_humidity: N}} snake_case
  *      - Display: {screenSwitch: int} NOT {state: bool}
@@ -182,9 +184,12 @@ def setMode(mode){
 }
 
 // ---------- Mist level ----------
-// VeSyncHumid1000S set_mist_level: API method 'virtualLevel' (NOT 'setVirtualLevel'),
+// VeSyncHumid1000S set_mist_level: API method 'setVirtualLevel',
 // payload {levelIdx: 0, virtualLevel: N, levelType: 'mist'}.
-// Different field names from VeSyncHumid200300S ({id, level, type}) and different method name.
+// pyvesync <=3.4.2 sent method 'virtualLevel', which the VeSync cloud rejects, so the write
+// always failed; fixed upstream in pyvesync 3.5.1 (PR #566). Note 'virtualLevel' is still the
+// correct payload/response FIELD name -- only the method name was wrong.
+// Different field names from VeSyncHumid200300S ({id, level, type}).
 def setMistLevel(level){
     logDebug "setMistLevel(${level})"
     if (!requireNotNull(level, "setMistLevel")) return
@@ -195,13 +200,13 @@ def setMistLevel(level){
     if (lvl <= 0) { off(); return }
     Integer clamped = Math.max(1, Math.min(9, lvl))
     ensureSwitchOn()
-    def resp = hubBypass("virtualLevel", [levelIdx: 0, virtualLevel: clamped, levelType: "mist"], "virtualLevel(mist,${clamped})")
+    def resp = hubBypass("setVirtualLevel", [levelIdx: 0, virtualLevel: clamped, levelType: "mist"], "setVirtualLevel(mist,${clamped})")
     if (httpOk(resp)) {
         state.mistLevel = clamped
         device.sendEvent(name:"mistLevel", value: clamped)
         logInfo "Mist level: ${clamped}"
     } else {
-        reportWriteError("Mist level write failed: ${clamped}", [method:"virtualLevel"])
+        reportWriteError("Mist level write failed: ${clamped}", [method:"setVirtualLevel"])
     }
 }
 

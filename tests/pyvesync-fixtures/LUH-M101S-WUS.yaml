@@ -3,8 +3,10 @@
 # Tag: 3.5.1 (commit 6ce2ae4 — 2026-11-08)
 # Original path: src/tests/api/vesynchumidifier/LUH-M101S-WUS.yaml
 #
-# Note: mist level method is 'virtualLevel' (NOT 'setVirtualLevel') — this is a
-# VeSyncHumid1000S-specific override from the VeSyncHumid200300S base class.
+# Note: mist level method is 'setVirtualLevel' with payload
+# {levelIdx, virtualLevel, levelType} (the payload is a VeSyncHumid1000S-specific
+# override of the VeSyncHumid200300S base class). pyvesync <=3.4.2 recorded method
+# 'virtualLevel', which the VeSync cloud rejects; fixed upstream in 3.5.1 (PR #566).
 
 set_auto_mode:
   json_object:

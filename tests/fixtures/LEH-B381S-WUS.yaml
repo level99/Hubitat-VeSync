@@ -15,7 +15,7 @@
 #   - Mode: {workMode: wire_value} via setHumidityMode
 #     mist_modes: auto->'autoPro', sleep->'sleep', manual->'manual'
 #     NOTE: 'autoPro' NOT 'auto' (contrast OasisMist 1000S which uses 'auto')
-#   - Mist level: method 'setVirtualLevel' (NOT 'virtualLevel' -- OasisMist 1000S uses 'virtualLevel')
+#   - Mist level: method 'setVirtualLevel' (NOT 'virtualLevel', which the cloud rejects)
 #     payload {levelIdx:0, virtualLevel:N, levelType:'mist'}; range 1-2 (2-level hardware)
 #   - Target humidity: {targetHumidity: N} top-level camelCase
 #   - Display: {screenSwitch: int} via setDisplay
@@ -72,7 +72,7 @@ requests:
       method: setHumidityMode
       source: APP
 
-  # NOTE: method is 'setVirtualLevel' (NOT 'virtualLevel' -- 1000S uses 'virtualLevel')
+  # NOTE: method is 'setVirtualLevel' (NOT 'virtualLevel', which the cloud rejects)
   # Range 1-2 only (Sprout is a 2-level mist device; mist_levels=[1,2])
   set_mist_level:
     payload:

@@ -105,10 +105,13 @@ hubBypass("setLevel", [levelIdx: 0, levelType: "wind", manualSpeedLevel: level],
 Payload field-name gotchas (cross-reference against `src/tests/api/vesyncpurifier/<MODEL>.yaml` or `vesynchumidifier/<MODEL>.yaml`):
 - V201S `setLevel`: `levelIdx` (not `switchIdx`), `levelType` (not `type`), `manualSpeedLevel`.
 - Superior 6000S `setVirtualLevel`: `levelIdx`, `virtualLevel`, `levelType:"mist"`.
+- OasisMist 1000S mist level: method `setVirtualLevel` with the same `levelIdx`/`virtualLevel`/`levelType` payload. `virtualLevel` is a payload/response FIELD name, never a method name; the cloud rejects a method named `virtualLevel`.
 - V201S `setPurifierMode`: `workMode` field (not `mode`). Note: V201S manual-mode is set via `setLevel`, NOT setPurifierMode.
 - Superior 6000S `setHumidityMode`: `workMode` field; auto mode is `"autoPro"` (not `"auto"`).
 - Core line drivers use OLDER naming: `mode` not `workMode`, `level`/`id` not `manualSpeedLevel`/`levelIdx`. Don't conflate.
 - `setSwitch` includes `switchIdx: 0` (canonical for V2 line). Some older code omits this.
+
+**The canonical source can itself be wrong.** pyvesync is the reference, not ground truth: pyvesync <=3.4.2 recorded the OasisMist 1000S mist-level method as `virtualLevel`, the cloud rejected it, and our driver shipped the same bug (fixed upstream in pyvesync 3.5.1, PR #566). `PyvesyncCoverageSpec` proves parity between our fixture and pyvesync's, not correctness, and it never runs driver code; each driver's own spec guards the method and payload the driver actually sends. When a pyvesync method or field is unique to one class while every sibling class uses another, treat it as suspect and confirm it with a live capture before relying on it.
 
 ---
 

@@ -54,7 +54,7 @@
  *      - NO warm mist hardware
  *
  *    vs VeSyncHumid1000S (OasisMist 1000S LUH-M101S-*):
- *      - Sprout mist API method is 'setVirtualLevel' (1000S uses 'virtualLevel')
+ *      - Both use mist API method 'setVirtualLevel' with the same payload shape
  *      - Sprout auto mode wire value is 'autoPro' (1000S uses 'auto')
  *      - Sprout has drying mode + child lock; 1000S has neither
  *      - Sprout has hepaFilterLifePercent; 1000S does not

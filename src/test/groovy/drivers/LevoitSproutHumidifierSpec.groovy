@@ -24,7 +24,7 @@ import support.TestParent
  *   Mode read-path   -- 'autoPro' normalizes to user-facing 'auto'
  *                    -- 'auto' and 'humidity' also normalize defensively (firmware variance)
  *   Mist API method  -- setMistLevel(2) sends API method 'setVirtualLevel'
- *                    -- NOT 'virtualLevel' (OasisMist 1000S uses 'virtualLevel')
+ *                    -- NOT 'virtualLevel' (a method name the VeSync cloud rejects)
  *   Mist payload     -- {levelIdx:0, virtualLevel:2, levelType:'mist'}
  *                    -- NOT {id, level, type} (VeSyncHumid200300S old API)
  *   Mist range       -- clamps to 1-2 (Sprout is 2-level hardware; NOT 1-9)

@@ -402,12 +402,11 @@ import groovy.transform.Field
         [methodName: "setHumidityMode",      dataKeys: ["workMode"] as Set],
         [methodName: "setTargetHumidity",    dataKeys: ["targetHumidity"] as Set],
         [methodName: "setVirtualLevel",      dataKeys: ["levelIdx", "levelType", "virtualLevel"] as Set],
+        [methodName: "setLightStatus",       dataKeys: ["brightness", "colorTemperature", "nightLightSwitch"] as Set],
         [methodName: "setSwitch",            dataKeys: ["powerSwitch", "switchIdx"] as Set],
         [methodName: "setAutoStopSwitch",    dataKeys: ["autoStopSwitch"] as Set],
         [methodName: "setDisplay",           dataKeys: ["screenSwitch"] as Set],
-        [methodName: "getHumidifierStatus",  dataKeys: [] as Set],
-        // pyvesync vendored LEH-B381S.yaml omits setLightStatus — the SproutNightlight nightlight command is a driver-side v2.x addition (LevoitSproutHumidifier.setNightlight sends {brightness, colorTemperature, nightLightSwitch}). Not in pyvesync's canonical LEH-B381S fixture.
-        [methodName: "setLightStatus",       dataKeys: ["brightness", "colorTemperature", "nightLightSwitch"] as Set]
+        [methodName: "getHumidifierStatus",  dataKeys: [] as Set]
     ],
     "LEH-S601S": [
         [methodName: "setHumidityMode",      dataKeys: ["workMode"] as Set],
@@ -459,7 +458,7 @@ import groovy.transform.Field
     "LUH-M101S-WUS": [
         [methodName: "setHumidityMode",      dataKeys: ["workMode"] as Set],
         [methodName: "setTargetHumidity",    dataKeys: ["targetHumidity"] as Set],
-        [methodName: "virtualLevel",         dataKeys: ["levelIdx", "levelType", "virtualLevel"] as Set],
+        [methodName: "setVirtualLevel",      dataKeys: ["levelIdx", "levelType", "virtualLevel"] as Set],
         [methodName: "setSwitch",            dataKeys: ["powerSwitch", "switchIdx"] as Set],
         [methodName: "setAutoStopSwitch",    dataKeys: ["autoStopSwitch"] as Set],
         [methodName: "setDisplay",           dataKeys: ["screenSwitch"] as Set],
@@ -632,13 +631,6 @@ import groovy.transform.Field
         // LUH-A603S-WUS warm mist (uses 'setLevel', not 'setVirtualLevel')
         "setLevel": { Map snap, Map data ->
             if (data?.containsKey("warmLevel")) snap.warmLevel = data.warmLevel
-        },
-        // OasisMist 1000S mist level (uses 'virtualLevel' method, not 'setVirtualLevel')
-        "virtualLevel": { Map snap, Map data ->
-            if (data?.containsKey("virtualLevel")) {
-                snap.virtualLevel = data.virtualLevel
-                snap.mistLevel = data.virtualLevel
-            }
         }
     ],
 
