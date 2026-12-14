@@ -1,285 +1,222 @@
 ---
 name: final-review
-description: Final pre-PR multi-agent QA review for Hubitat-VeSync driver fork. Runs the Haiku pre-flight gate, then dispatches up to 6 specialized sub-agents in parallel (coverage, platform, protocol, adversarial, design, operator) PLUS external different-family second-opinion reviewers — the OpenAI Codex CLI and the OpenCode multi-model pack — synthesizes their findings into a unified report. (Google Gemini CLI is deferred — cost-uncompetitive on its required paid tier; see the agent-pipeline handoff doc.) Use BEFORE opening or marking a PR ready-for-review. Distinct from the cheaper pipeline-stage `vesync-driver-qa` agent. Usage: /final-review [PR# OR base..HEAD OR brief context]
+description: Final pre-PR ship-gate review for the Hubitat-VeSync driver fork. Runs the Haiku pre-flight gate, then in one parallel beat the Claude lenses (structure, adversarial, operator, plus platform and protocol when the change touches their area), the external seats (Codex, GPT-6 Luna and DeepSeek Flash via the OpenCode direct client) and /code-review high in a subagent; a verifier subagent then proves or refutes every unproven finding in a throwaway worktree before the unified report. Use BEFORE opening a PR or marking one ready-for-review. Distinct from the cheaper pipeline-stage `vesync-driver-qa` agent. Usage: /final-review [PR# OR base..HEAD OR brief context]
 context: hubitat-vesync-fork
 disable-model-invocation: true
 ---
 
-# VeSync Driver Final Review — Multi-Agent Fan-Out
+# VeSync Driver Final Review
 
-Run the comprehensive multi-agent QA review before opening or marking a PR ready-for-review. You (main session) are the orchestrator — dispatch pre-flight first, then in a single parallel beat dispatch the 6 specialized Claude sub-agents AND fire the external second-opinion reviewers (the OpenAI Codex CLI + the OpenCode multi-model pack) as `Bash` calls, gather all reports, synthesize into a unified report.
+You (the main session) orchestrate: pre-flight first, then every seat in one parallel beat, then one verifier pass, then the unified report. Only the main session can start agents in parallel, because a subagent cannot start further subagents, so the coordination lives here rather than in a coordinator agent.
 
-The external reviewers are **not Claude sub-agents** — each is orchestrated via a `Bash` call from this skill in the same parallel dispatch message as the 6 `Agent({...})` calls. Different model family = different blind spots, and the benefit **compounds**: across consecutive ship gates every family (Claude lenses + Codex + each OpenCode pack member) repeatedly catches real BLOCKINGs the *others* miss — cross-variant correctness bugs, sibling-pattern gaps, stale-doc drift — that no single-family panel surfaces. All external reviewers consume the SAME shared prompt and review the FULL change independently — they are not gap-fillers; their highest-value catches are independent findings.
+Different model families catch different defects, so the seats are chosen by what each uniquely catches: Codex finds cross-variant correctness bugs and lint rules that check nothing; `/code-review high` finds regressions in event and state handling; adversarial proves state bugs by probe; structure finds coverage, closed-mechanism and install-list gaps; operator alone finds BREAKING-honesty, doc and commit-message privacy issues. Luna and DeepSeek Flash are cheap breadth that corroborates the others.
 
-**OpenCode runs as a multi-model *pack*** (one family, several model siblings dispatched in one beat — see Step 4b). **Gemini is deferred** (its required paid Google AI/Vertex tier is cost-uncompetitive vs the OpenCode pack at ship-gate scale); the Gemini recipe lives in the handoff doc as documented-but-dormant, not wired here.
+## When to use it
 
-## When to use this skill vs the pipeline `vesync-driver-qa` agent
+- The pipeline `vesync-driver-qa` agent is the iteration tier: one Opus reviewer per round inside dev, QA and tester loops.
+- This skill is the ship gate: run it once before opening a PR or flipping draft to ready, because it costs several iteration rounds.
+- For a narrow question ("is this the right BP24 classification?", "does this cross the lib boundary?") start the one relevant lens directly instead of the fan-out.
+- If you find yourself auditing the diff yourself, stop: start the seat that covers it, because everything you read stays in the main session's context.
 
-- **Pipeline `vesync-driver-qa` agent** (iterative): use via `Agent({vesync-driver-qa})` during dev↔qa iteration loops, on Opus, with cache-warm resumes. One reviewer per round; cache and context accumulate across rounds.
-- **`/final-review` skill** (thorough, gated): use ONCE before opening a PR or flipping draft → ready-for-review, with the full multi-agent fan-out (six Opus lenses plus the external families). It is the gate meant to catch what the maintainer or a community thread reader would otherwise flag.
+## Roster
 
-Don't invoke this skill for trivial fixes mid-iteration — the pipeline agent is the right tool there. Use this skill at the ship-readiness gate.
+| Seat | Runs | How |
+|---|---|---|
+| `vesync-driver-qa-preflight` (Haiku) | always, first, as the gate | Claude subagent |
+| `vesync-driver-qa-structure` (Opus, effort max) | always | Claude subagent |
+| `vesync-driver-qa-adversarial` (Opus, effort max) | always | Claude subagent |
+| `vesync-driver-qa-operator` (Opus) | always | Claude subagent |
+| `vesync-driver-qa-platform` (Opus) | when pre-flight marks platform YES | Claude subagent |
+| `vesync-driver-qa-protocol` (Opus) | when pre-flight marks protocol YES | Claude subagent |
+| `/code-review high` | always | general-purpose subagent running the `code-review` skill |
+| Codex CLI (default model) | always, when `codex_available` | background `Bash` |
+| GPT-6 Luna | always, when `opencode_available` | background `Bash`, OpenCode direct client |
+| DeepSeek Flash (`deepseek-v4.1-flash`) | always, when `opencode_available`; dropping it costs little | background `Bash`, OpenCode direct client |
+| verifier | after all seats report | general-purpose subagent, session model |
 
-**Why a skill, not a coordinator agent**: per [Claude Code docs](https://code.claude.com/docs/en/sub-agents), sub-agents cannot dispatch other sub-agents. The Task/Agent tools are stripped at the second nesting level. Only the main session can fan out, so coordination has to happen here, not inside a coordinator sub-agent.
+Platform and protocol run only when their area is touched because on a broad release diff they found nothing the always-on seats missed. Every `Agent` call in this skill omits `name`, because a named agent becomes a teammate and its long report can arrive cut off.
 
-## Instructions
-
-Argument: `$ARGUMENTS` — the PR number, branch range, or context to audit.
-
-### Step 1 — Identify audit target
+## Step 1 — Identify the audit target
 
 Parse `$ARGUMENTS`:
-- If it looks like `#N` or `PR N` or just a number → audit a GitHub PR. Use `gh pr view <N> --json headRefName,baseRefName,headRefOid,baseRefOid` to find the branch and commit refs. Check out the branch locally if needed.
-- If it looks like `<sha>..<sha>` or `<branch>..<branch>` → audit a local diff range directly.
-- Otherwise treat as freeform context — assume current branch HEAD vs `upstream/main` (or `origin/main` if no upstream remote), and use `$ARGUMENTS` as additional scope/focus context to pass to sub-agents.
+- `#N`, `PR N` or a bare number: a GitHub PR. `gh pr view <N> --repo level99/Hubitat-VeSync --json headRefName,baseRefName,headRefOid,baseRefOid` gives the refs.
+- `<ref>..<ref>`: that local range.
+- Anything else: current HEAD against `upstream/main` (or `origin/main`), with `$ARGUMENTS` as focus context for every seat.
 
-Confirm the audit scope to the user briefly before dispatching: which branch, which base, what's in the diff.
+Tell the user the branch, base and size of the change before dispatching. `<short-sha>` below is the first 8 characters of the audit HEAD.
 
-### Step 1b — External-reviewer auth/install pre-check (Codex + OpenCode pack, independent)
+## Step 1b — External availability
 
-Before dispatching anything else, probe each external family **independently** — each has its own availability flag, and a missing/blocked one never aborts the skill (graceful degrade, per family). Verify-before-trust is permanent and per-finding for every external family, not a calibration-phase-only step.
+Read `OPENCODE_QA_CLIENT` and `QA_SCRATCH` from the gitignored `PERSONAL.md` at the repo root. Without a `QA_SCRATCH` there, set it to any temp directory outside the checkout, because every scratch file and worktree below lives there to keep the tree clean.
 
-**Codex (`codex_available`):**
+Codex (`codex_available`): run `codex login status`.
+- `Logged in using ChatGPT` or `Logged in using API key`: true.
+- `Not logged in`, `command not found`, or output naming a usage window, rate limit, quota, `429` or `reset at`: false; tell the user once why.
+- Don't spend a `codex exec` message to probe usage, because those messages are the scarce resource.
+
+OpenCode (`opencode_available`):
 ```bash
-codex login status 2>&1
+test -n "$OPENCODE_QA_CLIENT" && test -f "$OPENCODE_QA_CLIENT" && echo PRESENT || echo ABSENT
+uv run --no-project --python 3.12 "$OPENCODE_QA_CLIENT" --models >/dev/null 2>&1 && echo AUTHOK || echo AUTHFAIL
 ```
-- `Logged in using ChatGPT` / `Logged in using API key` → `codex_available = true`.
-- `Not logged in` → `codex_available = false`. Warn once: *"Codex CLI installed but not authenticated (`codex login`). Proceeding without it."*
-- Exit non-zero / `command not found` → `codex_available = false`. Warn once: *"Codex CLI not on PATH. Proceeding without it. Install: `npm install -g @openai/codex`."*
-- Output indicates the ChatGPT plan's usage window is exhausted / rate-limited (substrings `usage limit`, `rate limit`, `quota`, `429`, `reset at`) → `codex_available = false`. Warn once: *"Codex authenticated but ChatGPT usage window exhausted (resets later). Proceeding without it."* Do NOT burn a probe message to confirm.
+- PRESENT and AUTHOK: true.
+- ABSENT: false. This is the normal case for any clone but the maintainer's, because the client is maintainer-local; say once that the pack is skipped.
+- AUTHFAIL: false; tell the user OpenCode is not authenticated.
+- Quota and retired models surface per call (Step 6), not here.
 
-**OpenCode pack (`opencode_available`) — via the direct client; MAINTAINER-LOCAL, fail-safe:**
-The pack runs through the **non-agentic direct client** `$OPENCODE_QA_CLIENT` (handoff §5b-pre, mandatory 2026-06-13) — ONE HTTPS call per model, NO agent loop, NO `opencode run`. The agentic CLI is retired for review (it silently truncated at the read→write boundary and swallowed provider errors). **The client is a maintainer-local tool, NOT in the repo** — so this entire family is OPTIONAL and gated: a 3rd-party contributor who doesn't have it gets the Claude fan-out (+ Codex if they have it) and nothing breaks.
+A family whose flag is false is left out and the rest of the skill runs unchanged.
 
-**Paths come from the gitignored `PERSONAL.md`** at the repo root: set `OPENCODE_QA_CLIENT` (the client script) and `QA_SCRATCH` (a scratch directory outside the checkout) from it before running any command below. No `PERSONAL.md`, or no `OPENCODE_QA_CLIENT` in it → the client is absent (the 3rd-party case below). No `QA_SCRATCH` in it → set `QA_SCRATCH` to any temp directory outside the checkout yourself; the staging command below stops if it is unset.
-```bash
-test -n "$OPENCODE_QA_CLIENT" && test -f "$OPENCODE_QA_CLIENT" && echo PRESENT || echo ABSENT      # client present? (unset counts as absent)
-uv run --no-project --python 3.12 "$OPENCODE_QA_CLIENT" --models >/dev/null 2>&1 && echo AUTHOK || echo AUTHFAIL   # OpenCode authed?
-```
-- client PRESENT AND `--models` AUTHOK → `opencode_available = true`.
-- client ABSENT (the 3rd-party-contributor case) → `opencode_available = false`. Warn once: *"OpenCode direct QA client not present (maintainer-only tool, not in-repo). Proceeding without the pack — the Claude lenses (+ Codex if available) carry the review."* This is NOT an error — it's the expected path for any non-maintainer clone.
-- client present but `--models` AUTHFAIL (OpenCode not authenticated — `~/.local/share/opencode/auth.json` missing) → `opencode_available = false`. Warn once: *"OpenCode client present but not authenticated. Proceeding without the pack."*
-- **Per-model quota / retirement is per-call, NOT gated here.** A member can be out of the Go plan's quota or retired (see Step 6 for both signatures); the direct client returns the vendor's real error body, with no silent hang. Either way it surfaces cleanly at Step 6; drop just that member and keep the rest. No smoke-test probe beyond `--models`.
-- **No cherry-picking at dispatch.** If the gate is YES, dispatch every standard pack member (Step 4b). Cost-aware dropping (e.g. near a monthly cap) is an explicit orchestrator decision stated to the user, never a silent partial dispatch.
-
-**Do NOT spend a real `codex exec` probe just to test usage** — the per-message budget is the scarce resource the Codex gate protects. The free `codex login status` / client `--models` checks plus the Step 6 runtime guards are sufficient.
-
-**Gemini: deferred, not probed.** Its required paid Google AI/Vertex tier is cost-uncompetitive vs the OpenCode pack at this scale (handoff doc §5b-ter). Don't probe or dispatch it. The recipe is preserved there as documented-but-dormant if a future re-evaluation is wanted.
-
-When a family's flag is `false`, the rest of the skill behaves as if it did not exist — the Claude fan-out (and the other family, if available) still runs and produces the unified report; synthesis skips that family's merge logic. If both are false, it's a pure Claude-only fan-out.
-
-### Step 2 — Dispatch pre-flight agent (gate)
-
-Dispatch the `vesync-driver-qa-preflight` Haiku agent FIRST. It runs in ~60-90 seconds and does:
-- Lint --strict, Spock compile, manifest sanity, BP catalog grep, convention scan, path-leakage, version lockstep, FORK_RELEASE_VERSION lockstep
-- Diff classification + dispatch plan (which of the 6 deep-audit sub-agents to fan out to)
+## Step 2 — Pre-flight gate
 
 ```
 Agent({
   subagent_type: 'vesync-driver-qa-preflight',
-  prompt: `
-Pre-flight check on PR <PR# or branch> at HEAD <SHA>. Base: <base SHA>.
-
-Workdir: <workdir>.
-
-Run all pre-flight mechanical checks + diff triage per your definition. Return structured PASS/FAIL/UNCERTAIN verdict + dispatch plan.
-`
+  description: 'Pre-flight gate',
+  prompt: `Pre-flight check on <PR# or branch> at HEAD <SHA>. Base: <base SHA>. Workdir: <workdir>.
+Run all pre-flight checks and the diff triage per your definition. Return the PASS/FAIL/UNCERTAIN verdict and dispatch plan.`
 })
 ```
 
-**Gate the fan-out on pre-flight verdict:**
+- PASS: fan out per Step 3.
+- FAIL: report its findings to the user and stop, because a broken change wastes the whole fan-out.
+- UNCERTAIN: tell the user what was uncertain, then fan out with platform and protocol both YES.
 
-- **PASS**: parse the dispatch plan from the report, fan out the marked sub-agents in parallel per Step 3.
-- **FAIL**: report the FAIL findings to the user and STOP. Do not dispatch any deep-audit sub-agents. Broken PR costs ~$0.005 instead of the full audit's $5-8.
-- **UNCERTAIN**: surface the uncertainty to the user. Default to dispatching all 6 sub-agents (fall through to Step 3), but flag what was uncertain so the user can intervene.
+## Step 3 — Dispatch plan
 
-### Step 3 — Parallel fan-out per pre-flight's dispatch plan
+Structure, adversarial, operator, `/code-review`, Codex, Luna and Flash always run. Pre-flight decides only platform and protocol:
 
-The pre-flight agent's report includes a structured dispatch plan:
+- platform YES when the change touches `runIn`/`schedule`, lifecycle hooks (`installed`/`updated`/`initialize`), capability, attribute or command declarations, or sandbox-sensitive Groovy (new imports, typed params, `state`/`atomicState`), or CI and manifest version fields.
+- protocol YES when the change touches request payloads, the bypassV2 envelope or response peeling, the parent's auth or `sendBypassRequest`, or the vendored pyvesync version.
 
-```
-| Reviewer | Dispatch? | Reason if skipping |
-|---|---|---|
-| coverage | YES | … |
-| platform | YES | … |
-| protocol | YES | … |
-| adversarial | YES | … |
-| design | YES | … |
-| operator | YES | … |
-| codex | YES | … |
-```
+Tell the user which seats are starting and why any were left out.
 
-Dispatch the reviewers marked YES. Brief the user: "Pre-flight PASS. Dispatching N of 6 Claude sub-agents — <list> — in parallel, plus external second-opinion passes: <Codex and/or OpenCode pack, per availability>." If skipping any, the user sees why.
+## Step 4a — Stage the context
 
-**The `codex` matrix column gates BOTH external families** — Codex and the OpenCode pack review the same diff against the same shared prompt, so the per-diff "is an external pass worth it?" decision is shared. When that row is YES, fire Codex (if `codex_available`) AND every OpenCode pack member (if `opencode_available`). When it's NO (trivial mechanical diff), fire neither family. Pre-flight does not know whether either CLI is installed/authenticated; the skill owns that gate via the two flags.
+Pick the tree the OpenCode client reads from:
+- Mode A: audit HEAD is the current HEAD and the tree is clean: `REVIEW_CWD=<repo root>`.
+- Mode B (historical SHA, other PR, dirty tree): `git worktree add --detach "$QA_SCRATCH/review_<short-sha>" <HEAD_SHA>` and use that as `REVIEW_CWD`; remove it in Step 7.
 
-For reference, the matrix the pre-flight agent applies (don't re-compute it; trust pre-flight's classification):
-
-| Diff content | Coverage | Platform | Protocol | Adversarial | Design | Operator | Codex |
-|---|---|---|---|---|---|---|---|
-| Pure docs (`*.md` only) | YES | maybe | NO | NO | maybe | YES | maybe |
-| New driver added | YES | YES | YES | YES | YES | YES | YES |
-| Existing driver behavior changed | YES | YES | YES | YES | YES | YES | YES |
-| New library / lib refactor | YES | YES | YES | YES | YES | maybe | YES |
-| Spec-only changes | maybe | NO | NO | YES | maybe | NO | maybe |
-| Lint rule change | YES | YES | NO | maybe | NO | NO | maybe |
-| Manifest-only change | NO | YES | NO | NO | NO | maybe | NO |
-| `version:` bump only | NO | YES | NO | NO | NO | maybe | NO |
-| CHANGELOG / release notes only | NO | NO | NO | NO | NO | YES | maybe |
-| CI / workflow change | NO | YES | NO | NO | NO | NO | NO |
-| Cut-release skill / agent def | NO | NO | NO | NO | YES | maybe | YES |
-
-External-reviewer (`codex` column) rationale: `maybe` for pure-docs (externals are strong at doc-vs-code drift), `YES` for new driver / behavior change / new library / cut-release-skill (sibling-pattern incompleteness + stale-narration + cross-variant correctness pay off), `maybe` for spec-only (vacuous-guard axis), `maybe` for lint rule change (over-zealous enforcement axis), `NO` for trivial mechanical changes (version bump / manifest-only / CI). When in doubt, lean YES — Codex is ~one ChatGPT-Plus message and the OpenCode pack is dollar-per-token against a monthly cap (each member's input is one shared prompt; a huge-input/tiny-output review is cheap), so both are cheap relative to the catch value.
-
-### Step 4a — External-reviewer working tree + staged context (skip if both external flags false)
-
-The two families consume context differently:
-
-- **Codex** is CONTENT-FED read-only on the ChatGPT subscription: a self-contained prompt (shared prompt + convention docs + the FULL diff, all inlined) via stdin, run from a LOCAL cwd (`$QA_SCRATCH`) — it never touches the repo/share. The old `-C <repo>` recipe is DEAD on this `Z:`/UNC+SMB host (Codex's restricted-token sandbox can't reach the share and dies `CreateRestrictedToken: 87` the moment it spawns any child command; handoff §5b-ter, 2026-06-17). `REVIEW_CWD` below is for diff STAGING + the OpenCode client's cwd, NOT Codex.
-- **OpenCode direct client** reads any path you hand it — **NO `--dir`/`/tmp`-sandbox, NO pre-stage-to-dodge-rejection dance, NO worktree requirement** (all retired with `opencode run`). It makes ONE HTTPS POST per model and **reads the attached files itself — their bytes never enter THIS session's context, only paths do.** Context is the caller's job now: a diff-only review false-positives (e.g. a phantom "missing import" for a symbol 190 lines above the hunk), so you ATTACH the FULL changed files + convention docs, not just the diff.
-
-**Pick `REVIEW_CWD`** (diff-staging cwd + the OpenCode client's cwd for relative `-a` paths; Mode A/B — Codex no longer uses it, it's content-fed):
-- *Mode A* — audit SHA == current HEAD and tree clean (`git status --porcelain -- '*.groovy' '*.md' 'tests/**'` empty): `REVIEW_CWD=<repo-root>`, no worktree.
-- *Mode B* (cross-PR / historical SHA / dirty tree): `git worktree add ../review_<short-sha> <HEAD-SHA>`; `REVIEW_CWD=<repo-parent>/review_<short-sha>`. Remove it in Step 6.
-
-**Stage the diff + list the changed files** (off the repo, so the tree stays clean — the direct client reads any path):
 ```bash
-: "${QA_SCRATCH:?set QA_SCRATCH from PERSONAL.md, or to any temp dir outside the checkout}"
 mkdir -p "$QA_SCRATCH"
-git -C "$REVIEW_CWD" diff <BASE_SHA>..<HEAD_SHA> > "$QA_SCRATCH/review_diff_<short-sha>.txt"
-git -C $REVIEW_CWD diff --name-only <BASE_SHA>..<HEAD_SHA>     # → the changed files to attach IN FULL (Step 4b)
+git -C "$REVIEW_CWD" diff <BASE>..<HEAD> > "$QA_SCRATCH/review_diff_<short-sha>.txt"
+git -C "$REVIEW_CWD" diff --name-only <BASE>..<HEAD>      # the changed files, attached in full below
 ```
 
-`<short-sha>` = first 8 chars of the audit HEAD SHA. **No diff-size ceiling any more** — the old 7K-line ceiling was an agentic step-cap artifact; the direct client is bounded only by the model's ~1M context window, so a large diff is just a larger single POST (input+output must stay under ~1M tokens).
+Author the shared prompt (Step 4c) once and `Write` it to `$QA_SCRATCH/final_review_prompt_<short-sha>.md`. Codex, Luna and Flash all read it, because identical input makes their findings comparable.
 
-### Step 4b — Issue the parallel fan-out
+Build Codex's self-contained prompt, because Codex runs from `$QA_SCRATCH` and cannot read the `Z:` share (its restricted-token sandbox dies with `CreateRestrictedToken: 87` on any child command there):
+```bash
+cd "$REVIEW_CWD"
+{ cat "$QA_SCRATCH/final_review_prompt_<short-sha>.md"; printf '\n\n## Convention docs (inline)\n\n'
+  cat docs/BUG-PATTERNS.md CONTRIBUTING.md; printf '\n```diff\n'
+  cat "$QA_SCRATCH/review_diff_<short-sha>.txt"; printf '\n```\n'; } > "$QA_SCRATCH/codex_prompt_<short-sha>.md"
+wc -c < "$QA_SCRATCH/codex_prompt_<short-sha>.md"
+```
+Codex rejects input over 1,048,576 characters (`wc -c` counts bytes, which is never fewer than characters, so a file under the cap in bytes is under it). Over the cap:
+1. Rebuild without `CONTRIBUTING.md`, because it is the largest doc and the least specific to the change.
+2. Still over: rebuild with a trimmed diff that leaves out vendored and generated paths: `git diff <BASE>..<HEAD> -- . ':(exclude)tests/pyvesync-fixtures/**' ':(exclude)tests/fixtures/**' ':(exclude)*.zip'`.
+3. Still over: split the diff by directory into two Codex runs.
+Say in the report what was left out of Codex's input, because a reader must know which files Codex never saw.
 
-**First author the shared prompt file (ONCE).** Codex AND every OpenCode pack member consume the SAME prompt — identical input makes the cross-reviewer comparison meaningful and saves authoring N prompts. Build the Step-4c prompt (with `<BASE_SHA>`/`<HEAD_SHA>`, the explicit changed-file list, and the per-diff HUNT invariants substituted) and `Write` it to `$QA_SCRATCH/final_review_prompt_<short-sha>.md`. The prompt tells reviewers the diff + changed files + convention docs are **provided** to them — Codex gets them inlined into its self-contained prompt (built below); the OpenCode client gets them as `-a` attachments (Step 4a staged the diff; attach the changed files + docs in full below).
+## Step 4b — Fan out, in one message
 
-Then dispatch the YES Claude sub-agents in a SINGLE message with multiple `Agent({...})` calls, AND in the same message fire Codex (if `codex_available`) + one background `Bash` call per OpenCode pack member (if `opencode_available`). All run concurrently. Each Claude sub-agent gets the same diff context but its scope is its specialization:
+Send every call below in a single message so they run concurrently: the Claude lenses as `Agent` calls, the `/code-review` subagent as an `Agent` call, and each external seat as a `Bash` call with `run_in_background: true`.
 
+Claude lenses (one call each; structure, adversarial, operator, plus platform and protocol when YES):
 ```
 Agent({
-  subagent_type: 'vesync-driver-qa-coverage',
-  prompt: `
-Audit PR <PR# or branch> at HEAD <SHA>. Base: <base SHA>.
-Diff: \`git diff <base>..HEAD\`.
-
-Workdir: <workdir>.
-
-[scope/focus context from $ARGUMENTS]
-
-Return your standard structured report per your definition.
-`
+  subagent_type: 'vesync-driver-qa-structure',
+  description: 'Structure lens',
+  prompt: `Audit <PR# or branch> at HEAD <SHA>. Base: <base SHA>. Diff: git diff <base>..<HEAD>. Workdir: <workdir>.
+<focus context from $ARGUMENTS>
+Leave the working tree unchanged: other seats are reading it. If you prove a finding by running something, do it in your own
+\`git worktree add --detach "$QA_SCRATCH/<lens>_<short-sha>" <HEAD>\`, remove that worktree afterwards, and report the command
+and its output with the finding. Return your standard report.`
 })
-Agent({ subagent_type: 'vesync-driver-qa-platform', prompt: <same shape> })   // no `name`: a named agent is a teammate, and its long report can arrive cut off
-... (other YES Claude sub-agents) ...
-
-// External reviewer 1 — Codex: CONTENT-FED, read-only, ChatGPT-subscription (handoff §5b-ter, 2026-06-17).
-// The old `-C <repo>` recipe is DEAD on this Z:/UNC+SMB host — Codex's restricted-token sandbox can't reach
-// the share and dies `CreateRestrictedToken: 87` the instant it spawns ANY child command. Feed it INLINE
-// (like the OpenCode client) so it never touches the repo/share. FIRST build a self-contained prompt =
-// shared prompt + convention docs + the FULL diff, all inline (run from the repo cwd so the doc paths resolve):
-//   { cat $QA_SCRATCH/final_review_prompt_<short-sha>.md; printf '\n\n## Convention docs (inline)\n\n'; \
-//     cat docs/BUG-PATTERNS.md CONTRIBUTING.md; printf '\n```diff\n'; cat $QA_SCRATCH/review_diff_<short-sha>.txt; \
-//     printf '\n```\n'; } > $QA_SCRATCH/codex_prompt_<short-sha>.md
-// THEN run from a LOCAL cwd ($QA_SCRATCH, NOT the repo), read-only, prompt via stdin, SUBSCRIPTION auth
-// (do NOT set OPENAI_API_KEY — that silently switches to pay-per-token billing):
-Bash({
-  command: `cd $QA_SCRATCH && codex exec --sandbox read-only --skip-git-repo-check --model gpt-5.5 -o $QA_SCRATCH/codex_review_<short-sha>.md - < $QA_SCRATCH/codex_prompt_<short-sha>.md > $QA_SCRATCH/codex_run_<short-sha>.log 2>&1`,
-  run_in_background: true, timeout: 1200000, description: 'Codex CLI second-opinion pass (content-fed, read-only)'
-})   // only if codex_available
-//   --skip-git-repo-check  REQUIRED — $QA_SCRATCH is not a git repo
-//   --model gpt-5.5        current Codex subscription model
-//   everything inline → Codex spawns no command → no UNC/share denial, no wander.
-//   GOTCHA: if a run dies `CreateRestrictedToken: 87` or starts enumerating disk, the model tried to spawn a
-//   command despite the inline diff → make the diff fully self-contained + add "review ONLY the inline diff;
-//   run NO commands" to the prompt. NEVER fall back to `-s danger-full-access` (re-enables the wander).
-
-// External family 2 — OpenCode PACK via the DIRECT CLIENT (§5b-pre): one background Bash call PER
-// MEMBER, all in this beat. Three paid Go seats: gpt-6-luna, deepseek-v4.1-flash, deepseek-v4-pro.
-// NO `opencode run` — so NO `--dir`/`< /dev/null`/`timeout 2700`/`OPENCODE_DB`/ANSI-strip; that
-// entire agentic gotcha pile is retired. The client makes ONE HTTPS POST per model, reads the
-// attached files ITSELF (bytes never enter THIS session — only paths do), returns clean markdown,
-// and cannot side-write or step-cap-truncate. Context is the caller's job → ATTACH the convention
-// docs + the FULL changed files + the staged diff (a diff-only review false-positives).
-//   CLI="uv run --no-project --python 3.12 $OPENCODE_QA_CLIENT"  # an absolute path from PERSONAL.md —
-//        no tilde to expand (sidesteps the $HOME-vs-~ var-expansion gotcha entirely); --no-project so the
-//        repo's pyproject requires-python doesn't block --python 3.12 when run from the repo cwd.
-//   PROMPT=$QA_SCRATCH/final_review_prompt_<short-sha>.md
-//   ATTACH="-a bugpatterns=docs/BUG-PATTERNS.md -a contributing=CONTRIBUTING.md -a claudemd=CLAUDE.md \
-//           -a diff=$QA_SCRATCH/review_diff_<short-sha>.txt <one  -a label=<path>  per changed file, IN FULL>"
-//   ROUTING (§5b-pre): every seat uses the DEFAULT base (the paid Go plan's /zen/go/v1 quota). Bare
-//   model ids — the opencode/ or opencode-go/ CLI prefix 401s the API. Do not pass --max-tokens: the
-//   client refuses anything under 64000. Outputs to $QA_SCRATCH (off the repo).
-Bash({ command: `cd $REVIEW_CWD && $CLI -m gpt-6-luna          --user-file $PROMPT $ATTACH > $QA_SCRATCH/oc_luna_<short-sha>.md    2>&1`, run_in_background: true, timeout: 1500000, description: 'OpenCode — gpt-6-luna (OpenAI family, the household alternative reviewer)' })
-Bash({ command: `cd $REVIEW_CWD && $CLI -m deepseek-v4.1-flash --user-file $PROMPT $ATTACH > $QA_SCRATCH/oc_dsflash_<short-sha>.md 2>&1`, run_in_background: true, timeout: 1500000, description: 'OpenCode — deepseek-v4.1-flash (DeepSeek, recall/breadth)' })
-Bash({ command: `cd $REVIEW_CWD && $CLI -m deepseek-v4-pro     --user-file $PROMPT $ATTACH > $QA_SCRATCH/oc_dspro_<short-sha>.md   2>&1`, run_in_background: true, timeout: 1500000, description: 'OpenCode — deepseek-v4-pro (DeepSeek, precision/judgment)' })
-// All three only if opencode_available; dispatch ALL if the gate is YES (no cherry-pick). Luna adds a
-// second OpenAI voice beside Codex; the DeepSeek pair keeps a third family at the gate (flash=recall,
-// pro=judgment).
 ```
 
-Each `Bash` uses `run_in_background: true` so it returns immediately; you're notified when each job exits. All outputs go to `$QA_SCRATCH/` (off the repo, so they survive Mode B worktree cleanup). Per-family differences (do NOT assume one recipe transfers): **Codex** reads the self-contained prompt (diff + convention docs inlined) via stdin redirect (`- < file`) and runs NO commands — everything is inline, so it never touches the repo/share (the `-C <repo>` recipe is dead on this UNC+SMB host). **OpenCode pack members** run through the direct client — a single HTTPS POST that reads `--user-file` + every `-a` attachment itself and writes clean markdown to stdout. None of the old `opencode run` machinery applies: no `< /dev/null` (no agentic stdin hang), no `timeout 2700` exit-wedge (the client exits cleanly; its own `--timeout`, default 1200s, is the per-call ceiling — the Bash-tool `timeout:` just bounds the wrapper), no `OPENCODE_DB` (one HTTPS call, no shared SQLite WAL to race), no `--dir`/ANSI-strip/side-write/step-cap-truncation. The client also surfaces real HTTP errors (a quota limit, a retired model, an auth fail) as clean text in its output instead of hanging. Pack members are stateless (no resume); cherry-picking members at dispatch is a process bug — dispatch all if the gate is YES.
-
-**Capture each Claude sub-agent's agent ID** from the dispatch result. Store for SendMessage on re-review rounds. The pattern:
-
+`/code-review high`, in a subagent so its finders' output stays out of the main session:
 ```
-agentId: <id> (use SendMessage with to: '<id>' to continue this agent)
+Agent({
+  subagent_type: 'general-purpose',
+  description: 'code-review high seat',
+  prompt: `In <workdir>, call the Skill tool with skill "code-review" and args
+"high <BASE>..<HEAD> Read docs/BUG-PATTERNS.md first and cite a catalogued kind's BP number. <one-line note on the change>".
+Wait for its report. Write every finding to $QA_SCRATCH/code_review_<short-sha>.json as a JSON array of
+{"file", "line", "severity", "summary", "failure_scenario"}, copying the report's wording, then return the findings as a
+numbered list (file:line, severity, one sentence). Edit no file in the repo and review nothing yourself.`
+})
 ```
 
-Record these in your working memory for this skill invocation. Neither external CLI has a transcript-resume API — re-review rounds re-run each available external reviewer fresh (see Re-review rounds section below).
+Codex, from `$QA_SCRATCH` on the ChatGPT subscription (leave `OPENAI_API_KEY` unset, because setting it switches to pay-per-token billing). It runs the account's default model, because pinned model names get retired from ChatGPT accounts:
+```
+Bash({ command: `cd "$QA_SCRATCH" && codex exec --sandbox read-only --skip-git-repo-check -o "$QA_SCRATCH/codex_review_<short-sha>.md" - < "$QA_SCRATCH/codex_prompt_<short-sha>.md" > "$QA_SCRATCH/codex_run_<short-sha>.log" 2>&1`,
+  run_in_background: true, timeout: 1200000, description: 'Codex review seat' })
+```
+If a run dies with `CreateRestrictedToken: 87` or starts listing the disk, Codex tried to run a command: add "review only the inline diff; run no commands" to the prompt and rerun. Never use `-s danger-full-access`, because it lets Codex wander the share.
 
-### Step 4c — Shared external-reviewer prompt (Codex + every OpenCode pack member consume it)
+Luna and Flash, through the OpenCode direct client (one HTTPS POST per model; it reads the attachments itself, so their bytes never enter this session):
+```
+CLI="uv run --no-project --python 3.12 $OPENCODE_QA_CLIENT"
+PROMPT="$QA_SCRATCH/final_review_prompt_<short-sha>.md"
+ATTACH="-a bugpatterns=docs/BUG-PATTERNS.md -a contributing=CONTRIBUTING.md -a claudemd=CLAUDE.md
+        -a diff=$QA_SCRATCH/review_diff_<short-sha>.txt <one -a label=<path> per changed file, in full>"
+Bash({ command: `cd "$REVIEW_CWD" && $CLI -m gpt-6-luna --user-file $PROMPT $ATTACH > "$QA_SCRATCH/oc_luna_<short-sha>.md" 2>&1`,
+  run_in_background: true, timeout: 1500000, description: 'GPT-6 Luna review seat' })
+Bash({ command: `cd "$REVIEW_CWD" && $CLI -m deepseek-v4.1-flash --user-file $PROMPT $ATTACH > "$QA_SCRATCH/oc_dsflash_<short-sha>.md" 2>&1`,
+  run_in_background: true, timeout: 1500000, description: 'DeepSeek Flash review seat' })
+```
+Attach the full changed files, not only the diff, because a diff-only review reports symbols defined outside the hunk as missing. Use bare model ids (an `opencode/` or `opencode-go/` prefix gets a 401) and don't pass `--max-tokens` (the client refuses anything under 64000).
 
-This is the SINGLE prompt all external reviewers read (authored to `$QA_SCRATCH/final_review_prompt_<short-sha>.md` in Step 4b), and it's the SAME template the §5c pipeline-tier parallel external reuses — author it once, don't fork a second prompt. Substitute `<BASE_SHA>`/`<HEAD_SHA>` with the Step-1 refs, the explicit changed-file list, and a per-diff **HUNT** list of the load-bearing invariants THIS change must preserve. (The diff + changed files reach the reviewer as attachments / git, not a path baked into the prompt.)
+Record each Claude lens's agent id from its dispatch result for re-review rounds.
 
-**Frame it as a FULL independent review — NOT "find what our lenses missed."** This is the load-bearing reframe: the external reviewers' highest-value catches are INDEPENDENT findings (in this project: cross-variant correctness bugs and a missed state-freshness gate — none flagged by the in-house lenses). Priming with the full invariant set AND an open-ended "flag anything beyond this" surfaces those; narrowing to "just the gaps" suppresses the second-opinion value they exist to provide. (This broad-and-doc-loading framing applies to the EXTERNAL reviewers ONLY — the Claude lenses stay durably specialized per their per-lens defs; do not collapse them into freeform prompts.) A *soft* "our in-house lenses already cover X well" hint is fine to cut duplicate noise, but never as a scope boundary.
+## Step 4c — Shared external prompt
 
-The role/domain-priming + read-docs-at-task-time structure was calibrated against PR #13 (v2.6) pre-merge HEAD `d6f9a35`, where the external pass caught 4 real findings (latent NUL byte in an agent def, 2 stale comments, 1 stale tooling docstring) that 30 sweeps + a bot review had missed.
+Write this template to the prompt file with the placeholders filled: `<BASE_SHA>`/`<HEAD_SHA>`, the changed-file list, a 2-3 line description of the change, and a HUNT list of the invariants this change must preserve. The file opens with `# Your role` and carries nothing before it, not even an HTML comment, because models that read framing about the task treat the file as a description of a task and answer with clarifying questions instead of a review. CLAUDE.md Rule 12's iteration-tier Flash seat reuses this template.
 
 ````
 # Your role
 
-You are a senior Hubitat Elevation platform engineer reviewing a Hubitat Groovy driver-pack pull request. Specifically you are an expert in:
+You are a senior Hubitat Elevation platform engineer reviewing a Hubitat Groovy driver-pack pull request. You know:
 
-- **Hubitat Elevation platform** — the sandboxed Groovy runtime for apps and drivers. You know the sandbox restrictions, the parent-child driver architecture, the `definition() { ... } preferences { ... }` block conventions, capability declarations, attribute / command semantics, the `subscribe()` / `unsubscribe()` event model (apps only — drivers can NOT subscribe), the `schedule()` cron vs `runIn(N, "handler")` in-memory-only scheduling distinction (runIn evaporates on hub reboot — only `schedule()` survives), why `runIn` handler arg must be a string literal (sandbox classloader binding), `state` vs `atomicState` semantics, `device.currentValue("x")` vs `device.latestValue("x")`, `sendEvent(name: "x", value: "y")` event emission, and the `#include namespace.LibraryName` mechanism (textual paste at parse time, not runtime linking).
-- **Levoit / VeSync cloud integration** — the VeSync HTTPS API, the `bypassV2` envelope shape, response peeling, the `configModule` routing field per device family, snake_case vs camelCase field-name conventions per device firmware, token-expiry re-auth, the two-stage OAuth flow.
-- **pyvesync (webdjoe/pyvesync)** is the canonical reference for VeSync API behavior. When the driver code's payload, field name, or response shape is in question, pyvesync's `src/pyvesync/` for the matching device family is ground truth.
-- **Groovy semantics in the Hubitat sandbox** — closure scope, `@Field static final` (Hubitat-allowed), `def` vs typed params (sandbox dispatches differently — typed primitive params get enforced at dispatch time, untyped don't), the `as Integer` / `.toInteger()` exception-throw-before-Elvis trap (Groovy's `?:` catches null but NOT thrown exceptions).
+- The Hubitat Elevation platform: the sandboxed Groovy runtime, the parent-child driver architecture, `definition()` and `preferences` blocks, capability / attribute / command semantics, that drivers cannot `subscribe()` (apps only), that `runIn(N, "handler")` evaporates on hub reboot while `schedule()` survives, why a `runIn` handler is a string literal, `state` vs `atomicState`, `device.currentValue` vs `latestValue`, `sendEvent`, and `#include` as a textual paste at parse time.
+- The Levoit / VeSync cloud: the `bypassV2` envelope, response peeling, `configModule` routing per device family, snake_case vs camelCase field names per firmware, token-expiry re-auth, the two-stage OAuth flow.
+- pyvesync (webdjoe/pyvesync) as ground truth for VeSync payloads, field names and response shapes.
+- Groovy in the Hubitat sandbox: closure scope, `@Field static final`, typed vs `def` params at dispatch, and that `as Integer` throws before `?:` can catch a null.
 
-# Required reading FIRST (before you start)
+# Required reading first
 
-These files are PROVIDED to you — as attachments to this request (the OpenCode direct client inlines them), or readable in the working tree if you have file access (Codex). Use them to load the fork's specific conventions, architecture, and bug-pattern catalog; they're the canonical, always-current source of truth — do not rely on training-data knowledge:
+These files are provided to you (as attachments, or inline below the task): read them before reviewing, because they hold this fork's conventions and are newer than your training data.
 
-1. **`docs/BUG-PATTERNS.md`** — the canonical bug-pattern catalog (BP1–BP29: symptom, root cause, fix scope, canonical fix, lint rule, regression coverage); read this FIRST. **`CONTRIBUTING.md`** — every lint rule's purpose, the 5-driver-family layout, parent-child architecture, HPM packaging via `bundles[]`, every convention this codebase enforces.
-2. **`CLAUDE.md`** — fork-specific AI-pipeline overlay; contains the architecture summary, family-line cleavage, bug-pattern conventions, and the cross-cutting / fix-scope discipline rules.
-3. **`.claude/agents/vesync-driver-qa-*.md`** (coverage, platform, protocol, adversarial, design, operator + preflight) — the parallel Claude sub-agents reviewing this PR alongside you. Read these so you know what's already well-covered — a SOFT dedup hint to cut duplicate noise, NOT a scope boundary. Review the WHOLE change against the invariant set + your own judgement; your most valuable findings are the independent ones the in-house lenses didn't think to look for.
-4. **`Drivers/Levoit/readme.md`** — per-driver feature/capability/attribute reference (helps you tell whether a doc row is drifted from code).
-5. **`docs/oauth-flow.md`** (if it exists) — internal-debugging reference for the two-stage OAuth login flow introduced in v2.7. Worth reading if the diff touches `VeSyncIntegration.groovy` auth code.
+1. `docs/BUG-PATTERNS.md`: the bug-pattern catalog (symptom, root cause, fix scope, canonical fix, lint rule, regression coverage). Cite a catalogued kind by its BP number.
+2. `CONTRIBUTING.md`: every lint rule's purpose, the driver families, the parent-child architecture, HPM packaging via `bundles[]`, the conventions this codebase enforces.
+3. `CLAUDE.md` (when provided): the fork's AI-pipeline overlay, including the fix-scope and closed-mechanism rules.
+4. `Drivers/Levoit/readme.md` and `docs/oauth-flow.md`, when provided.
 
-# Your task — FULL independent review
+In-house Claude lenses review this change beside you: structure (spec, lint, doc and fixture coverage; library boundaries; sibling consistency; include collisions), adversarial (null and edge inputs, races, guard bypass, reboot and outage), operator (release-note honesty, CHANGELOG, log and PII discipline), and, when the change touches their area, platform (sandbox and lifecycle) and protocol (payloads and pyvesync parity). This tells you what is already watched; it is not a limit on your scope, because your most valuable findings are the ones they don't look for.
 
-Review the entire change. **The full git diff and the full changed files are PROVIDED to you** — as attachments to this request (the `diff=` attachment is the unified diff; each changed file is attached in full so you can verify claims in context), or — if you have a git-capable sandbox (Codex) — runnable via `git diff <BASE_SHA>..<HEAD_SHA>`. The changed files are: `<explicit changed-file list>`. Output your findings INLINE as your response — this is a one-shot review. Exclude generated/vendored paths and the dependency dir.
+# Your task: a full independent review
+
+Review the entire change. The unified diff is provided (the `diff=` attachment, or inline), and each changed file is attached in full so you can check claims in context. Changed files: `<changed-file list>`. Leave out generated and vendored paths. Answer inline; this is a one-shot review.
 
 WHAT THIS CHANGE IS: `<2-3 lines: what the diff does, what must stay true>`.
 
-HUNT — verify EACH of these against the actual code (these are the load-bearing invariants for THIS change; substitute per-diff):
-  1. `<load-bearing invariant #1>`
-  2. `<invariant #2>`
-  ... `<the full set of properties that must hold for this change to be correct>` ...
+HUNT: verify each of these against the code:
+  1. `<invariant 1>`
+  2. `<invariant 2>`
+  ...
 
-Also flag ANYTHING beyond this list — spec gaps, missed cases, anything the spec or I overlooked. Do not limit yourself to the items above. The kinds of things this fork's maintainer cares about (use as a checklist of *shapes*, not a scope limit):
+Also flag anything beyond this list. Shapes this maintainer cares about:
 
-- **Cross-variant / sibling-pattern correctness.** A fix on driver A whose siblings in the same family (Core / Vital / Classic / V2-humidifier / Fan) didn't get it; a per-variant payload/field that's wrong on one model.
-- **Doc/comment-vs-code drift.** A docstring, comment, README row, BREAKING note, or BP-catalog entry that contradicts what the code now does.
-- **Vacuous regression-guards.** A spec/assertion declared to "prove" a fix that would pass identically with or without the fix.
-- **Over-zealous code-side enforcement.** A new lint rule/verifier that flags real existing patterns, or is structurally easy to circumvent.
-- **Stale narration.** A commit message, BREAKING note, or catalog entry that over/understates what the diff changes.
-- **HPM-bundle integrity.** `levoitManifest.json bundles[].location` URL drift; `LIBS` in `tools/build-bundle.py` vs files in the built ZIP; `install.txt`/`update.txt` mismatch.
-- **Anything a senior maintainer would catch on first read.**
+- Cross-variant and sibling correctness: a fix on one driver its family siblings didn't get; a payload field wrong for one model.
+- Doc and comment drift: a docstring, comment, README row, BREAKING note or catalog entry that contradicts the code.
+- Vacuous regression guards: a spec that passes the same with or without its fix.
+- Lint rules that check nothing, skip a target, or flag valid existing code.
+- Stale narration: a commit message, BREAKING note or catalog entry that over- or understates the change.
+- HPM bundle integrity: `levoitManifest.json` `bundles[].location`, `LIBS` in `tools/build-bundle.py`, and the README install list against the library files.
+- Anything a senior maintainer would catch on first read.
 
-Our in-house Claude lenses already cover the well-trodden ground (you read their defs) — that's a soft hint to avoid duplicate noise, NOT a boundary. Verify every claim against the actual code; do not assume.
+Verify every claim against the code before reporting it.
 
 # Output format
 
@@ -288,165 +225,98 @@ Markdown. Each finding:
 ```
 ## [SEVERITY] <short title>
 - File:line — what's wrong
-- Why it matters — concrete consequence (user-visible / cloud-reject / future maintenance hazard)
-- Suggested fix — minimum-viable patch
+- Why it matters — the concrete consequence
+- Suggested fix — the minimum patch
 ```
 
-SEVERITY: BLOCKING (ships a bug or regression), WARN (should-fix before merge), NIT (improvement, not blocking).
-
-If you find nothing material, say so explicitly. Don't pad with style nits or hypothetical concerns.
+SEVERITY: BLOCKING (ships a bug or regression), WARN (fix before merge), NIT (improvement). If you find nothing material, say so. Don't pad with style nits or hypotheticals.
 ````
 
-This template is the source of truth; do not duplicate it elsewhere in the codebase.
+## Step 5 — Wait
 
-**Keep the authored prompt file framing-free — it MUST open cold with the `# Your role` heading.** When you `Write` the prompt to `.final_review_prompt_<short-sha>.md` (Step 4b), do NOT prepend any meta-framing — no "this is the shared prompt template", no "dispatch contract", no orchestrator notes, not even wrapped in `<!-- -->` (HTML comments are still passed to the model as input text; they don't strip). Strong-RLHF models read framing-about-the-task as a document *describing* a task and pivot to clarifying-question mode instead of executing the review — empirically isolated across three model families (two returned only a meta-question / A-B-C menu until the framing was stripped, then produced full substantive reviews from the identical body). Orchestrator-facing notes (template purpose, placeholder list) live HERE in the SKILL, never in the reviewer-facing file.
+End your turn while the seats run; each background job and agent notifies you when it ends. Count the seats you started and wait for every one, because one notification is not the round. Leave the working tree unchanged meanwhile, because the seats read it.
 
-### Step 5 — Run sub-agents in background optional
+## Step 6 — Collect and merge
 
-If the PR is large and the user is doing other work, dispatch each sub-agent with `run_in_background: true`. Otherwise foreground is fine (parallel dispatch finishes when the slowest sub-agent finishes — typically 6-12 min for full fan-out on a typical driver PR).
+Read every seat's output: each lens report, the `/code-review` list (its JSON is in `$QA_SCRATCH`), `codex_review_<short-sha>.md`, `oc_luna_<short-sha>.md`, `oc_dsflash_<short-sha>.md`.
 
-### Step 6 — Gather reports + synthesize
+External seat failures, each quoted verbatim in the report and never reported as "found nothing":
+- `401` / auth error: drop that seat for the round.
+- HTTP 400 "Model <id> isn't included in OpenCode Go", or `404` / `model not found`: the model is retired; confirm with `--models`, drop it, and pick a successor only after a trial review round on a real diff, then update this skill and CLAUDE.md.
+- A quota or rate-limit message: drop the seat for the round; a "retry after N seconds" recovers on its own, a reset hours away does not.
+- Codex usage exhausted mid-run: report "Codex: unavailable (usage)" and continue.
 
-When all dispatched Claude sub-agents return AND each dispatched external background job notifies completion, read each available external output into your context: `$QA_SCRATCH/codex_review_<short-sha>.md` and each `$QA_SCRATCH/oc_<model>_<short-sha>.md`. Skip the merge logic for any family/member not dispatched.
+Merge duplicates into one finding that lists every seat that reported it, because agreement across families is signal. Then sort:
+- Proven: a lens finding with a probe it ran (command and failing output) attached. These skip the verifier.
+- Everything else, including every external and `/code-review` finding and every claim about what a doc or comment says, goes to the verifier, because external models state doc contents from their training data with full confidence.
 
-**Pull the verdict out.** Codex's log is noisy (spinner/banner); the OpenCode direct-client outputs are CLEAN markdown (no ANSI, no TUI frames — read them whole or grep the severity blocks):
-```bash
-# Codex: content follows the final `codex` banner line
-awk '/^codex$/{f=1} f' $QA_SCRATCH/codex_review_<short-sha>.md | tail -40
-# OpenCode (per member): clean markdown — just read it, or grep the severity/verdict blocks
-grep -E "BLOCKING|WARNING|NIT|Verdict|shippable" $QA_SCRATCH/oc_<model>_<short-sha>.md | tail -40
+## Step 6b — Verify
+
+Write the unproven claims to `$QA_SCRATCH/claims_<short-sha>.md`, one numbered entry each: seat(s), claimed severity, `file:line`, the claim, and its failure scenario. Then start one verifier:
+
+```
+Agent({
+  subagent_type: 'general-purpose',
+  description: 'Verify review findings',
+  prompt: `Verify each claim in $QA_SCRATCH/claims_<short-sha>.md against the code of <repo root> at <HEAD_SHA>.
+Work only in your own worktree: git -C <repo root> worktree add --detach "$QA_SCRATCH/verify_<short-sha>" <HEAD_SHA>,
+and remove it with git worktree remove --force when done, because the main checkout must stay untouched.
+For each claim, open the file at the line and read enough (callers, guards, tests) to decide. Where reading can't settle
+it, prove it: write a probe Spock spec or lint fixture in the worktree and run it there
+(./gradlew test --tests <Spec>, or uv run --python 3.12 tests/lint.py --strict), per CONTRIBUTING.md.
+Return one row per claim, in claim order:
+- CONFIRMED: the probe that triggered it and its output, or the quoted code that shows the defect.
+- REFUTED: the quoted line that prevents it.
+- UNVERIFIABLE: what would settle it (a live hub test, the maintainer's decision, a vendor response).
+Also give your own severity (BLOCK / WARN / NIT) for each CONFIRMED row. Report verdicts only; fix nothing.`
+})
 ```
 
-**OpenCode per-member failure modes (drop the member, keep the pack).** The direct client surfaces real HTTP error bodies as clean text — no silent hang, no side-write, no truncation to diagnose:
-- **`401` / auth error** → OpenCode not authenticated for that route (should've been caught by the Step-1b `--models` gate; if it slips through, drop the member).
-- **HTTP 400 "Model <id> isn't included in OpenCode Go", or `404` / `model not found`** → that model was retired from the plan; it is not a transient outage, so don't retry. Drop it, quote the vendor message verbatim, and confirm with `--models`. Do NOT silently swap in an unvetted model: pick a successor with a trial review round on a real diff, then update this skill and CLAUDE.md.
-- **A quota or rate-limit message** → quote it verbatim and drop the member for the round. "retry after *N seconds*" recovers on its own; a limit that resets in hours or days does not, so don't wait-loop on it.
-- **Per-member cost variance is wide** — `deepseek-v4-pro` (~$0.31 per run, measured before the v4.1 flash) can spend several times the flash seat on the same prompt (`deepseek-v4.1-flash` was about $0.05 on a ~77K-token prompt, 2026-12-01); `gpt-6-luna`'s per-run cost is not yet measured. Watch $/run per member; the flash seat often matches the pro seat on $/real-finding (pro earns its seat on the judgment/design-altitude angle, not raw count).
+The verifier inherits the session model, because adjudicating a disputed claim takes the same judgment as making it.
 
-**Drop an external family/member only on a sustained outage (or structural cap), and state the drop EXPLICITLY in synthesis, never silently** (a drop is itself availability/cost data). Absent at dispatch → proceed without it; briefly throttled → wait within the window; structurally capped or per-member auth-fail → note it (e.g. "Codex: unavailable (usage/rate-limit)" / "pack: 2/3, `<model>` skipped — auth") and synthesize with the rest. The Claude fan-out is the authoritative result; externals are always additive.
-
-**Stale-narration findings get EXTRA verification — open the file and read the line.** Verify-before-trust is permanent and per-finding for every external family. The hallucination risk is *asymmetric*: external models that score well on doc-vs-code-drift catches also confidently fabricate what a README/docstring/TODO "should" say from training-data priors. If an external BLOCKING is "doc line N is stale / says X", `sed -n 'Np' <file>` and read it BEFORE forwarding to dev — a single false claim about file content costs a wasted fix round (dev dutifully "fixes" unbroken text). Code findings hallucinate far less; doc/narration findings far more.
-
-Produce a unified report with this structure:
+## Step 7 — Unified report
 
 ```markdown
 # VeSync Driver QA Report — <PR# / branch>
 
-**Scope reviewed:** <base..HEAD, files touched count, lines>
-**Sub-agents dispatched:** <list>
+**Scope:** <base..HEAD, files, lines>
+**Seats:** <each seat: ran / left out (why) / failed (verbatim error)>; Codex input: <full, or what was left out>
 **Verdict:** PASS | PASS WITH WARNINGS | FAIL
 
 ## Summary
-
-<2-3 sentence bottom line synthesizing across sub-agents>
+<2-3 sentences>
 
 ## Findings
+| # | Finding | Reviewer(s) | Rating | Verdict | Fix |
+|---|---|---|---|---|---|
 
-### Critical (blocks submission)
-- [FAIL] <sub-agent>: <finding> — <file:line> — <fix>
+## Needs a live test or decision
+- <claim> — <seat(s)> — <what would settle it>
 
-### Warnings (should fix before submission)
-- [WARN] <sub-agent>: <finding> — <file:line> — <fix>
-
-### Passed
-<one-line per clean sub-agent scope>
-
-## Sub-agent reports
-
-[Inline each sub-agent's report verbatim, or summarize if very long]
-
-## Recommended next steps
-1. ...
-
-## Reviewer IDs (for re-review rounds)
-- coverage: <id>
-- platform: <id>
-- protocol: <id>
-- adversarial: <id>
-- design: <id>
-- operator: <id>
-- codex / opencode-pack: external CLIs — re-run fresh each round (no transcript resume; see Re-review rounds)
+## Reviewer ids (for re-review rounds)
+- structure / adversarial / operator / platform / protocol: <agent ids>
 ```
 
-**Synthesis rules**:
+- Findings rows: every proven or CONFIRMED finding (Verdict `real`), then REFUTED claims (Verdict `refuted`, Rating `—`, the preventing line in Fix), in BLOCK, WARN, NIT order. A Finding opens with `file:line` and its BP number when catalogued. Rating is the verified severity, with a seat's own rating in brackets where it differs. Mark a finding only one external seat or `/code-review` reported as `[<seat>-only]`, because that is the value those seats exist for.
+- UNVERIFIABLE claims go only under "Needs a live test or decision".
+- Where seats disagree on severity, the verifier's evidence decides; show the disagreement in the row.
+- Verdict: FAIL with any real BLOCK; PASS WITH WARNINGS with real WARNs only; PASS otherwise.
+- Clean up: in Mode B, `git worktree remove "$QA_SCRATCH/review_<short-sha>"`; confirm `git worktree list` shows no leftover `verify_` or lens worktrees; delete `$QA_SCRATCH/*_<short-sha>.*` when no longer needed.
 
-- **Deduplicate**: if two reviewers flag the same file:line, merge into one finding noting both perspectives. Agreement across families (a Claude lens + Codex + one or more OpenCode pack members on the same finding) strengthens severity — note all that flagged it.
-- **Severity merge**: if any reviewer flags BLOCKING, the unified finding is BLOCKING. Use the strongest reasoning.
-- **Cross-cutting findings**: some issues span multiple reviewer scopes (a new SHOULD-ON method with no auto-on guard AND missing from-off Spock spec AND no CHANGELOG bullet). Merge into a single finding with multi-scope attribution.
-- **Preserve reviewer voice**: cite the original reports verbatim in the appendix when clear. Don't paraphrase if it loses precision.
-- **External-only findings**: if an external reviewer caught something no Claude lens flagged, label it `[codex-only]` / `[opencode-<model>-only]` in the unified report. This is exactly the second-opinion value the integration exists to capture — surface it prominently, not buried. **Verify each external finding against the actual code before acting on it** (permanent, per-finding, every family — a hallucinated finding caught late costs a wasted fix round; doc/narration claims especially, per the stale-narration guard above).
-- **Disagreement — reviewer-vs-reviewer too, not just external-vs-Claude**: if any two reviewers contradict on the same finding (Claude-vs-external, OR two externals **split** — including two siblings *inside* the OpenCode pack calling it BLOCKING vs WARN — they reason independently and will sometimes disagree), present both perspectives, adjudicate against the actual code first, and surface the residual to the user. Don't auto-pick a side.
-- **Worktree cleanup**: if Step 4a chose Mode B (temporary worktree), run `git worktree remove ../review_<short-sha>` after the unified report is delivered. Skip in Mode A. The `$QA_SCRATCH/` scratch (each `oc_<model>_<short-sha>.md` + `codex_review_<short-sha>.md`, the `review_diff_<short-sha>.txt`, the `final_review_prompt_<short-sha>.md`) lives off the repo, so it never dirties the tree — clean up `$QA_SCRATCH/*_<short-sha>.*` when no longer needed.
+## Re-review rounds
 
-### Verdict rules
+After the dev fixes findings and the user asks for a re-review:
 
-- **PASS** = all sub-agents PASS, no warnings.
-- **PASS WITH WARNINGS** = all sub-agents PASS or WARN, no BLOCKING.
-- **FAIL** = any sub-agent reports BLOCKING.
+1. Resume, by `SendMessage` to its stored agent id, each lens whose findings were addressed, with what changed; if `SendMessage` fails, start that lens fresh with the full context.
+2. A lens whose scope the fix didn't touch is not re-run; the report says its prior verdict holds.
+3. External seats and the `/code-review` subagent have no resume: re-stage the diff and prompt and run them fresh when the fix touched `Drivers/Levoit/*.groovy`, `tests/lint_rules/`, `tests/check_*.py`, `levoitManifest.json` or `tools/build-bundle.py`; skip them for a doc-only fix, because their code findings still hold.
+4. Every new finding goes through a fresh verifier, as in Step 6b.
 
-## Re-review rounds (after dev fixes)
+A change gets at most three rounds; findings still open after round 3 go to the user as `owed`, because each review round on fixes finds new edge cases and the loop does not end on its own.
 
-When the dev pushes fixes addressing prior findings, the user will re-invoke `/final-review` (or just ask "re-review with the fixes"). At that point:
+## Cost
 
-1. Identify which findings the dev addressed (from PR comments, commit messages, or user's brief).
-2. Identify which sub-agents flagged those findings (their scope).
-3. **Resume those sub-agents** via `SendMessage` to their stored agent IDs:
-   ```
-   SendMessage({
-     to: '<stored agent ID>',
-     message: `
-   Dev addressed your prior findings:
-   - <Your finding>: <how dev addressed it>
-
-   Re-review the updated diff focused on those changes.
-   `
-   })
-   ```
-4. **Sub-agents NOT to re-dispatch**: any whose scope wasn't touched by the fix. Their prior PASS verdicts still hold. Note in the unified report ("Platform: not re-reviewed — scope unchanged, prior PASS holds.").
-5. If `SendMessage` returns `success: false` (agent transcript evicted), fall back to fresh `Agent({...})` with full context.
-6. **All externals re-run fresh each round.** None has a transcript-resume API — every invocation is independent. Re-stage the diff + re-author the shared prompt for the updated tree, then re-fire Codex + each OpenCode pack member. Decide whether to re-run by what the fix touched:
-   - If the fix touched `Drivers/Levoit/*.groovy`, `Drivers/Levoit/*Lib.groovy`, `tests/lint_rules/`, `tests/check_*.py`, `levoitManifest.json`, or `tools/build-bundle.py` → re-run the externals (findings may have shifted).
-   - If the fix was doc-only (CHANGELOG `[Unreleased]`, README rows, BP-catalog entries) → skip the external re-run; their prior production-code findings still hold. The re-review is Claude-side only.
-   - Re-running spends +1 ChatGPT-Plus message (Codex) and one OpenCode pack run (three paid Go seats) per round.
-
-### Cost discipline
-
-| Scenario | Cost estimate |
-|---|---|
-| Full round-1 (6 sub-agents + Codex + OpenCode pack via direct client) | Claude tokens and wall time not yet re-measured with all six lenses on Opus; +1 ChatGPT-Plus message, +1 OpenCode pack run (three paid Go seats); the attached-file bytes hit the model quota, NOT this session's context |
-| Re-review with 1 sub-agent resumed (no externals) | ~40-70K tokens, ~3-5 min |
-| Re-review with 3 sub-agents resumed + externals | ~100-150K tokens, ~5-8 min, +1 ChatGPT-Plus message, +1 OpenCode pack run |
-| Trivial doc-only fix re-review (no re-dispatch, no externals) | ~10-20K tokens, ~30s |
-
-Target: 2-3 round convergence for a typical PR. A typical cycle spends ~2-3 ChatGPT-Plus messages across Codex runs (inside Plus's weekly headroom) plus matching OpenCode pack runs (the seats draw the Go subscription quota; watch $/run per member, the pro seat can cost several times the flash seat — §5b-bis).
-
-## When NOT to use this skill
-
-- **Trivial review requests**: "Does this change affect lib boundary?" → spawn just `design` directly, don't fan out.
-- **Specific scope questions**: "Is this the right BP24 classification?" → answer directly, don't fan out.
-- **Pre-PR sanity check on a one-liner fix**: dispatch just one targeted sub-agent.
-
-Use the full fan-out for: pre-PR final review, post-feature-complete audit, when a PR has had multiple rounds and you want confidence convergence.
-
-## When you find yourself doing the audit yourself
-
-If you (main session) start doing the audit work directly instead of dispatching — STOP. That defeats the purpose of the skill. Either:
-- Dispatch the appropriate sub-agent and let it do the work
-- Tell the user the skill isn't the right tool for this scope and answer directly without invoking the multi-agent pattern
-
-## Reviewer reference
-
-7 Claude sub-agents (defined in `.claude/agents/`) + 2 external families (OpenAI Codex + the OpenCode multi-model pack, the pack itself = N model siblings). Pre-flight runs first as a gate; the 6 deep-audit Claude agents AND every available external fan out in parallel per pre-flight's dispatch plan. (Gemini is deferred — see the header note + handoff doc §5b-ter.)
-
-| Reviewer | Model / Family | Orchestration | Dispatch order | Scope |
-|---|---|---|---|---|
-| `vesync-driver-qa-preflight` | Claude / Haiku | Claude sub-agent | First (gate) | Lint --strict, Spock compile, manifest sanity, BP catalog grep, convention scan, path leakage, version + FORK_RELEASE_VERSION lockstep, diff triage / dispatch plan |
-| `vesync-driver-qa-coverage` | Claude / Opus | Claude sub-agent | Parallel (post-preflight) | Spock test coverage (BP-pattern regression tests, family-symmetric coverage, lib-spec coverage), lint rule coverage (new BP class → new rule), documentation coverage (`Drivers/Levoit/readme.md`, CHANGELOG `[Unreleased]`, BP catalog entry), fixture coverage |
-| `vesync-driver-qa-platform` | Claude / Opus | Claude sub-agent | Parallel | BP14 (reboot survival), BP15 (driver vs app API), BP16 (debug watchdog), BP18 (null-guard), string-literal `runIn` handler, capability/attribute/command coherence, RULE30 logger discipline, 3-signature `update()` per BP1 |
-| `vesync-driver-qa-protocol` | Claude / Opus | Claude sub-agent | Parallel | bypassV2 envelope shape, BP4 field-name verification (snake_case vs camelCase per family), BP3 envelope peel depth, BP13 token-expiry re-auth, configModule routing, pyvesync canonical cross-reference |
-| `vesync-driver-qa-adversarial` | Claude / Opus | Claude sub-agent | Parallel | Input adversaries (null/empty/unicode/MAX_INT), state adversaries (guard-bypass), concurrency adversaries (async race, re-entrance), environment adversaries (BP14/16/17/19/21/22), Rule Machine adversaries (BP18 blank slots, C3 idempotency, BP23/BP24 from-off) |
-| `vesync-driver-qa-design` | Claude / Opus | Claude sub-agent | Parallel | Lib boundary integrity (Phase 1-5 architecture), cross-line consistency (Core/Vital/Classic/V2/Fan family), helper-extraction opportunities, intentional-asymmetry rationale, BP24 SHOULD-ON/NO-ON/SKIP-OK classification |
-| `vesync-driver-qa-operator` | Claude / Opus | Claude sub-agent | Parallel | BREAKING flag honesty (what breaks vs what's preserved), TMI filter (no impl-detail in user-facing prose), CHANGELOG `[Unreleased]` per-commit discipline, dashboard/RM impact disclosure, log discipline + PII sanitize routing, `Drivers/Levoit/readme.md` device-row updates, cut-release invariant trips |
-| Codex CLI | OpenAI / GPT family | Skill-orchestrated `Bash` call (NOT a Claude sub-agent) | Parallel | FULL independent second-opinion review (runs git in its read-only sandbox). Highest-value catches are independent findings — cross-variant correctness, doc-vs-code drift, sibling-pattern incompleteness, vacuous guards, stale narration, HPM-bundle integrity. Consumes the shared prompt (Step 4b/4c). |
-| OpenCode pack (via direct client) | 3 paid Go seats via `$OPENCODE_QA_CLIENT` (bare model ids): `gpt-6-luna` (OpenAI, the household alternative reviewer) + `deepseek-v4.1-flash` (DeepSeek, recall) + `deepseek-v4-pro` (DeepSeek, judgment) | Skill-orchestrated `Bash` call PER MEMBER (NOT Claude sub-agents; **MAINTAINER-LOCAL client — absent for 3rd parties → whole family gated off, fail-safe**) | Parallel | FULL independent second-opinion review from other model families — blind-spot benefit compounds. ONE HTTPS POST per model (NO `opencode run` → no `--dir`/`< /dev/null`/`timeout`/`OPENCODE_DB`/ANSI/side-write/step-cap); reads the attached diff + full changed files + convention docs itself (bytes never enter this session). All seats use the Go plan's default `/zen/go/v1` route. Dispatch ALL members if the gate is YES (no cherry-pick); a member that errors or is retired is dropped and the rest run (Step 6). Consumes the SAME shared prompt. |
-| ~~Gemini CLI~~ | Google / Gemini family | — | **DEFERRED** | Not in the active fan-out — its required paid Google AI/Vertex tier is cost-uncompetitive vs the OpenCode pack at ship-gate scale. Recipe preserved (documented-but-dormant) in handoff doc §5b-ter; re-evaluate if pricing/usage changes. |
+- Pre-flight is cheap and stops a broken change before the fan-out.
+- The two effort-max lenses (structure, adversarial) dominate the Claude token spend; operator and the conditional lenses cost a fraction of either.
+- Codex spends one ChatGPT message per run; Luna and Flash draw the OpenCode Go plan's monthly quota, Flash at about half of Luna's cost.
+- If one external seat ever costs more than a Claude lens, the prompt or attachments have grown out of control: check the staged sizes before absorbing it.
