@@ -77,7 +77,6 @@ Dispatch the `vesync-driver-qa-preflight` Haiku agent FIRST. It runs in ~60-90 s
 ```
 Agent({
   subagent_type: 'vesync-driver-qa-preflight',
-  name: 'qa-preflight',
   prompt: `
 Pre-flight check on PR <PR# or branch> at HEAD <SHA>. Base: <base SHA>.
 
@@ -162,7 +161,6 @@ Then dispatch the YES Claude sub-agents in a SINGLE message with multiple `Agent
 ```
 Agent({
   subagent_type: 'vesync-driver-qa-coverage',
-  name: 'qa-coverage',
   prompt: `
 Audit PR <PR# or branch> at HEAD <SHA>. Base: <base SHA>.
 Diff: \`git diff <base>..HEAD\`.
@@ -174,7 +172,7 @@ Workdir: <workdir>.
 Return your standard structured report per your definition.
 `
 })
-Agent({ subagent_type: 'vesync-driver-qa-platform', name: 'qa-platform', prompt: <same shape> })
+Agent({ subagent_type: 'vesync-driver-qa-platform', prompt: <same shape> })   // no `name`: a named agent is a teammate, and its long report can arrive cut off
 ... (other YES Claude sub-agents) ...
 
 // External reviewer 1 — Codex: CONTENT-FED, read-only, ChatGPT-subscription (handoff §5b-ter, 2026-06-17).

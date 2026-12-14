@@ -49,7 +49,7 @@ Beyond `CLAUDE.md` (always loaded), the following docs live in the repo. **Read 
    │ Main session     │
    │ (you, the orch.) │
    └─────────┬────────┘
-             │ 1. Dispatch via Agent({subagent_type: 'vesync-driver-developer', name: 'dev', prompt: '<task>'})
+             │ 1. Dispatch via Agent({subagent_type: 'vesync-driver-developer', prompt: '<task>'})
              ▼
    ┌──────────────────┐
    │ vesync-driver-   │
@@ -63,7 +63,7 @@ Beyond `CLAUDE.md` (always loaded), the following docs live in the repo. **Read 
    │ summarizes diff  │
    │ briefly          │
    └─────────┬────────┘
-             │ 3. Agent({subagent_type: 'vesync-driver-qa', name: 'qa', prompt: 'Review this diff: <diff>'})
+             │ 3. Agent({subagent_type: 'vesync-driver-qa', prompt: 'Review this diff: <diff>'})
              ▼
    ┌──────────────────┐
    │ vesync-driver-qa │ ← reviews diff against bug-pattern catalog + canonical pyvesync
@@ -133,7 +133,9 @@ Beyond `CLAUDE.md` (always loaded), the following docs live in the repo. **Read 
    | >30 min | Any | Fresh dispatch (cache definitely expired) |
    | New Claude Code session | Any | Fresh dispatch |
 
-   **Resume protocol:** `SendMessage({to: '<agentId>', ...})` — addresses by **agent ID, NOT** the `name:` parameter (which is just a UI label). If `SendMessage` returns `success: false`, fresh-dispatch immediately. **Fresh re-dispatch must re-supply context** — file paths, task recap, prior findings, specific delta — since the new agent has no memory of prior rounds.
+   **Dispatch without `name`.** An `Agent` call with a `name` starts a teammate instead of a subagent: its long final report can arrive cut off, reports from agents it starts go to the main session instead of to it, and it gets no row in the agent panel. Leave `name` out of every pipeline dispatch.
+
+   **Resume protocol:** `SendMessage({to: '<agentId>', ...})`, using the agent ID the `Agent` call returned. If `SendMessage` returns `success: false`, fresh-dispatch immediately. **Fresh re-dispatch must re-supply context** — file paths, task recap, prior findings, specific delta — since the new agent has no memory of prior rounds.
 
 4. **Brief human-readable summary between rounds — but don't block on user response.** When QA or tester returns findings, output a concise summary to the main chat BEFORE forwarding to the developer. Then proceed directly to the SendMessage handoff. The user reads the summary and can interrupt if they want to redirect; otherwise the pipeline keeps flowing. Within a warm-cache pipeline, iterate without prompting unless an architectural decision, failure, or outbound action is involved. Example:
 
