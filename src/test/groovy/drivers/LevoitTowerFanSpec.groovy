@@ -1551,4 +1551,65 @@ class LevoitTowerFanSpec extends HubitatSpec {
         !testLog.errors.any { it.contains("Power off failed") }
         (state.errorHistory == null) || (state.errorHistory.isEmpty())
     }
+
+    // BP30 Layer 3: the "fanLevel" and "mode" dedup slots stay consistent. Within the 2 s window,
+    // a mode change in between makes the repeated command a change, not a duplicate.
+    private List<String> fanWrites() {
+        testParent.allRequests.findAll { it.method in ["setLevel", "setTowerFanMode"] }.collect {
+            it.method == "setLevel" ? "level:${it.data.manualSpeedLevel}" : "mode:${it.data.workMode}"
+        }
+    }
+
+    def "#seq within the dedup window sends #expected"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        testParent.allRequests.clear()
+
+        when:
+        seq.each { cmd -> cmd.startsWith("L") ? driver.setSpeed(cmd.substring(1) as Integer) : driver.setMode(cmd) }
+
+        then:
+        fanWrites() == expected
+
+        where:
+        seq                        | expected
+        ["L5", "turbo", "L5"]      | ["level:5", "mode:turbo", "level:5"]
+        ["turbo", "L5", "turbo"]   | ["mode:turbo", "level:5", "mode:turbo"]
+        ["L5", "L5"]               | ["level:5"]
+        ["L5", "normal", "L5"]     | ["level:5", "mode:normal"]
+    }
+
+    // BP29: setLevel emits level only after the write succeeds (sendLevel's success branch).
+    def "setLevel(50) with a refused write emits no level; a successful one emits the banded level"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        testDevice.events.add([name: "level", value: 99])   // sentinel
+        if (refused) testParent.cannedResponse = TestParent.innerErrorResponse()
+
+        when:
+        driver.setLevel(50)
+
+        then:
+        lastEventValue("level") == (refused ? 99 : driver.percentFromLevel(driver.levelFromPercent(50)))
+
+        where:
+        refused << [true, false]
+    }
+
+    def "setMode returns true on success and for a repeated identical write, false for a refused write"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+
+        when:
+        def first = driver.setMode("turbo")
+        def dup = driver.setMode("turbo")
+        testParent.cannedResponse = TestParent.innerErrorResponse()
+        def refused = driver.setMode("sleep")
+
+        then:
+        first == true
+        dup == true
+        refused == false
+        fanWrites() == ["mode:turbo", "mode:advancedSleep"]
+    }
 }

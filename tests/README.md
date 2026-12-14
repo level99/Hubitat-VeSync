@@ -47,6 +47,9 @@ The linter checks are grouped into categories that map directly to the codebase'
 **Consistency checks:**
 - `levoitManifest.json` cross-referenced against `Drivers/Levoit/` (every driver file has an entry, every entry points to a real file, UUIDs unique)
 - `Drivers/Levoit/readme.md` table includes every driver file
+- Shared-library host-hook contract (RULE58): a driver provides every hook the libraries it `#include`s call back into, with a usable arity, and each library's declared contract matches what it actually calls
+- `DTYPE_REGISTRY` in the parent (RULE64): each row's driver name, install URL file and poll method match the real driver and the parent's poll routing
+- `README.md` manual-install library table (RULE65) lists exactly the files in `Drivers/Levoit/` that declare `library(` (selected by the declaration, not the file name)
 
 **Re-entrance guard discipline (WARN only):**
 - `state.X = true` guard sets without a corresponding `state.remove('X')` in a `finally` block
@@ -93,7 +96,7 @@ Exit codes:
 - **`frozen_driver_names`**: maps each driver filename to its expected metadata `name` value. This enforces Bug Pattern #9 (don't change driver names on existing files).
 - **`pii_allow_patterns`**: regex patterns that suppress PII findings on matching lines (for documentation that uses placeholder values).
 - **`blocked_domains`**: domains to flag if found in committed files. The public list holds placeholders only; real private domains go in the gitignored `tests/lint_config.local.yaml` (same key), which `lint.py` merges in when it exists.
-- **`blocked_terms`** (RULE62): install-specific terms (device labels, names in them, real hub ids) flagged case-insensitively as whole words in every committable file: tracked files plus untracked files that aren't gitignored. The overlay beside whichever `--config` is in use (by default `tests/lint_config.local.yaml`) is excluded. The public list stays empty; real terms go only in that gitignored overlay. If the overlay has a `blocked_terms` key (or a misspelling of it) but no terms load, lint emits one WARN (`RULE62_no_blocked_terms`); a misspelled key also gets a stderr note at load ("key ... is not overlay-mergeable; ignored"), so it shows up twice. An overlay that only sets `blocked_domains` is fine.
+- **`blocked_terms`** (RULE62): install-specific terms (device labels, names in them, real hub ids) flagged case-insensitively as whole words in every committable file: tracked files plus untracked files that aren't gitignored. The overlay beside whichever `--config` is in use (by default `tests/lint_config.local.yaml`) is never term-scanned, but if that overlay is itself committable (tracked, staged or force-added, or untracked and not gitignored) lint FAILs with `RULE62_overlay_committable`, naming only its path. The public list stays empty; real terms go only in that gitignored overlay. If the overlay has a `blocked_terms` key (or a misspelling of it) but no terms load, lint emits one WARN (`RULE62_no_blocked_terms`); a misspelled key also gets a stderr note at load ("key ... is not overlay-mergeable; ignored"), so it shows up twice. An overlay that only sets `blocked_domains` is fine.
 - **`pii_token_allowlist`**: specific strings to exclude from the token-shaped-string check.
 
 ### Running the lint rule tests (pytest)

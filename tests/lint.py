@@ -273,6 +273,7 @@ def _collect_per_file_rules():
         temperature_scale_emit,
         sandbox_forbidden_calls,
         lib_hook_contract,
+        bp29_emit_after_write,
     )
     rules = []
     for module in [
@@ -305,6 +306,7 @@ def _collect_per_file_rules():
         temperature_scale_emit,
         sandbox_forbidden_calls,
         lib_hook_contract,
+        bp29_emit_after_write,
     ]:
         rules.extend(module.ALL_RULES)
     return rules
@@ -312,7 +314,9 @@ def _collect_per_file_rules():
 
 def _collect_repo_level_rules():
     """Return list of (check_fn, needs_repo_root) for repo-wide checks."""
-    from lint_rules import manifest_consistency, doc_sync, version_lockstep, readme_devices_sync, whitelist_parity, docverify, spec_vacuity, spec_empty, blocked_terms, pii_scan
+    from lint_rules import (manifest_consistency, doc_sync, version_lockstep, readme_devices_sync,
+                            whitelist_parity, docverify, spec_vacuity, spec_empty, blocked_terms,
+                            pii_scan, dtype_registry, readme_lib_parity)
     return [
         pii_scan.check_rule16_blocked_domains_shape,
         blocked_terms.check_rule62_blocked_terms,
@@ -324,6 +328,8 @@ def _collect_repo_level_rules():
         docverify.check_rule59_docverify,
         spec_vacuity.check_rule60_spec_vacuity,
         spec_empty.check_rule61_spec_empty,
+        dtype_registry.check_rule64_dtype_registry,
+        readme_lib_parity.check_rule65_readme_lib_parity,
     ]
 
 
@@ -380,6 +386,7 @@ def collect_files(paths: list[Path], repo_root: Path) -> list[Path]:
 
 def lint_file(path: Path, rules: list, config: dict, repo_root: Path) -> list[dict]:
     """Run all per-file rules against a single file. Returns list of findings."""
+    from lint_rules._helpers import repo_relative
     try:
         raw_text = path.read_text(encoding='utf-8', errors='replace')
     except (OSError, IOError) as e:
@@ -387,7 +394,7 @@ def lint_file(path: Path, rules: list, config: dict, repo_root: Path) -> list[di
             "severity": "WARN",
             "rule_id": "LINT_READ_ERROR",
             "title": f"Cannot read file: {e}",
-            "file": str(path.relative_to(repo_root)).replace('\\', '/'),
+            "file": repo_relative(path, repo_root),
             "line": 0,
             "context": "",
             "why": "Lint tool cannot read this file.",
@@ -416,7 +423,7 @@ def lint_file(path: Path, rules: list, config: dict, repo_root: Path) -> list[di
                 "severity": "WARN",
                 "rule_id": "LINT_RULE_ERROR",
                 "title": f"Rule {rule_fn.__name__} crashed: {e}",
-                "file": str(path.relative_to(repo_root)).replace('\\', '/'),
+                "file": repo_relative(path, repo_root),
                 "line": 0,
                 "context": "",
                 "why": "Bug in the lint rule itself — please report.",
@@ -537,8 +544,11 @@ def main():
     )
     args = parser.parse_args()
 
-    # Locate repo root (parent of tests/)
-    script_dir = Path(__file__).parent
+    # Locate repo root (parent of tests/). Resolved, because collect_files() resolves every
+    # scanned path: on Windows a mapped drive (Z:\...) resolves to its UNC target
+    # (\\server\share\...), and an unresolved root would then not contain the resolved files,
+    # so every `path.relative_to(repo_root)` in the rules would raise ValueError.
+    script_dir = Path(__file__).resolve().parent
     repo_root = script_dir.parent
 
     # Add tests/ to sys.path so lint_rules imports work

@@ -80,6 +80,22 @@ class LevoitCore200SSpec extends HubitatSpec {
     // status.result.level read throw NullPointerException -> noExceptionThrown() goes RED.
     // -------------------------------------------------------------------------
 
+    // RULE54: the poll's switch emit syncs state.lastSwitchSet (toggle reads it first), so a power
+    // change made outside Hubitat is not shadowed by the last value Hubitat itself wrote.
+    def "a poll syncs lastSwitchSet, so toggle follows a power change made outside Hubitat"() {
+        given: "Hubitat last turned it on; the poll reports it off"
+        state.lastSwitchSet = "on"
+        def status = loadYamlFixture("Core200S.yaml").responses.device_on_manual_speed2 as Map
+        driver.update([result: (status.result as Map) + [enabled: false]], null)
+        testParent.allRequests.clear()
+
+        when:
+        driver.toggle()
+
+        then: "toggle turns it on"
+        testParent.allRequests.findAll { it.method == "setSwitch" }*.data*.enabled == [true]
+    }
+
     def "update(status, nightLight) with null status.result does not NPE (F8)"() {
         given: "a degenerate envelope: status present but status.result is null"
         settings.descriptionTextEnable = false

@@ -860,6 +860,85 @@ class VeSyncIntegrationVirtualSpec extends HubitatSpec {
         testLog.errors.isEmpty()
     }
 
+    // LEH-S601S drying simulator, matching the live captures (2026-12-13/14). setDryingMode has
+    // three legitimate key-sets: {autoDryingSwitch} (Dry Mode: Power Off), {dryingLevel} (start),
+    // {dryingLevel, exitDryState} (stop). Each must validate without a mismatch ERROR.
+    def "LEH-S601S drying simulator: start, pause by mode / power-off, stop, and all three setDryingMode key-sets validate"() {
+        given:
+        state.realParentDetected = false
+        driver.spawnFromFixture("LEH-S601S", "Dryer")
+        String dni = "VirtualVeSync-LEH-S601S-Dryer"
+        def child = childRegistry[dni]
+        testLog.reset()
+        def send = { String method, Map data -> driver.sendBypassRequest(child, [method: method, source: "APP", data: data], { r -> }) }
+        def dry = { -> state.fixtureSnapshots[dni].dryingMode }
+        def power = { -> state.fixtureSnapshots[dni].powerSwitch }
+
+        when: "Dry Mode: Power Off is turned off ({autoDryingSwitch})"
+        send("setDryingMode", [autoDryingSwitch: 0])
+        then:
+        dry().autoDryingSwitch == 0
+
+        when: "a 2-hour cycle starts from off ({dryingLevel})"
+        send("setSwitch", [powerSwitch: 0, switchIdx: 0])
+        send("setDryingMode", [dryingLevel: 1])
+        then: "it runs and the unit powers itself on"
+        dry().dryingState == 1
+        dry().dryingRemain == 7200
+        power() == 1
+
+        when: "a mode write during the cycle"
+        send("setHumidityMode", [workMode: "manual"])
+        then: "the cycle pauses and the unit stays on"
+        dry().dryingState == 2
+        power() == 1
+
+        when: "a 30-minute cycle starts, then the unit is powered on, then off"
+        send("setDryingMode", [dryingLevel: 2])
+        send("setSwitch", [powerSwitch: 1, switchIdx: 0])
+        def afterOn = dry().dryingState
+        send("setSwitch", [powerSwitch: 0, switchIdx: 0])
+        then: "power-on leaves it running; power-off pauses it"
+        afterOn == 1
+        dry().dryingRemain == 1800
+        dry().dryingState == 2
+        power() == 0
+
+        when: "a stop with no cycle running, unit on ({dryingLevel, exitDryState})"
+        send("setSwitch", [powerSwitch: 1, switchIdx: 0])
+        send("setDryingMode", [dryingLevel: 0, exitDryState: 1])
+        then: "the unit turns off; the drying state is unchanged"
+        power() == 0
+        dry().dryingState == 2
+
+        when: "a stop with a cycle running"
+        send("setDryingMode", [dryingLevel: 1])
+        send("setDryingMode", [dryingLevel: 0, exitDryState: 1])
+        then: "the cycle pauses and the unit ends off"
+        dry().dryingState == 2
+        power() == 0
+
+        and: "every key-set validated: no mismatch ERROR"
+        testLog.errors.isEmpty()
+    }
+
+    def "state.injectInnerCode delivers the live drying-start refusal shape (result code 11017000 under top-level code 0)"() {
+        given:
+        state.realParentDetected = false
+        driver.spawnFromFixture("LEH-S601S", "Refuser")
+        def child = childRegistry["VirtualVeSync-LEH-S601S-Refuser"]
+        state.injectInnerCode = 11017000
+        Map got = null
+
+        when:
+        driver.sendBypassRequest(child, [method: "setDryingMode", source: "APP", data: [dryingLevel: 2]], { r -> got = r.data as Map })
+
+        then:
+        got.code == 0
+        got.result.code == 11017000
+        state.injectInnerCode == null
+    }
+
     // -------------------------------------------------------------------------
     // Test 11: fan — LTF-F422S (Tower Fan)
     // -------------------------------------------------------------------------

@@ -22,9 +22,11 @@ file is checked before it is staged. That is wider than lint's per-file scan
 set: docs/, .github/, ROADMAP.md etc. are covered, while gitignored
 maintainer-local notes (TODO*.md, PERSONAL.md) are not. pii_allow_patterns do
 not apply: those exempt placeholder emails, never a real label. The overlay that
-was actually loaded (beside whichever --config is in use) is excluded in case it
-is ever force-added. Encoding and binary detection go by content (see
-decode_text), never by file suffix.
+was actually loaded (beside whichever --config is in use) is never scanned for
+terms (its matches would echo the blocklist into lint output); instead, if it is
+itself committable (tracked, staged, e.g. force-added, or untracked and not
+gitignored), RULE62_overlay_committable FAILs naming only its path. Encoding and
+binary detection go by content (see decode_text), never by file suffix.
 
 NO TERMS: the rule is silent when no terms load and the overlay never meant to
 supply any: no overlay at all (a contributor clone, CI), or an overlay that only
@@ -189,6 +191,39 @@ def _is_overlay(repo_root: Path, rel: str, overlay_rel, overlay_abs) -> bool:
         return False
 
 
+def _overlay_publish_findings(repo_root: Path, overlay_rel, overlay_abs=None):
+    """One FAIL when the loaded overlay itself would be published: it is tracked, staged, or
+    untracked but not gitignored. The finding names the path only, never the file's contents.
+
+    The overlay is identified the same way the term scan excludes it (_is_overlay): by its
+    repo-relative path, or, when the loaded path is a different spelling of a repo file (a
+    mapped drive vs its UNC target, a link), by samefile against the committable files."""
+    if overlay_rel is None and overlay_abs is not None:
+        overlay_rel = next((rel for rel in _committable_files(repo_root)
+                            if _is_overlay(repo_root, rel, None, overlay_abs)), None)
+    if overlay_rel is None:
+        return []  # no overlay, or one outside this repo (git cannot publish it from here)
+    tracked = subprocess.check_output(
+        ["git", "-C", str(repo_root), "ls-files", "-z", "--cached", "--", overlay_rel])
+    if tracked.strip(b"\0"):
+        state = "tracked or staged in git"
+    elif overlay_rel in _committable_files(repo_root):
+        state = "untracked but not gitignored, so `git add -A` would stage it"
+    else:
+        return []
+    return [make_finding_for_file(
+        severity="FAIL",
+        rule_id="RULE62_overlay_committable",
+        title=f"The loaded local lint overlay {overlay_rel} is {state}",
+        file_str=overlay_rel, lineno=0, context="",
+        why="RULE62: the overlay holds the private blocklist (install-specific terms and "
+            "domains). Committing it publishes exactly what the rule exists to keep out of this "
+            "public repo, and the term scan skips the overlay, so nothing else would flag it.",
+        fix=f"`git rm --cached {overlay_rel}` (keep the file), and make sure .gitignore "
+            f"lists it.",
+    )]
+
+
 def check_rule62_blocked_terms(repo_root: Path, config: dict):
     problem = malformed_string_list(config.get('blocked_terms'))
     if problem:
@@ -205,12 +240,13 @@ def check_rule62_blocked_terms(repo_root: Path, config: dict):
         )]
     patterns = compile_terms(config.get('blocked_terms'))
     overlay_rel, overlay_abs = _overlay_location(repo_root, config)
+    findings = _overlay_publish_findings(repo_root, overlay_rel, overlay_abs)
     if not patterns:
         meant = overlay_meant_terms(config.get('_local_overlay_keys'))
         if overlay_abs is None or not meant:
-            return []  # no overlay, or an overlay that never configures terms
+            return findings  # no overlay, or an overlay that never configures terms
         shown = overlay_rel or str(overlay_abs)
-        return [make_finding_for_file(
+        return findings + [make_finding_for_file(
             severity="WARN",
             rule_id="RULE62_no_blocked_terms",
             title="Local lint overlay names blocked_terms but no terms loaded",
@@ -222,7 +258,6 @@ def check_rule62_blocked_terms(repo_root: Path, config: dict):
                 "remove that key if no terms are meant to be enforced (other overlay keys, "
                 "such as blocked_domains, keep working either way).",
         )]
-    findings = []
     for rel in _committable_files(repo_root):
         if _is_overlay(repo_root, rel, overlay_rel, overlay_abs):
             continue

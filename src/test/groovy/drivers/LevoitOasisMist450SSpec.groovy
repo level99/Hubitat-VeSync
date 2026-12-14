@@ -2707,4 +2707,171 @@ class LevoitOasisMist450SSpec extends HubitatSpec {
         and: "no setVirtualLevel mist command was sent"
         testParent.allRequests.every { it.method != "setVirtualLevel" }
     }
+
+    // A refusal carried only in the top-level code (result null, or an inner code 0) is a failed
+    // write, and it says nothing about the firmware variant: no alternate-value retry, no mode,
+    // no cached variant. Only a device-level (inner) rejection of the mode value retries.
+    @Unroll
+    def "setMode('auto') refused for a reason other than the mode value (#label) fails with no retry, no mode and no cached variant"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        settings.descriptionTextEnable = false
+        testParent.requestResponses = [[status: 200, data: body]]
+
+        when:
+        def ok = driver.sendModeRequest("auto", "auto", false)
+
+        then:
+        ok == false
+        testParent.allRequests.findAll { it.method == "setHumidityMode" }*.data*.mode == ["auto"]
+        !eventEmitted("mode", "auto")
+        state.firmwareVariant == null
+        testLog.errors.any { it.contains("Mode write failed: auto") }
+
+        where:
+        label                 | body
+        "result null"         | [code: -11000000, msg: "refused", result: null]
+        "inner code 0"        | [code: -11000000, msg: "refused", result: [code: 0]]
+        "device off"          | [code: 0, msg: "request success", result: [code: 11005000]]
+    }
+
+    def "setMode('auto') with an inner rejection of 'auto' still retries 'humidity' and caches alt"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        testParent.requestResponses = [TestParent.innerErrorResponse()]
+
+        when:
+        driver.setMode("auto")
+
+        then:
+        testParent.allRequests.findAll { it.method == "setHumidityMode" }*.data*.mode == ["auto", "humidity"]
+        state.firmwareVariant == "alt"
+        eventEmitted("mode", "auto")
+    }
+
+    def "probeNightLight: a request refused at the top level is INCONCLUSIVE, not SUCCESS"() {
+        given:
+        testParent.requestResponses = [[status: 200, data: [code: -11000000, msg: "refused", result: [code: 0]]]]
+
+        when:
+        driver.probeNightLight()
+
+        then:
+        testLog.infos.any { it.contains("Nightlight probe INCONCLUSIVE") }
+        !testLog.infos.any { it.contains("Nightlight probe SUCCESS") }
+    }
+
+    // -------------------------------------------------------------------------
+    // RGB nightlight (WEU): stored color survives Save Preferences; an off-light poll keeps the
+    // stored color; the animation speed and slider position are resent on a switch-only write.
+    // -------------------------------------------------------------------------
+
+    def "Save Preferences keeps the stored nightlight color, level, mode, speed and slider"() {
+        given:
+        state.deviceType = "LUH-O451S-WEU"
+        state.nightlightHue = 291.6
+        state.nightlightSaturation = 80
+        state.nightlightBrightness = 70
+        state.nightlightColorMode = "flow"
+        state.nightlightSpeed = 3
+        state.nightlightSliderLocation = 40
+        state.firmwareVariant = "alt"
+        state.rgbNightlightSetTime = driver.now()
+
+        when:
+        driver.updated()
+
+        then: "the nightlight keys are kept"
+        state.nightlightHue == 291.6
+        state.nightlightSaturation == 80
+        state.nightlightBrightness == 70
+        state.nightlightColorMode == "flow"
+        state.nightlightSpeed == 3
+        state.nightlightSliderLocation == 40
+
+        and: "everything else is cleared, as before"
+        state.firmwareVariant == null
+        state.rgbNightlightSetTime == null
+    }
+
+    def "a toggle after Save Preferences resends the stored color, not the default"() {
+        given:
+        state.deviceType = "LUH-O451S-WEU"
+        state.nightlightHue = 240
+        state.nightlightSaturation = 100
+        state.nightlightBrightness = 70
+        state.nightlightColorMode = "color"
+        driver.updated()
+        state.deviceType = "LUH-O451S-WEU"   // re-seeded by the first poll after Save Preferences
+        testParent.allRequests.clear()
+
+        when:
+        driver.setNightlightSwitch("on")
+
+        then: "blue at 70, not the 40% red default"
+        def d = testParent.allRequests.find { it.method == "setLightStatus" }.data
+        d.brightness == 70
+        [d.red, d.green, d.blue] == driver.applyBrightnessToRgb(0, 0, 255, 70)
+    }
+
+    def "a poll of the off light (brightness 0, the color's RGB) keeps the stored full-precision color"() {
+        given: "setColor sent hue 81 / sat 80 at brightness 50; the 180 s window has passed"
+        settings.descriptionTextEnable = false
+        state.deviceType = "LUH-O451S-WEU"
+        driver.setColor([hue: 81, saturation: 80, level: 50])
+        def sent = testParent.allRequests.find { it.method == "setLightStatus" }.data
+        def hueBefore = state.nightlightHue
+        def satBefore = state.nightlightSaturation
+        state.rgbNightlightSetTime = driver.now() - 300_000L
+
+        when: "the light is switched off: brightness 0 with the RGB it last showed"
+        driver.applyStatus(weuStatusWithRgb([action: "off", brightness: 0, red: sent.red, green: sent.green,
+                                             blue: sent.blue, colorMode: "color", speed: 0,
+                                             colorSliderLocation: sent.colorSliderLocation]))
+
+        then: "hue and saturation are not re-derived from the rounded RGB"
+        state.nightlightHue == hueBefore
+        state.nightlightSaturation == satBefore
+        state.nightlightBrightness == 50
+    }
+
+    def "a switch-only write resends the reported animation speed and slider position"() {
+        given: "the app set a flow animation at speed 3, slider 40"
+        settings.descriptionTextEnable = false
+        state.deviceType = "LUH-O451S-WEU"
+        driver.applyStatus(weuStatusWithRgb([action: "on", brightness: 60, red: 255, green: 0, blue: 0,
+                                             colorMode: "flow", speed: 3, colorSliderLocation: 40]))
+        testParent.allRequests.clear()
+
+        when:
+        driver.setNightlightSwitch("off")
+
+        then:
+        def d = testParent.allRequests.find { it.method == "setLightStatus" }.data
+        d.action == "off"
+        d.colorMode == "flow"
+        d.speed == 3
+        d.colorSliderLocation == 40
+    }
+
+    def "an explicit color pick sends the slider computed from the picked color, speed 0, and stores them"() {
+        given: "a reported flow animation at speed 3, slider 40"
+        settings.descriptionTextEnable = false
+        state.deviceType = "LUH-O451S-WEU"
+        driver.applyStatus(weuStatusWithRgb([action: "on", brightness: 60, red: 255, green: 0, blue: 0,
+                                             colorMode: "flow", speed: 3, colorSliderLocation: 40]))
+        testParent.allRequests.clear()
+
+        when: "a blue (hue 66 = 237.6 degrees) is picked"
+        driver.setColor([hue: 66, saturation: 100, level: 60])
+
+        then:
+        def d = testParent.allRequests.find { it.method == "setLightStatus" }.data
+        d.colorMode == "color"
+        d.speed == 0
+        d.colorSliderLocation == driver.colorSliderLocation(*driver.hsvToRgb(237.6d / 360.0d, 1.0d, 1.0d))
+        d.colorSliderLocation != 40
+        state.nightlightSpeed == 0
+        state.nightlightSliderLocation == d.colorSliderLocation
+    }
 }

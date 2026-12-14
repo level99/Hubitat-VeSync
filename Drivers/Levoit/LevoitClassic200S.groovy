@@ -146,6 +146,10 @@ metadata {
 // Humidifier switch payload: {enabled: bool, id: 0}
 // NOT purifier shape {powerSwitch: int, switchIdx: 0}
 Map powerPayload(boolean on){ [enabled: on, id: 0] }
+// LevoitHumidifier hook: state keys kept across Save Preferences (updated() clears the rest).
+List preservedStateKeys(){ [] }
+// LevoitHumidifier hook after a successful power write: nothing else changes with power here.
+void afterPowerWrite(boolean on){ }
 
 // ---------- Mode ----------
 // CROSS-CHECK [pyvesync Classic200S.yaml (commit c98729c) / device_map.py Classic200S entry]:

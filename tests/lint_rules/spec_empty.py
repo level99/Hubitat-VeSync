@@ -16,10 +16,12 @@ SCOPE: structural, per-CLASS (several specs put multiple classes in one file), a
 zero-false-positive by construction:
   - Only CONCRETE spec classes are checked (`extends …Spec` / `…Specification`);
     `abstract` base classes like `HubitatSpec` are excluded (they legitimately
-    hold zero feature methods).
-  - A feature method is the Spock string-named form `def "..."(` / `void "..."(`,
-    allowing same-line leading annotations (`@Unroll def "..."`); helper methods
-    (identifier names) are correctly not counted.
+    hold zero feature methods). The declaration may carry modifiers (`public`,
+    `final`), annotations on or above its line, and `extends` on a later line.
+  - A feature method is the Spock string-named form `def "..."(` / `def '...'(` /
+    `void "..."(`, allowing same-line leading annotations (`@Unroll def "..."`);
+    helper methods (identifier names) are correctly not counted. Features are
+    counted inside the class's own brace-matched body only.
   - Comments are stripped AND string-literal contents are blanked first, so a
     commented-out feature method does NOT keep a hollow class alive, and a
     `class X extends Y` appearing inside a triple-quoted string is NOT mistaken for
@@ -41,13 +43,19 @@ from lint_rules._helpers import make_finding_for_file
 
 SPEC_GLOB_ROOT = ("src", "test", "groovy")
 
-_CLASS_RE = re.compile(r'^\s*(?P<abstract>abstract\s+)?class\s+(?P<name>\w+)\s+extends\s+(?P<parent>[\w.]+)')
-# Spock feature method: `def "text"(` or `void "text"(` (string-named), optionally preceded
-# on the same line by one or more annotations (`@Unroll def "..."`, `@PendingFeature def "..."`).
-# Helper methods use identifier names and are correctly not matched.
-_FEATURE_RE = re.compile(r'^\s*(?:@[\w.]+(?:\([^)]*\))?\s+)*(?:def|void)\s+"')
-_ANNOTATION_RE = re.compile(r'^\s*@')
-_IGNORE_RE = re.compile(r'^\s*@(?:spock\.lang\.)?Ignore\b')
+# A class declaration, matched over the whole cleaned text so it may span lines: stacked
+# annotations (on the lines above or the same line), any modifiers (`public`, `final`,
+# `abstract`, ...), optional generics, and `extends` on the same or a later line.
+_CLASS_RE = re.compile(
+    r'^[ \t]*(?P<anns>(?:@[\w.]+(?:\([^)]*\))?\s+)*)'
+    r'(?P<mods>(?:(?:public|protected|private|final|abstract|static)\s+)*)'
+    r'class\s+(?P<name>\w+)(?:\s*<[^>{]*>)?\s+extends\s+(?P<parent>[\w.]+)',
+    re.MULTILINE)
+# Spock feature method: `def "text"(` / `def 'text'(` / `void "text"(` (string-named),
+# optionally preceded on the same line by annotations (`@Unroll def "..."`). Helper methods use
+# identifier names and are correctly not matched. Applied to the class's own brace-matched body.
+_FEATURE_RE = re.compile(r'^[ \t]*(?:@[\w.]+(?:\([^)]*\))?\s+)*(?:def|void)\s+["\']', re.MULTILINE)
+_IGNORE_RE = re.compile(r'@(?:spock\.lang\.)?Ignore\b')
 _SUPPRESS = "nofail-ok"
 
 
@@ -62,7 +70,7 @@ def check_rule61_spec_empty(repo_root: Path, config: dict):
     if not spec_root.is_dir():
         return findings
 
-    from lint_rules.groovy_lite import clean_source_and_strings
+    from lint_rules.groovy_lite import clean_source_and_strings, find_matching_brace
 
     for path in sorted(spec_root.rglob("*Spec.groovy")):
         try:
@@ -71,45 +79,32 @@ def check_rule61_spec_empty(repo_root: Path, config: dict):
             continue
         raw_lines = raw_text.splitlines()
         _, cleaned_lines = clean_source_and_strings(raw_text)
+        cleaned_text = "\n".join(cleaned_lines)
         file_rel = str(path.relative_to(repo_root)).replace("\\", "/")
 
-        # Collect every class declaration in file order (classes here are flat /
-        # top-level, so class N's body runs from its decl line up to class N+1's).
-        decls = []
-        for i, cleaned in enumerate(cleaned_lines):
-            m = _CLASS_RE.match(cleaned)
-            if m:
-                decls.append((i, m))
-
-        for idx, (line_i, m) in enumerate(decls):
-            if m.group("abstract"):
+        for m in _CLASS_RE.finditer(cleaned_text):
+            if re.search(r'\babstract\b', m.group("mods")):
                 continue                      # abstract base — legitimately no features
             if not _is_spec_parent(m.group("parent")):
                 continue                      # not a Spock spec class
-            raw_decl = raw_lines[line_i] if line_i < len(raw_lines) else ""
-            if _SUPPRESS in raw_decl:          # deliberate marker/placeholder
+            line_i = cleaned_text.count("\n", 0, m.start("mods"))   # the `class` line (0-based)
+            open_pos = cleaned_text.find("{", m.end())
+            close_pos = find_matching_brace(cleaned_text, open_pos) if open_pos != -1 else -1
+            if close_pos == -1:
+                continue                      # no body to inspect (does not compile anyway)
+            brace_i = cleaned_text.count("\n", 0, open_pos)
+            # Deliberate marker/placeholder: `// nofail-ok` anywhere from the class line to its `{`.
+            if any(_SUPPRESS in raw_lines[k] for k in range(line_i, min(brace_i + 1, len(raw_lines)))):
                 continue
+            raw_decl = raw_lines[line_i] if line_i < len(raw_lines) else ""
 
-            end_i = decls[idx + 1][0] if idx + 1 < len(decls) else len(cleaned_lines)
-            body = cleaned_lines[line_i:end_i]
-            feature_count = sum(1 for ln in body if _FEATURE_RE.match(ln))
+            # Count features in THIS class's brace-matched body only, so a feature in a later
+            # (non-spec) class or after the closing brace never keeps a hollow spec alive.
+            feature_count = len(_FEATURE_RE.findall(cleaned_text[open_pos + 1:close_pos]))
 
-            # Class-level @Ignore: an @Ignore among the annotations stacked directly
-            # above this class decl (method-level @Ignore is legitimate and out of scope).
-            class_ignored = False
-            j = line_i - 1
-            while j >= 0:
-                above = cleaned_lines[j]
-                if not above.strip():
-                    j -= 1
-                    continue
-                if _ANNOTATION_RE.match(above):
-                    if _IGNORE_RE.match(above):
-                        class_ignored = True
-                        break
-                    j -= 1
-                    continue
-                break
+            # Class-level @Ignore: among the annotations stacked on or directly above the class
+            # declaration (method-level @Ignore is legitimate and out of scope).
+            class_ignored = bool(_IGNORE_RE.search(m.group("anns")))
 
             if class_ignored:
                 findings.append(make_finding_for_file(

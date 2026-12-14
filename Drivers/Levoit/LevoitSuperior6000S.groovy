@@ -33,6 +33,11 @@
  *                      dryingState 2 now maps to "paused" (it is PAUSE per the VeSync app and pyvesync
  *                      const.py, not "complete"); "Wick drying cycle complete" logs only on 1 -> 0.
  *                      setDryingMode's label now says it sets Dry Mode: Power Off.
+ *    2026-12-14: v2.11 stopDrying is sent only while a cycle runs (with none running the stop
+ *                      turns the unit off) and reports switch off + dryingMode paused on success;
+ *                      off() and setMode report a running cycle paused (live-verified). A refused
+ *                      start/stop logs VeSync's code and message. setDisplay in sleep returns
+ *                      false; a 0 temperature reading is skipped.
  *    2026-05-03: v2.5  BREAKING — attribute renames for cross-line consistency:
  *                       display → displayOn, autoStopConfig → autoStopEnabled,
  *                       autoStopActive → autoStopReached. Existing dashboards/RM
@@ -135,6 +140,12 @@ metadata {
 // Power on/off provided by #include level99.LevoitHumidifier; payload supplied via this hook.
 // V2-family switch payload: {powerSwitch: 0|1, switchIdx: 0}
 Map powerPayload(boolean on){ [powerSwitch: on ? 1 : 0, switchIdx: 0] }
+// LevoitHumidifier hook: state keys kept across Save Preferences (updated() clears the rest).
+List preservedStateKeys(){ [] }
+// LevoitHumidifier hook after a successful power write. A power-off pauses a running drying cycle
+// (the unit reports dryingState 2, remain frozen; live-verified), so report it paused now rather
+// than at the next poll. A power-on during a cycle changes nothing (drying continues).
+void afterPowerWrite(boolean on){ if (!on) markDryingPausedIfActive() }
 
 // toggle: provided by #include level99.LevoitHumidifier (state.lastSwitchSet preferred pattern)
 
@@ -168,6 +179,8 @@ def setMode(mode){
         state.mode = m
         device.sendEvent(name:"mode", value: m)
         logInfo "Mode: ${m}"
+        // A mode write pauses a running drying cycle; the unit stays on (live-verified).
+        markDryingPausedIfActive()
         return true
     } else {
         clearDuplicateWrite("mode")   // B1: failed write must not suppress an immediate retry
@@ -268,14 +281,16 @@ def setTargetHumidity(percent){
 // V2-line shared bodies via lib; delegators preserve method-presence semantics.
 // BP24: NO-ON — configures a device preference; powering on is not implied.
 // BUG #212: Sup6000S V2 firmware rejects setDisplay during sleep mode (inner code -1).
-// Skip with an INFO explanation rather than logging a false-positive ERROR.
+// Skip with an INFO explanation rather than logging a false-positive ERROR. Returns false: the
+// display was not changed.
 def setDisplay(onOff) {
     if (!requireNonEmptyEnum(onOff, "setDisplay")) return false
     if (device.currentValue("mode") == "sleep") {
         logInfo "Skipping setDisplay during sleep mode (Sup6000S firmware rejects preference writes in sleep mode; change mode first)"
-        return true
+        return false
     }
-    doSetDisplayScreenSwitch(onOff)
+    // true when the display already matches or the write succeeded; false on a refused write.
+    return doSetDisplayScreenSwitch(onOff)
 }
 // BP24: NO-ON — configures a device preference; powering on is not implied.
 def setAutoStop(onOff) { doSetAutoStopSwitch(onOff) }
@@ -344,29 +359,85 @@ def startDrying(cycle = null){
     }
     String label = DRYING_CYCLES.find { it.value == level }?.key
     def resp = hubBypass("setDryingMode", [dryingLevel: level], "startDrying(${level})")
+    // httpOk checks VeSync's inner result code too: the unit can refuse a start with HTTP 200,
+    // top-level code 0 and "request success", carrying the refusal only in result.code
+    // (seen live: 11017000, which pyvesync's utils/errors.py names BYPASS_NOT_SUPPORTED).
     if (httpOk(resp)) {
         // A blank call before the next poll reuses the cycle just started.
         state.dryingLevel = level
+        // Until a poll reports the cycle running (or DRYING_START_PENDING_MS pass), the accepted
+        // start counts as a running cycle, so a stopDrying right after it is sent, not skipped.
+        state.dryingStartPendingAt = now()
         logInfo "Wick drying start requested: ${label}"
         return true
     }
-    reportWriteFailure("Start drying write failed: ${label}", resp, [method:"startDrying"])
+    reportWriteFailure("Start drying write failed: ${label}${vesyncRefusalDetail(resp)}", resp, [method:"startDrying"])
     return false
 }
 
 // BP24: NO-ON — stopping a cycle never powers the unit on; it always ends OFF (even if it was
 // humidifying before the cycle started).
-// No C3 idempotency gate: an action, not an on/off preference; a drifted cached dryingMode must
-// not be able to block a stop.
+// Sent ONLY while a cycle is running (the last poll reported dryingState 1, or a start was
+// accepted within DRYING_START_PENDING_MS). With no cycle running the same stop is accepted and turns the unit OFF while leaving
+// the drying state as it was (live-verified), so it is not sent: the requested end state, "not
+// drying", already holds. This gate reads the driver's drying state, not the dryingMode attribute.
 def stopDrying(){
     logDebug "stopDrying()"
+    if (!dryingCycleActive()) {
+        logInfo "Stop drying: the drying cycle is not running (paused or done); nothing sent (a stop sent now would turn the humidifier off)"
+        return true
+    }
     def resp = hubBypass("setDryingMode", [dryingLevel: 0, exitDryState: 1], "stopDrying")
     if (httpOk(resp)) {
+        // The unit ends off and the cycle is paused (live-verified), so report both now, as off()
+        // does for the switch: switch, toggle's lastSwitchSet, and no open power-on window.
+        // Otherwise a following setMistLevel / toggle would read "on" and skip powering it back on.
+        clearPowerOnWindow()
+        emitSwitchState(false)
+        markDryingPausedIfActive()
         logInfo "Wick drying stop requested (the cycle pauses and the humidifier ends off)"
         return true
     }
-    reportWriteFailure("Stop drying write failed", resp, [method:"stopDrying"])
+    reportWriteFailure("Stop drying write failed${vesyncRefusalDetail(resp)}", resp, [method:"stopDrying"])
     return false
+}
+
+// How long an accepted start counts as a running cycle without a poll reporting dryingState 1.
+// Matches the 180 s window the OasisMist 450S allows the cloud to catch up after a write: a poll
+// soon after the start can still report the old state, and a firmware that never reports
+// dryingState must not leave the start pending forever.
+@groovy.transform.Field static final Long DRYING_START_PENDING_MS = 180_000L
+
+// A drying cycle is running: the last reported dryingState was 1, or a start was accepted less
+// than DRYING_START_PENDING_MS ago and no poll has reported the cycle running since.
+private boolean dryingCycleActive(){
+    if (state.lastDryingMode == "active") return true
+    Long startedAt = state.dryingStartPendingAt as Long
+    return startedAt != null && (now() - startedAt) < DRYING_START_PENDING_MS
+}
+
+// Report a running cycle as paused (dryingState 2), as a power-off, a mode write and a stop all do.
+private void markDryingPausedIfActive(){
+    if (!dryingCycleActive()) return
+    state.remove("dryingStartPendingAt")
+    state.lastDryingMode = "paused"
+    device.sendEvent(name:"dryingMode", value: "paused")
+    logInfo "Wick drying paused"
+}
+
+// VeSync's own refusal for a failure line: the result code and message exactly as VeSync sent
+// them (the top-level ones when the request itself was refused), e.g.
+// " (VeSync result code 11017000, msg: request success)". Empty when there is no VeSync reply
+// (an HTTP failure or a non-JSON body, which httpOk already logged).
+private String vesyncRefusalDetail(resp){
+    Map v = bypassVerdict(resp)
+    if (!(v.kind in ["inner", "outer"])) return ""
+    def body = resp.data
+    def code = (v.kind == "inner") ? v.inner : v.outer
+    def msg = (v.kind == "inner" && body.result instanceof Map && body.result.msg != null) ? body.result.msg : body.msg
+    String where = (v.kind == "inner") ? "result code" : "top-level code"
+    String m = (msg != null) ? ", msg: ${(msg as String).take(200)}" : ""
+    return " (VeSync ${where} ${code}${m})"
 }
 
 // refresh, update (0/1/2-arg): provided by #include level99.LevoitHumidifier
@@ -395,8 +466,9 @@ def applyStatus(status){
     if (r.targetHumidity != null) device.sendEvent(name:"targetHumidity", value: r.targetHumidity as Integer)
 
     // Temperature: API gives F × 10 (e.g. 683 → 68.3°F). emitTemperature (LevoitChildBase)
-    // rounds to 1 decimal and converts to the hub's configured scale.
-    if (r.temperature != null) emitTemperature(r.temperature as Integer)
+    // rounds to 1 decimal and converts to the hub's configured scale. A 0 reading is an
+    // uninitialized sensor (as on the sibling drivers) and is skipped like a missing one.
+    if (r.temperature != null && (r.temperature as Integer) != 0) emitTemperature(r.temperature as Integer)
 
     // Mode — reverse-map autoPro -> auto for user-friendly reporting
     String workMode = (r.workMode ?: "manual") as String
@@ -479,6 +551,9 @@ def applyStatus(status){
                 if (prevDrying == "active" && (dryingStr == "idle" || dryingStr == "off")) logInfo "Wick drying cycle complete"
             }
             state.lastDryingMode = dryingStr
+            // A reported running cycle ends the pending start; any other state leaves it to expire,
+            // since a poll right after the start can still report the old state.
+            if (dState == 1) state.remove("dryingStartPendingAt")
             device.sendEvent(name:"dryingMode",       value: dryingStr)
             device.sendEvent(name:"dryingTimeRemain", value: dRemain ?: 0)
         }

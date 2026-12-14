@@ -137,7 +137,8 @@ metadata {
         command "setDisplay",            [[name:"On/Off*",    type:"ENUM",   constraints:["on","off"]]]
         command "setChildLock",          [[name:"On/Off*",    type:"ENUM",   constraints:["on","off"]]]
         command "setAutoStop",           [[name:"On/Off*",    type:"ENUM",   constraints:["on","off"]]]
-        command "setDryingMode",         [[name:"On/Off*",    type:"ENUM",   constraints:["on","off"]]]
+        command "setDryingMode",         [[name:"Dry Mode: Power Off*", type:"ENUM", constraints:["on","off"],
+                                           description:"Automatic drying after power-off: the fan runs without mist to dry the humidifier."]]
         command "setNightlight",         [[name:"On/Off*",    type:"ENUM",   constraints:["on","off"]],
                                           [name:"Brightness", type:"NUMBER", description:"0-100"],
                                           [name:"ColorTemp",  type:"NUMBER", description:"2000-3500 K (warm-cool)"]]
@@ -162,6 +163,11 @@ metadata {
 // Power on/off provided by #include level99.LevoitHumidifier; payload supplied via this hook.
 // VeSyncSproutHumid toggle_switch: {powerSwitch: int, switchIdx: 0}
 Map powerPayload(boolean on){ [powerSwitch: on ? 1 : 0, switchIdx: 0] }
+// LevoitHumidifier hook: state keys kept across Save Preferences (updated() clears the rest).
+// nightlightLastBrightness is the level a plain nightlight "on" returns to.
+List preservedStateKeys(){ ["nightlightLastBrightness"] }
+// LevoitHumidifier hook after a successful power write: nothing else changes with power here.
+void afterPowerWrite(boolean on){ }
 
 // toggle: provided by #include level99.LevoitHumidifier
 
@@ -271,7 +277,8 @@ def setAutoStop(onOff) { doSetAutoStopSwitch(onOff) }
 
 // ---------- Drying mode ----------
 // VeSyncSproutHumid toggle_drying_mode: {autoDryingSwitch: int}
-// Drying mode runs the fan without mist after humidification to dry out the internals.
+// Drying mode runs the fan without mist after humidification to dry out the internals. It is the
+// app's "Dry Mode: Power Off" option, the same autoDryingSwitch the Superior 6000S writes.
 // The dryingEnabled attribute reflects the user-controlled preference flag (autoDryingSwitch),
 // not hardware runtime state, so a C3 idempotency gate is valid here.
 // BP24: NO-ON — configures a device preference; powering on is not implied.
@@ -288,7 +295,7 @@ def setDryingMode(onOff){
     def resp = hubBypass("setDryingMode", [autoDryingSwitch: sw], "setDryingMode(${canon})")
     if (httpOk(resp)) {
         device.sendEvent(name:"dryingEnabled", value: canon)
-        logInfo "Drying mode: ${canon}"
+        logInfo "Dry Mode: Power Off set: ${canon}"
     } else {
         reportWriteFailure("Drying mode write failed", resp, [method:"setDryingMode"])
     }
@@ -320,8 +327,12 @@ def setNightlight(onOff, brightness = null, colorTemp = null){
     // BP25: normalize + canonicalize truthy variants ("true"/"1"/"yes") before all comparisons.
     String v = (onOff as String).trim().toLowerCase()
     String nl = canonOnOff(v)
-    Integer br   = (brightness  != null) ? Math.max(0, Math.min(100, safeIntArg(brightness, 0)))       : null   // BP26
-    Integer ct   = (colorTemp   != null) ? Math.max(2000, Math.min(3500, safeIntArg(colorTemp, 3500))) : null   // BP26
+    // BP18: a blank Rule Machine slot ("" or whitespace) means "not given", like null. Otherwise
+    // a blank brightness would coerce to 0, take the "on" 50 floor and overwrite the remembered level.
+    def brArg = isBlankArg(brightness) ? null : brightness
+    def ctArg = isBlankArg(colorTemp)  ? null : colorTemp
+    Integer br   = (brArg != null) ? Math.max(0, Math.min(100, safeIntArg(brArg, 0)))       : null   // BP26
+    Integer ct   = (ctArg != null) ? Math.max(2000, Math.min(3500, safeIntArg(ctArg, 3500))) : null   // BP26
     Integer remembered = rememberedNightlightBrightness()
     if (nl == "off") {
         // off: keep the brightness; an explicit positive value is sent and remembered.
@@ -349,14 +360,19 @@ def setNightlight(onOff, brightness = null, colorTemp = null){
 
 // Last known positive nightlight brightness, or 100 when none is known (0 counts as unknown).
 // state.nightlightLastBrightness is written only by a successful setNightlight or by a poll
-// reporting the light on, so a poll of an off light cannot change it; LevoitHumidifierLib's
-// updated() keeps it across Save Preferences. The attribute fallback covers devices upgraded
+// reporting the light on, so a poll of an off light cannot change it; updated() keeps it across
+// Save Preferences (preservedStateKeys). The attribute fallback covers devices upgraded
 // from a version that did not keep the state.
 private Integer rememberedNightlightBrightness() {
     Integer last = safeIntArg(state.nightlightLastBrightness, 0)
     if (last > 0) return Math.min(100, last)
     Integer attr = safeIntArg(device.currentValue("nightlightBrightness"), 0)
     return (attr > 0) ? Math.min(100, attr) : 100
+}
+
+// True for a blank optional argument: "" or whitespace only (a blank Rule Machine slot).
+private boolean isBlankArg(arg) {
+    return arg != null && (arg as String).trim().isEmpty()
 }
 
 // refresh, update (0/1/2-arg): provided by #include level99.LevoitHumidifier

@@ -120,9 +120,11 @@ DRIVER_DIR_FRAGMENT = "Drivers/Levoit/"
 # Captures the first parameter only.
 # Matches both single-param (setDisplay(onOff)) and multi-param with defaults
 # (setNightlight(onOff, brightness = null, colorTemp = null)).
-# Group 1: method_name, Group 2: first_param_name
+# Group 1: method_name, Group 2: first_param_name. The first parameter may carry a type
+# (`setDisplay(String onOff)`): a String-typed on/off input is still free text ("ON", "true").
+_FIRST_PARAM = r'\(\s*(?:[A-Z][\w.]*(?:<[^>]*>)?(?:\[\])?\s+)?(\w+)\s*(?:[,=)])'
 SET_METHOD_RE = re.compile(
-    r'^\s*def\s+(set\w+)\s*\(\s*(\w+)\s*(?:[,=)])',
+    r'^\s*def\s+(set\w+)\s*' + _FIRST_PARAM,
     re.MULTILINE,
 )
 
@@ -133,7 +135,7 @@ SET_METHOD_RE = re.compile(
 # strict-enum doSet* helpers (fan-line intentional behavioral divergence).
 # Group 1: method_name, Group 2: first_param_name
 SET_OR_DOSET_METHOD_RE = re.compile(
-    r'^\s*def\s+((?:doSet|set)[A-Z]\w*)\s*\(\s*(\w+)\s*(?:[,=)])',
+    r'^\s*def\s+((?:doSet|set)[A-Z]\w*)\s*' + _FIRST_PARAM,
     re.MULTILINE,
 )
 
@@ -429,4 +431,126 @@ def check_rule33b_raw_normalized_sendevent(
     return findings
 
 
-ALL_RULES = [check_rule33_case_sensitivity, check_rule33b_raw_normalized_sendevent]
+# RULE33c: a local assigned from a `.toLowerCase()` expression, then compared against "on"/"off".
+# `(?<![=!<>])=(?!=)` is a plain assignment, never the `==` of a comparison.
+# The left side is a plain local (`(?<![\w.$])`: never `state.mode`); the right side may continue
+# onto lines that start with `.` (a `(x as String)\n    .trim()\n    .toLowerCase()` chain).
+_LOWERCASED_ASSIGN_RE = re.compile(
+    r'(?<![\w.$])(?:(?:String|def)\s+)?([A-Za-z_]\w*)\s*(?<![=!<>])=(?!=)\s*'
+    r'((?:[^\n;]|\n[ \t]*(?=\.))*?\.toLowerCase\s*\(\s*\)[^\n;]*)')
+
+
+def _reassign_re(var):
+    """Any later plain assignment to ``var`` (it ends the lowercased value's lifetime)."""
+    return re.compile(r'\b' + re.escape(var) + r'\s*(?<![=!<>])=(?!=)\s*([^\n;]*)')
+
+
+# Speed / mode setters take a multi-state enum (FanControl speeds, purifier modes) in which "off"
+# and "on" are two of the values, not a boolean: setSpeed("false") is not a request to turn off,
+# so truthy canonicalisation does not apply and a literal `s == "off"` is correct there. A
+# set*Mode whose parameter is an on/off switch (setDryingMode(onOff), setPetMode(onOff)) is a
+# boolean setter, not an enum one, and stays checked.
+_ENUM_SETTER_NAME_RE = re.compile(r'^(?:doSet|set)(?:\w*Speed|\w*Mode)$')
+_ONOFF_PARAM_RE = re.compile(r'(?i)^(?:on_?off|enabled?|sw|switch\w*)$')
+
+
+def _is_enum_setter(method_name, param_name):
+    return bool(_ENUM_SETTER_NAME_RE.match(method_name)) and not _ONOFF_PARAM_RE.match(param_name)
+
+
+def _onoff_compare_re(var):
+    v = re.escape(var)
+    return re.compile(r'\b' + v + r'\s*[!=]=\s*["\'](?:on|off)["\']'
+                      r'|["\'](?:on|off)["\']\s*[!=]=\s*' + v + r'\b')
+
+
+def _enum_gate_re(var):
+    # `!(v in [...])` (a rejecting membership gate) bounds v to the listed values, so a
+    # later `v == "off"` compares a member of a closed enum (on/off strict gate, or a
+    # multi-state enum like off/dim/bright) rather than raw truthy input.
+    return re.compile(r'!\s*\(\s*' + re.escape(var) + r'\s+in\s*\[[^\]]*\]\s*\)')
+
+
+def check_rule33c_lowercased_onoff_compare(
+    path, raw_lines, cleaned_lines, raw_text, config, rel_base
+):
+    """
+    RULE33c (BP25): FAIL a set*/doSet* method that lowercases its on/off input into a local and
+    then compares that local against "on"/"off" directly instead of passing it through
+    canonOnOff() (or the truthy-canon ternary). Lowercasing fixes case only: "true"/"1"/"yes"/
+    "enable" still miss a literal `== "on"`, and a literal `== "off"` misses "false"/"0"/"no",
+    so the branch inverts. The shipped instance was OasisMist 1000S setNightlight's brightness
+    path: `String nl = (onOff as String).trim().toLowerCase()` ... `if (nl == "off") br = 0`, so
+    setNightlight("false", 50) turned the nightlight ON.
+
+    Exempt: a local bounded by a rejecting membership gate (`if (!(v in [...])) return`) before
+    the comparison, i.e. a strict on/off gate or a multi-state enum; a compare after the local is
+    reassigned (e.g. `v = canonOnOff(v)`); speed / mode enum setters (`set*Speed`, `set*Mode`
+    whose first parameter is not an on/off switch such as `onOff`: their input is a multi-state
+    enum with "on"/"off" among its values, while setDryingMode(onOff) / setPetMode(onOff) are
+    boolean and stay checked); and exempted (file, method) pairs from
+    bp25_case_sensitivity_exemptions.
+    """
+    findings = []
+    if path.suffix != '.groovy':
+        return findings
+    if DRIVER_DIR_FRAGMENT not in str(path).replace('\\', '/'):
+        return findings
+    from lint_rules._helpers import repo_relative
+    file_rel = repo_relative(path, rel_base)
+    exemption_set = _build_exemption_set(config)
+
+    from lint_rules.groovy_lite import strip_block_comments, strip_line_comments
+    # Comments stripped (strings intact: the "on"/"off" literals are what we match).
+    code = "\n".join(strip_line_comments(strip_block_comments(raw_text).splitlines()))
+
+    for m in SET_OR_DOSET_METHOD_RE.finditer(code):
+        method_name = m.group(1)
+        if (file_rel, method_name) in exemption_set:
+            continue
+        if _is_enum_setter(method_name, m.group(2)):
+            continue
+        brace_start = code.find('{', m.end() - 1)
+        if brace_start == -1:
+            continue
+        close_pos = find_matching_brace(code, brace_start)
+        if close_pos == -1:
+            continue
+        body = code[brace_start:close_pos + 1]
+        reported = set()
+        for am in _LOWERCASED_ASSIGN_RE.finditer(body):
+            var, rhs = am.group(1), am.group(2)
+            if 'canonOnOff' in rhs or _TRUTHY_TERNARY_RE.search(rhs) or var in reported:
+                continue
+            # The lowercased value lives until the next assignment to the local; a reassignment
+            # through canonOnOff / the truthy-canon ternary makes later compares canonical.
+            limit = len(body)
+            ra = _reassign_re(var).search(body, am.end())
+            if ra:
+                limit = ra.start()
+            for cm in _onoff_compare_re(var).finditer(body, am.end(), limit):
+                if _enum_gate_re(var).search(body[:cm.start()]):
+                    break
+                reported.add(var)
+                lineno = line_of(code, brace_start + cm.start())
+                findings.append(make_finding(
+                    severity='FAIL',
+                    rule_id='RULE33c_lowercased_onoff_compare',
+                    title=(f'BP25: {method_name}() compares lowercased `{var}` against '
+                           f'"on"/"off" instead of canonOnOff({var})'),
+                    file_rel=file_rel,
+                    lineno=lineno,
+                    raw_lines=raw_lines,
+                    why=('toLowerCase() fixes case only. Truthy and falsy variants ("true", "1", '
+                         '"yes", "false", "0", "no") still miss a literal "on"/"off" comparison, '
+                         'so the branch takes the opposite side and can send the inverted value.'),
+                    fix=(f'Compare `canonOnOff({var}) == "on"` (or derive `canon` with the '
+                         f'truthy-canon ternary and compare that), or reject anything outside '
+                         f'["on","off"] first with `if (!({var} in ["on","off"])) return`.'),
+                ))
+                break
+    return findings
+
+
+ALL_RULES = [check_rule33_case_sensitivity, check_rule33b_raw_normalized_sendevent,
+             check_rule33c_lowercased_onoff_compare]

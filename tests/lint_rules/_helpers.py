@@ -78,8 +78,31 @@ def make_finding_for_path(severity, rule_id, title, path, rel_base, lineno, line
         The file's raw source lines (same as ``make_finding``'s ``raw_lines``).
     All other parameters: identical to ``make_finding``.
     """
-    file_rel = str(path.relative_to(rel_base)).replace('\\', '/')
+    file_rel = repo_relative(path, rel_base)
     return make_finding(severity, rule_id, title, file_rel, lineno, lines, why, fix)
+
+
+def repo_relative(path, repo_root) -> str:
+    """
+    ``path`` relative to ``repo_root`` as a forward-slash string, robust to the two
+    being spelled differently.
+
+    On Windows a mapped drive (``Z:\\...``) and its UNC target (``\\\\server\\share\\...``)
+    name the same directory, and ``Path.resolve()`` returns the UNC spelling, so a
+    resolved file path is not "under" an unresolved root and ``relative_to`` raises
+    ``ValueError``. Try the paths as given, then both resolved; if they still do not
+    nest (the file really lies outside the repo), return the path itself in posix form
+    rather than crashing the lint run.
+    """
+    path, repo_root = Path(path), Path(repo_root)
+    try:
+        return path.relative_to(repo_root).as_posix()
+    except ValueError:
+        pass
+    try:
+        return path.resolve().relative_to(repo_root.resolve()).as_posix()
+    except (ValueError, OSError):
+        return path.as_posix()
 
 
 def make_finding_for_file(severity, rule_id, title, file_str, lineno, context, why, fix):

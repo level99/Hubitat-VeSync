@@ -1,0 +1,47 @@
+# API fixtures for the OasisMist 450S EU variant (LUH-O451S-WEU): its RGB nightlight writes.
+# Source: https://github.com/webdjoe/pyvesync
+# Tag: 3.5.1 (commit 6ce2ae4 -- 2026-11-08)
+#
+# Only the RGB nightlight is recorded here. Every other command of the EU variant has the same
+# payload as the US model in LUH-O451S-WUS.yaml (same driver, same VeSyncHumid200300S class).
+#
+# set_rgb_nightlight: method and the 8 data keys {action, brightness, red, green, blue, colorMode,
+#   speed, colorSliderLocation} from src/tests/api/vesynchumidifier/LUH-O451S-WEU.yaml (pyvesync
+#   set_rgb_nightlight; PyvesyncCoverageSpec compares them). The VALUES are what the driver sends
+#   for setColor([hue: 3, saturation: 100, level: 100]); DriverFixtureConformanceSpec compares
+#   them exactly. pyvesync's own sample (red 252, green 50) is an RGB input that a Hubitat hue and
+#   full saturation cannot produce: at brightness 100 the strongest channel is always 255.
+# turn_off_rgb_nightlight: driver-only (not in pyvesync's YAML). The same 8 keys with action
+#   "off": the stored color (hue 10.8 degrees, saturation 100) dimmed to the stored brightness 40,
+#   with the slider computed from that color and speed 0 (none stored). Compared exactly too.
+#
+# REQUEST payloads -- as sent to /cloud/v2/deviceManaged/bypassV2
+
+requests:
+  set_rgb_nightlight:
+    payload:
+      data:
+        action: 'on'
+        blue: 0
+        brightness: 100
+        colorMode: color
+        colorSliderLocation: 0
+        green: 46
+        red: 255
+        speed: 0
+      method: setLightStatus
+      source: APP
+
+  turn_off_rgb_nightlight:
+    payload:
+      data:
+        action: 'off'
+        blue: 0
+        brightness: 40
+        colorMode: color
+        colorSliderLocation: 0
+        green: 18
+        red: 102
+        speed: 0
+      method: setLightStatus
+      source: APP

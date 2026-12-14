@@ -1258,4 +1258,166 @@ class LevoitChildBaseLibSpec extends HubitatSpec {
         noExceptionThrown()
         result == "notanumber"
     }
+
+    // -------------------------------------------------------------------------
+    // stormDuplicate (BP30 Layer 3 gate)
+    // -------------------------------------------------------------------------
+
+    def "stormDuplicate: the first write proceeds and records; an identical one within the window is skipped with a DEBUG line"() {
+        given:
+        settings.debugOutput = true
+
+        expect:
+        driver.stormDuplicate("mode", "auto", "setMode") == false
+        driver.stormDuplicate("mode", "auto", "setMode") == true
+        testLog.debugs.any { it.contains("setMode: identical mode write within dedup window") }
+    }
+
+    def "stormDuplicate: a different value is not a duplicate"() {
+        expect:
+        driver.stormDuplicate("mode", "auto", "setMode") == false
+        driver.stormDuplicate("mode", "sleep", "setMode") == false
+    }
+
+    def "stormDuplicate: never suppresses during a power-on (#flag) and does not record then"() {
+        given:
+        driver.isDuplicateWrite("mode", "auto")   // an identical write is recorded
+        state[flag] = true
+
+        expect: "the establishment write proceeds"
+        driver.stormDuplicate("mode", "auto", "setMode") == false
+
+        where:
+        flag << ["turningOn", "powerOnPending"]
+    }
+
+    // -------------------------------------------------------------------------
+    // powerOnWindowActive (BP30 Layer 2)
+    // -------------------------------------------------------------------------
+
+    def "powerOnWindowActive: #desc -> #expected"() {
+        given:
+        if (pending) state.powerOnPending = true else state.remove("powerOnPending")
+        if (openedAgoMs != null) state.powerOnWindowAt = driver.now() - openedAgoMs else state.remove("powerOnWindowAt")
+
+        expect:
+        driver.powerOnWindowActive() == expected
+
+        where:
+        desc                             | pending | openedAgoMs | expected
+        "no pending flag"                | false   | 0L          | false
+        "pending, opened just now"       | true    | 0L          | true
+        "pending, opened 3999 ms ago"    | true    | 3999L       | true
+        "pending, opened 4000 ms ago"    | true    | 4000L       | false
+        "pending, no open time recorded" | true    | null        | false
+    }
+
+    // -------------------------------------------------------------------------
+    // hubScaleTemp / tempTileString (shared temperature conversion)
+    // -------------------------------------------------------------------------
+
+    def "hubScaleTemp(#raw) on a #scale hub == #expected"() {
+        given:
+        driver.metaClass.getLocation = { -> [temperatureScale: scale] as Object }
+
+        expect:
+        driver.hubScaleTemp(raw) == expected
+
+        where:
+        raw | scale | expected
+        683 | "F"   | [value: 68.3d, unit: "°F"]
+        750 | "F"   | [value: 75.0d, unit: "°F"]
+        683 | "C"   | [value: 20.2d, unit: "°C"]
+        320 | "C"   | [value: 0.0d,  unit: "°C"]
+    }
+
+    def "tempTileString(#raw) on a #scale hub == '#expected' and matches the emitted temperature"() {
+        given:
+        driver.metaClass.getLocation = { -> [temperatureScale: scale] as Object }
+
+        when:
+        String tile = driver.tempTileString(raw)
+        driver.emitTemperature(raw)
+
+        then:
+        tile == expected
+        tile == "${lastEventValue("temperature")}${testDevice.lastEvent("temperature").unit}"
+
+        where:
+        raw | scale | expected
+        683 | "F"   | "68.3°F"
+        683 | "C"   | "20.2°C"
+    }
+
+    // -------------------------------------------------------------------------
+    // bypassVerdict: the one reply classifier httpOk and the retry/probe sites share
+    // -------------------------------------------------------------------------
+
+    def "bypassVerdict(#label) -> kind '#kind'"() {
+        expect:
+        Map v = driver.bypassVerdict(resp)
+        v.kind == kind
+        v.outer == outer
+        v.inner == inner
+
+        where:
+        label                       | resp                                                          | kind    | outer     | inner
+        "null reply"                | null                                                          | "none"  | null      | null
+        "HTTP 500"                  | [status: 500, data: null]                                     | "http"  | null      | null
+        "HTML body"                 | [status: 200, data: "<html/>"]                                | "body"  | null      | null
+        "outer refusal, no result"  | [status: 200, data: [code: -11000000, result: null]]          | "outer" | -11000000 | null
+        "outer refusal, inner 0"    | [status: 200, data: [code: -11000000, result: [code: 0]]]     | "outer" | -11000000 | 0
+        "inner refusal"             | [status: 200, data: [code: 0, result: [code: 11017000]]]      | "inner" | 0         | 11017000
+        "success"                   | [status: 200, data: [code: 0, result: [code: 0]]]             | "ok"    | 0         | 0
+        "no codes"                  | [status: 200, data: [result: [:]]]                            | "ok"    | null      | null
+        "non-Map result"            | [status: 200, data: [code: 0, result: "text"]]                | "ok"    | 0         | null
+    }
+
+    def "bypassVerdict never logs"() {
+        when:
+        driver.bypassVerdict([status: 500, data: null])
+        driver.bypassVerdict([status: 200, data: [code: -1, result: null]])
+
+        then:
+        testLog.errors.isEmpty()
+        testLog.debugs.isEmpty()
+        testLog.warns.isEmpty()
+    }
+
+    // -------------------------------------------------------------------------
+    // clearDuplicateWriteUnless / clearStatePreserving
+    // -------------------------------------------------------------------------
+
+    def "clearDuplicateWriteUnless clears a slot holding another value and keeps a matching one"() {
+        given:
+        driver.isDuplicateWrite("speed", "high")
+
+        when:
+        driver.clearDuplicateWriteUnless("speed", keep)
+
+        then:
+        driver.isDuplicateWrite("speed", "high") == stillDuplicate
+
+        where:
+        keep   | stillDuplicate
+        "high" | true
+        "auto" | false
+        null   | false
+    }
+
+    def "clearStatePreserving keeps only the listed keys that hold a value"() {
+        given:
+        state.timerId = 7
+        state.other = "x"
+        state.emptyKept = null
+
+        when:
+        driver.clearStatePreserving(["timerId", "emptyKept", "absent"])
+
+        then:
+        state.timerId == 7
+        state.other == null
+        !state.containsKey("emptyKept")
+        !state.containsKey("absent")
+    }
 }

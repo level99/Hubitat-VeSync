@@ -1780,4 +1780,158 @@ class LevoitEverestAirSpec extends HubitatSpec {
         then: "setMode succeeded -> speed emitted"
         lastEventValue("speed") == "sleep"
     }
+
+    // -------------------------------------------------------------------------
+    // BP30 Layer 3: the "mode" and "fanSpeed" dedup slots stay consistent. A fan-speed write also
+    // sets manual mode, so within the 2 s window low -> auto -> low (and auto -> low -> auto) must
+    // send all three writes; the last command used to be dropped as a duplicate of the first.
+    // -------------------------------------------------------------------------
+
+    private List<String> v2AirWrites() {
+        testParent.allRequests.findAll { it.method in ["setLevel", "setPurifierMode"] }.collect {
+            it.method == "setLevel" ? "speed:${it.data.manualSpeedLevel}" : "mode:${it.data.workMode}"
+        }
+    }
+
+    def "setSpeed('low') -> setMode('auto') -> setSpeed('low') sends all three writes and ends manual"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        testParent.allRequests.clear()
+
+        when:
+        driver.setSpeed("low")
+        driver.setMode("auto")
+        driver.setSpeed("low")
+
+        then:
+        v2AirWrites() == ["speed:1", "mode:auto", "speed:1"]
+        lastEventValue("mode") == "manual"
+    }
+
+    def "setMode('auto') -> setSpeed('low') -> setMode('auto') sends all three writes and ends auto"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        testParent.allRequests.clear()
+
+        when:
+        driver.setMode("auto")
+        driver.setSpeed("low")
+        driver.setMode("auto")
+
+        then:
+        v2AirWrites() == ["mode:auto", "speed:1", "mode:auto"]
+        lastEventValue("mode") == "auto"
+    }
+
+    def "identical writes inside the window still coalesce (mode and fan speed)"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        testParent.allRequests.clear()
+
+        when:
+        driver.setMode("auto"); driver.setMode("auto")
+        driver.setSpeed("low"); driver.setSpeed("low")
+
+        then:
+        v2AirWrites() == ["mode:auto", "speed:1"]
+    }
+
+    // A storm duplicate counts as success for setSpeed's sleep/auto emit (the identical write
+    // succeeded within the window; a failed one clears the slot), as Core setSpeed does.
+    def "setMode('#m') then setSpeed('#m') emits speed '#m' although the mode write is a storm duplicate"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        driver.setMode(m)
+        testParent.allRequests.clear()
+        int speedEventsBefore = testDevice.allEvents("speed").size()
+
+        when:
+        driver.setSpeed(m)
+
+        then: "no second mode write, but the speed is reported"
+        !testParent.allRequests.any { it.method == "setPurifierMode" }
+        testDevice.allEvents("speed").size() == speedEventsBefore + 1
+        lastEventValue("speed") == m
+
+        where:
+        m << ["sleep", "auto"]
+    }
+
+    def "setMode returns true for a storm duplicate and false for a refused write"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+
+        when:
+        def first = driver.setMode("sleep")
+        def dup = driver.setMode("sleep")
+        testParent.cannedResponse = TestParent.innerErrorResponse()
+        def refused = driver.setMode("auto")
+
+        then:
+        first == true
+        dup == true
+        refused == false
+    }
+
+    def "setSpeed('on') during an open power-on window still reports the speed"() {
+        given: "a power-on just succeeded (window open); the switch attribute still reads off"
+        testDevice.events.add([name: "switch", value: "off"])
+        state.lastFanSpeed = 2
+        state.powerOnPending = true
+        state.powerOnWindowAt = driver.now() - 1000L   // opened 1 s ago: inside the 4 s window
+        testParent.allRequests.clear()
+
+        when:
+        driver.setSpeed("on")
+
+        then: "no second power write, and the speed is reported"
+        !testParent.allRequests.any { it.method == "setSwitch" }
+        lastEventValue("speed") == "medium"
+    }
+
+    def "a repeated setMode('manual') within the window returns true without a second write"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        state.lastFanSpeed = 2
+        testParent.allRequests.clear()
+
+        when:
+        def first = driver.setMode("manual")
+        def dup = driver.setMode("manual")
+
+        then:
+        first == true
+        dup == true
+        v2AirWrites() == ["speed:2"]
+    }
+
+    def "setSpeed('low') then setMode('manual') returns true: the delegated fan-speed write is a repeat"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        testParent.allRequests.clear()
+
+        when:
+        driver.setSpeed("low")
+        def ok = driver.setMode("manual")
+
+        then:
+        ok == true
+        v2AirWrites() == ["speed:1"]
+    }
+
+    def "setFanSpeed returns true for a repeated identical write and false for a refused one"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+
+        when:
+        def first = driver.setFanSpeed(2)
+        def dup = driver.setFanSpeed(2)
+        testParent.cannedResponse = TestParent.innerErrorResponse()
+        def refused = driver.setFanSpeed(3)
+
+        then:
+        first == true
+        dup == true
+        refused == false
+    }
 }

@@ -23,10 +23,13 @@ legitimate reflexivity/determinism assertion). Use sparingly, with a reason.
 Zero-false-positive by construction: comments are removed first; a match whose OPERATOR
 lies inside a string literal is rejected (so `msg.contains("x == x")` — where `x == x` is
 string DATA — is not flagged) while distinct literals are kept intact so two different
-equal-length operands (`"ab" == "cd"`) never collapse into a false self-comparison; the
-operand alternation is conservative (it does NOT match indexed `a[0]` or arg-bearing
-`foo(x)` operands); and a self-comparison is never a legitimate assertion. (Measured: 0
-occurrences across the spec corpus — this is a preventive guard.)
+equal-length operands (`"ab" == "cd"`) never collapse into a false self-comparison; an
+operand is only a literal or a simple reference (identifier / dotted property path), never a
+call (`queue.poll() != queue.poll()` compares two evaluations) or an indexed `a[0]`; each
+operand must be the WHOLE side of the comparison, so `after == after + delta` or
+`x + a == a` (a larger expression on one side) is not a self-comparison; and a
+self-comparison is never a legitimate assertion. (Measured: 0 occurrences across the spec
+corpus — this is a preventive guard.)
 """
 
 import re
@@ -35,13 +38,30 @@ from lint_rules._helpers import make_finding_for_file
 
 SPEC_GLOB_ROOT = ("src", "test", "groovy")
 
-# Operand: string / char / number / boolean / dotted-identifier (optional no-arg call).
-_OPERAND = r'(?:"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'|\d+(?:\.\d+)?|true|false|[A-Za-z_][\w.]*(?:\(\))?)'
+# Operand: a literal (string / char / number / boolean) or a simple reference (identifier or
+# dotted property path). Calls are deliberately NOT operands: `queue.poll() != queue.poll()`
+# compares two evaluations, which can differ.
+_OPERAND = r'(?:"(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'|\d+(?:\.\d+)?|true|false|[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)'
 # X == X / X != X with textually identical operands (backreference), bounded so a substring
-# of a larger token is not matched.
-_IDENTICAL_CMP_RE = re.compile(r'(?<![\w.])(' + _OPERAND + r')\s*(==|!=)\s*\1(?![\w.])')
+# of a larger token is not matched. A candidate is then kept only if each operand is the WHOLE
+# side of the comparison (see _is_complete_comparison).
+_IDENTICAL_CMP_RE = re.compile(r'(?<![\w.$])(' + _OPERAND + r')\s*(==|!=)\s*\1(?![\w.$(\[])')
+
+# What may sit immediately before the left operand for it to be the whole left side: start of
+# line, an opening bracket, a separator, or an operator/keyword that binds looser than `==`.
+_LEFT_OK_RE = re.compile(r'(?:^|[(\[{,;]|&&|\|\||\?|:|(?<![=!<>])=|\b(?:assert|return|expect|and))\s*$')
+# What may follow the right operand for it to be the whole right side: end of line, a closing
+# bracket, a separator, or an operator that binds looser than `==` (not `?.`).
+_RIGHT_OK_RE = re.compile(r'^\s*(?:$|[)\]},;]|&&|\|\||\?(?!\.)|:)')
 
 _SUPPRESS = "nofail-ok"
+
+
+def _is_complete_comparison(line_before: str, line_after: str) -> bool:
+    """True when the matched ``X op X`` is a whole comparison, not part of a larger expression
+    (``after == after + delta`` compares ``after`` to ``after + delta``; ``x + a == a`` compares
+    ``x + a`` to ``a``)."""
+    return bool(_LEFT_OK_RE.search(line_before)) and bool(_RIGHT_OK_RE.match(line_after))
 
 
 def check_rule60_spec_vacuity(repo_root: Path, config: dict):
@@ -72,6 +92,12 @@ def check_rule60_spec_vacuity(repo_root: Path, config: dict):
         for m in _IDENTICAL_CMP_RE.finditer(cleaned_text):
             if any(s <= m.start(2) < e for s, e in spans):   # operator inside a string literal
                 continue                                     # -> the `==` is data, not an assertion
+            line_start = cleaned_text.rfind("\n", 0, m.start()) + 1
+            line_end = cleaned_text.find("\n", m.end())
+            line_end = len(cleaned_text) if line_end == -1 else line_end
+            if not _is_complete_comparison(cleaned_text[line_start:m.start()],
+                                           cleaned_text[m.end():line_end]):
+                continue                                     # operand is part of a larger side
             lineno = cleaned_text.count("\n", 0, m.start()) + 1
             raw = raw_lines[lineno - 1] if lineno - 1 < len(raw_lines) else ""
             if _SUPPRESS in raw:            # escape hatch (checked on the raw line)

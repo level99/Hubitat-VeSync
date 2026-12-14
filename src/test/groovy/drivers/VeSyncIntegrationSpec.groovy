@@ -3495,6 +3495,59 @@ class VeSyncIntegrationSpec extends HubitatSpec {
         testLog.warns.any { it.contains("empty/degenerate device list") }
     }
 
+    // The same guard keeps the poll list: storing the empty list made updateDevices() poll no
+    // child at all until a good discovery response arrived.
+    def "getDevices() with an empty device list keeps the previous state.deviceList (polling continues)"() {
+        given: "two children exist and are on the poll list; the cloud then returns an empty list"
+        settings.descriptionTextEnable = true
+        settings.debugOutput = false
+        settings.refreshInterval = 30
+        state.token     = "tok-h2b"
+        state.accountID = "acc-h2b"
+        state.prefsSeeded = true
+        Map previous = ["cid-h2-a": "cm-a", "cid-h2-b": "cm-b"]
+        state.deviceList = previous.clone()
+
+        def child1 = new TestDevice(); child1.deviceNetworkId = "cid-h2-a"
+        def child2 = new TestDevice(); child2.deviceNetworkId = "cid-h2-b"
+        childDevices["cid-h2-a"] = child1
+        childDevices["cid-h2-b"] = child2
+        driver.metaClass.getChildDevice  = { String dni -> childDevices[dni] }
+        driver.metaClass.getChildDevices = { -> childDevices.values() as List }
+        driver.metaClass.deleteChildDevice = { String dni -> }
+        driver.metaClass.httpPost = { Map params, Closure callback ->
+            callback(getDevicesWithDevices([]))
+        }
+
+        when:
+        driver.getDevices()
+
+        then:
+        state.deviceList == previous
+    }
+
+    def "getDevices() with an empty device list and no children stores the empty list"() {
+        given:
+        settings.descriptionTextEnable = true
+        settings.debugOutput = false
+        settings.refreshInterval = 30
+        state.token     = "tok-h2c"
+        state.accountID = "acc-h2c"
+        state.prefsSeeded = true
+        state.deviceList = ["stale-cid": "cm"]
+        driver.metaClass.getChildDevice  = { String dni -> null }
+        driver.metaClass.getChildDevices = { -> [] }
+        driver.metaClass.httpPost = { Map params, Closure callback ->
+            callback(getDevicesWithDevices([]))
+        }
+
+        when:
+        driver.getDevices()
+
+        then:
+        state.deviceList == [:]
+    }
+
     // -------------------------------------------------------------------------
     // Malformed getDevices response: the early-return branches keep the cloud's own
     // code / msg / traceId beside our classification (pyvesync 3.5.1 keeps them too),

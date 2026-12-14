@@ -361,9 +361,8 @@ import groovy.transform.Field
 
 // Device-discovery registry: maps each "plain" dtype (every family whose add-or-update
 // branch in getDevices() is the standard body — i.e. all except the 200S night-light
-// composite and the GENERIC fallback) to its [driverName, importUrl]. The registry +
+// composite and the GENERIC fallback) to its [driverName, importUrl, pollMethod]. The registry +
 // addOrUpdateChild() collapse ~18 copy-pasted branches into one data-driven dispatch.
-// Values are the exact driver name + raw-source URL each branch previously inlined.
 // Single source of truth for every "plain" single-child dtype: driver name, install URL, and
 // poll method. One row drives BOTH device creation (addOrUpdateChild) AND poll routing
 // (deviceMethodFor) so the two can never disagree when a new device is added. The 200S (-nl
@@ -1994,7 +1993,8 @@ Boolean getDevices() {
                 // and break Rule Machine rules and dashboards. An empty newList with
                 // existing children means the response carried no usable devices; skip the
                 // removal loop and leave the children in place until a good response arrives.
-                if (newList.isEmpty() && list) {
+                boolean degenerateList = newList.isEmpty() && list
+                if (degenerateList) {
                     logWarn "getDevices returned an empty/degenerate device list; skipping child removal to avoid deleting devices on a transient response"
                 } else if (list) {
                     list.each {
@@ -2116,7 +2116,9 @@ Boolean getDevices() {
                     state.remove('genericMigrationWarnings')
                 }
 
-                state.deviceList = newList
+                // The same guard keeps the poll list: storing the empty list would stop polling
+                // every kept child until a good response arrives.
+                if (!degenerateList) state.deviceList = newList
                 runIn(5 * (int)settings.refreshInterval, "timeOutLevoit")
                 // Removed v2.2 — schedule()-based cron from setupPollSchedule() handles initial
                 // poll within 30s of installed/updated; runIn(10, "updateDevices") was redundant

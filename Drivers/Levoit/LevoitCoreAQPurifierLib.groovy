@@ -108,7 +108,8 @@ def update(status, nightLight)
     def enabledRaw = status.result.enabled
     boolean enabled = asBool(enabledRaw)
 
-    handleEvent("switch", enabled ? "on" : "off")
+    // emitSwitchState also syncs state.lastSwitchSet, which toggle() reads (RULE54).
+    emitSwitchState(enabled)
     if (state.mode == null || mode != state.mode)
         handleEvent("mode",   status.result.mode)
     // auto_preference.type is absent (null) on devices/modes without an auto preference, so a
@@ -212,13 +213,9 @@ def setAutoMode(mode, roomSize) {
     // "auto". Commit each piece of state only when its corresponding write succeeded, so a partial
     // failure (e.g. the preference write goes through but the mode write fails, or vice-versa) does
     // not leave state-vs-reality mismatched. The next poll owns reconciliation of any uncommitted leg.
-    boolean prefOk
-    if (m == "efficient") {
-        prefOk = handleAutoMode(m, sz);
-    }
-    else {
-        prefOk = handleAutoMode(m);
-    }
+    // The preference write always carries room_size, as pyvesync set_auto_preference does
+    // ({type, room_size} for every type); the cloud uses it for the efficient type.
+    boolean prefOk = handleAutoMode(m, sz)
     // Each leg's helper decides success with httpOk (VeSync's result codes, not just the HTTP status)
     // and reports its own failure via reportWriteError (ERROR + recordError): setAutoMode is SHOULD-ON
     // (ensureSwitchOn above), so a device-off refusal on either leg is a genuine failure (BP29).
@@ -233,14 +230,20 @@ def setAutoMode(mode, roomSize) {
         state.mode = "auto";
         handleEvent("mode", "auto")
         handleEvent("speed",  "auto")
+        // The device is now in auto (this write bypasses setMode's dedup): a manual mode or speed
+        // write recorded before it is no longer in place, so the next identical one must be sent.
+        clearDuplicateWriteUnless("mode", "auto")
+        clearDuplicateWriteUnless("speed", "auto")
     }
 }
 
 // setAutoPreference writes: success needs httpOk() (HTTP status AND VeSync's result codes), same as
 // the CorePurifier write helpers. Only setAutoMode (SHOULD-ON) calls these, so a failure — device-off
 // included — is reported via reportWriteError.
+// Both forms send room_size (pyvesync set_auto_preference always does); the 1-arg form uses the
+// last known room size, else 800 (pyvesync's default).
 def handleAutoMode(mode) {
-    return writeAutoPreference([ "type": mode ], mode)
+    return handleAutoMode(mode, safeIntArg(state.room_size, 800))
 }
 
 def handleAutoMode(mode, size) {

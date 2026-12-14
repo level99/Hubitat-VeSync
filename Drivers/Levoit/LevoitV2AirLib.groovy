@@ -61,9 +61,7 @@ def updated(){
     // Preserve state.timerId across state.clear() — it's the id an active device timer must
     // reference to be cancelled. Wiping it on every Save Preferences would leave cancelTimer()
     // unable to cancel a running timer (silent no-op). Harmless no-op for Sprout Air (no timer).
-    def savedTimerId = state.timerId
-    state.clear()
-    if (savedTimerId != null) state.timerId = savedTimerId
+    clearStatePreserving(["timerId"])
     unschedule(); initialize()
     runIn(3, "refresh")
     if (settings?.debugOutput) {
@@ -95,7 +93,9 @@ def on(){
     if (state.turningOn) { logDebug "Already turning on, skipping re-entrant call"; return false }
     // BP30: async-window storm guard — collapse a burst of overlapping on() commands into ONE
     // effective power sequence. Returns false while a power-on is already in flight.
-    if (!beginPowerOnWindow()) { logDebug "Power-on already in flight (BP30 storm guard); skipping redundant burst"; return false }
+    // A power-on still in its window has succeeded (a failed one closes the window, B2), so the
+    // skipped call reports success: setSpeed("on") then still shows the speed.
+    if (!beginPowerOnWindow()) { logDebug "Power-on already in flight (BP30 storm guard); skipping redundant burst"; return true }
     state.turningOn = true
     try {
         def resp = hubBypass("setSwitch", [powerSwitch: 1, switchIdx: 0], "setSwitch(powerSwitch=1)")
@@ -159,8 +159,14 @@ def toggle(){
 //   ensureSwitchOn() here is the load-bearing auto-on guard for BOTH paths (manual and mode); the
 //   manual path's later setFanSpeed call also calls ensureSwitchOn, but by then the device is
 //   already on so that inner call is a no-op — it is not what powers the device on.
-// Returns a reliable success boolean (true only on a confirmed cloud write / delegated success)
-// so setSpeed's sleep/auto branches can gate their optimistic speed emit on it (BP29 write-gated).
+// Returns a reliable success boolean (true on a confirmed cloud write / delegated success, or on a
+// storm duplicate of a write that succeeded within the dedup window, since a failed write clears
+// the slot) so setSpeed's sleep/auto branches can gate their optimistic speed emit on it (BP29
+// write-gated). Invalid input and a refused write return false.
+// The "mode" and "fanSpeed" dedup slots are kept consistent: a fan-speed write also sets manual
+// mode, so a successful fan-speed write clears the "mode" slot unless it holds "manual", and a
+// successful non-manual mode write clears the "fanSpeed" slot. Otherwise low -> auto -> low (or auto -> low -> auto) within
+// the window would drop the last write as a "duplicate" of the first.
 def setMode(mode){
     logDebug "setMode(${mode})"
     if (!requireNonEmptyEnum(mode, "setMode")) return false
@@ -176,12 +182,12 @@ def setMode(mode){
     // effective mode even when manual delegates to setFanSpeed — otherwise auto->manual->auto within
     // the window would falsely suppress the 3rd write (slot stale at "auto"). The turningOn/
     // powerOnPending guard keeps an in-flight power-on's establishment write from being suppressed.
-    if (stormDuplicate("mode", m, "setMode")) return false
+    if (stormDuplicate("mode", m, "setMode")) return true
     if (m == "manual") {
         // Manual established by setting fan speed (same as pyvesync VeSyncAirBaseV2.set_mode(MANUAL)).
         // A1-delegation: the "mode" slot is already recorded; if the delegated setFanSpeed FAILS,
         // clear it so a same-value setMode("manual") retry is not falsely suppressed.
-        // B1 fail-safe: the delegated setter's false can mean a genuine failure OR its own dedup-suppress; clearing the outer slot on either is harmless (inner write stays deduped -> no extra cloud write).
+        // setFanSpeed returns false only for a failed write (a repeated identical write returns true).
         boolean ok = setFanSpeed(state.lastFanSpeed ?: 1)
         if (!ok) clearDuplicateWrite("mode")
         return ok
@@ -191,6 +197,9 @@ def setMode(mode){
         state.mode = m
         device.sendEvent(name:"mode", value: m)
         logInfo "Mode: ${m}"
+        // BP30 cross-slot: the device left manual, so no recorded fan-speed write is in effect
+        // (null keeps nothing): the next fan-speed write is sent.
+        clearDuplicateWriteUnless("fanSpeed", null)
         return true
     } else {
         clearDuplicateWrite("mode")   // B1: failed write must not suppress an immediate retry
@@ -215,7 +224,9 @@ def setFanSpeed(speed){
     // out-of-window re-request always fires, so a drifted cloud state stays correctable from
     // Hubitat (see isDuplicateWrite). The turningOn/powerOnPending guard keeps an in-flight
     // power-on's establishment write from being suppressed. Layers 1+2 are the primary storm fix.
-    if (stormDuplicate("fanSpeed", spd, "setFanSpeed")) return false
+    // Returns true: an identical fan-speed write succeeded within the window (a failed one clears
+    // the slot), so the speed and manual mode are in place; setMode("manual") relies on this.
+    if (stormDuplicate("fanSpeed", spd, "setFanSpeed")) return true
     def resp = hubBypass("setLevel", [levelIdx: 0, manualSpeedLevel: spd, levelType: "wind"], "setLevel(wind,${spd})")
     boolean ok = httpOk(resp)
     if (ok) {
@@ -230,6 +241,10 @@ def setFanSpeed(speed){
         device.sendEvent(name:"speed", value: speedNameFor(spd))
         device.sendEvent(name:"level", value: speedToLevel(spd))
         logInfo "Fan speed: ${spd}, mode: manual"
+        // BP30 cross-slot: the write also set manual mode, so an earlier non-manual mode write is no
+        // longer in effect (the next one is a change); a recorded "manual" still holds and keeps
+        // deduping, so a repeated setMode("manual") returns true without a write.
+        clearDuplicateWriteUnless("mode", "manual")
     } else {
         clearDuplicateWrite("fanSpeed")   // B1: failed write must not suppress an immediate retry
         reportWriteError("Fan speed write failed: ${spd}", [method:"setLevel"])

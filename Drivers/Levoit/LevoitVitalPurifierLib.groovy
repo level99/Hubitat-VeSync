@@ -58,9 +58,7 @@ def updated() {
     // Preserve state.timerId across state.clear() — it's the id an active device timer must
     // reference to be cancelled. Wiping it on every Save Preferences would leave cancelTimer()
     // unable to cancel a running timer (silent no-op). Mirrors LevoitFanLib.updated().
-    def savedTimerId = state.timerId
-    state.clear()
-    if (savedTimerId != null) state.timerId = savedTimerId
+    clearStatePreserving(["timerId"])
     unschedule(); initialize()
     runIn(3, "update")
     // Turn off debug log in 30 minutes (happy path — no hub reboot)
@@ -146,6 +144,8 @@ def configureOnState() {
         if (ok) {
             state.speed = targetSpeed
             state.mode = "manual"
+            // BP30 cross-slot: the speed write also set manual mode.
+            clearDuplicateWriteUnless("mode", "manual")
             device.sendEvent(name: "speed", value: targetSpeed)
             device.sendEvent(name: "mode", value: "manual")
             device.sendEvent(name: "petMode", value: "off")
@@ -250,6 +250,10 @@ def setLevel(val) {
         // Also write state.speed so configureOnState() replay path re-applies the correct named speed.
         state.speed = mapIntegerToSpeed(lvl)
         state.mode = "manual"
+        // BP30 cross-slot: the speed write also set manual mode, so an earlier non-manual mode write
+        // is no longer in effect, and the speed slot now holds this speed.
+        clearDuplicateWriteUnless("mode", "manual")
+        clearDuplicateWriteUnless("speed", state.speed)
         // Emit the BANDED level (speedToLevel(lvl)) — NOT the raw requested pct — so the command and
         // the poll agree: a 4-speed device only has discrete levels, and applyStatus mirrors the same
         // speedToLevel(sp). Emitting the raw pct here made setLevel(30) show 30 then snap to 50 on the
@@ -289,7 +293,8 @@ def setSpeed(spd) {
     // window would falsely suppress the 3rd write (slot stale at "low"). The turningOn/powerOnPending
     // guard keeps an in-flight power-on's establishment write from being suppressed. (Matches the
     // setMode reference, which dedups before its manual branch.)
-    if (stormDuplicate("speed", s, "setSpeed")) return false
+    // Returns true: an identical speed write succeeded within the window (a failed one clears the slot).
+    if (stormDuplicate("speed", s, "setSpeed")) return true
 
     // A1-delegation: the "speed" slot is already recorded; if the delegated setMode("sleep") FAILS,
     // clear it so a same-value setSpeed("sleep") retry is not falsely suppressed.
@@ -299,9 +304,9 @@ def setSpeed(spd) {
     // Core setSpeed fix, and the V2-Air lib). setMode also emits speed:"on" itself on success, so the
     // success path is unchanged (Hubitat dedupes the same-value event); only the failure path stops emitting.
     if (s == "sleep") {
-        if (setMode("sleep")) device.sendEvent(name:"speed", value:"on")
-        else clearDuplicateWrite("speed")
-        return
+        if (setMode("sleep")) { device.sendEvent(name:"speed", value:"on"); return true }
+        clearDuplicateWrite("speed")
+        return false
     }
 
     // setLevel establishes manual mode + speed atomically; no setMode("manual") pre-call needed (V2 quirk)
@@ -310,12 +315,16 @@ def setSpeed(spd) {
     if (ok) {
         state.speed = s
         state.mode = "manual"
+        // BP30 cross-slot: the speed write also set manual mode (low -> auto -> low must send all three).
+        clearDuplicateWriteUnless("mode", "manual")
         device.sendEvent(name:"speed", value: s)
         device.sendEvent(name:"mode", value: "manual")
         device.sendEvent(name:"petMode", value: "off")
         logInfo "Speed: ${s}"
+        return true
     } else {
         clearDuplicateWrite("speed")   // B1: failed write must not suppress an immediate retry
+        return false
     }
 }
 
@@ -356,7 +365,9 @@ def setMode(mode) {
     // out-of-window re-request always fires, so a drifted cloud state stays correctable from
     // Hubitat (see isDuplicateWrite). The turningOn/powerOnPending guard keeps an in-flight
     // power-on's establishment write from being suppressed. Layers 1+2 are the primary storm fix.
-    if (stormDuplicate("mode", m, "setMode")) return false
+    // Returns true: an identical mode write succeeded within the window (a failed one clears the
+    // slot), so the mode is in place; setSpeed("sleep") gates its speed emit on this.
+    if (stormDuplicate("mode", m, "setMode")) return true
 
     boolean ok = false
     if (m == "manual") {
@@ -371,6 +382,12 @@ def setMode(mode) {
 
     if (ok) {
         state.mode = m
+        // BP30 cross-slot: the device now runs at this mode's speed (the last manual speed, or
+        // sleep / auto / pet). A speed write recorded before it no longer holds unless it matches.
+        // For manual only a real manual band counts: state.speed can hold "sleep" (from a poll in
+        // sleep mode), and keeping that would drop a setSpeed("sleep") sent right after.
+        String manualSp = (state.speed in ["low", "medium", "high", "max"]) ? (state.speed as String) : null
+        clearDuplicateWriteUnless("speed", (m == "manual") ? manualSp : m)
         device.sendEvent(name: "mode", value: (m == "pet" ? "pet" : m))
         device.sendEvent(name: "petMode", value: (m == "pet" ? "on" : "off"))
         if (m == "manual") device.sendEvent(name: "speed", value: state.speed ?: "low")

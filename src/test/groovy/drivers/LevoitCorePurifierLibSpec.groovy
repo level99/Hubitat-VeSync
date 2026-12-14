@@ -313,6 +313,210 @@ class LevoitCorePurifierLibSpec extends HubitatSpec {
         !testParent.allRequests.any { it.method == "setSwitch" && it.data.enabled == false }
     }
 
+    // toggle() reads state.lastSwitchSet first, like every other family: on()/off() set it on a
+    // successful write, so a 2nd quick tap sees the 1st tap's result even when
+    // device.currentValue("switch") still returns the previous value.
+    def "two quick toggles from ON with a stale switch read end ON (off, then on)"() {
+        given: "the device is on"
+        testDevice.events.add([name: "switch", value: "on"])
+        state.mode = "manual"; state.speed = "low"
+        state.remove("turningOn"); state.remove("turningOff")
+        testParent.allRequests.clear()
+
+        when: "tap 1 turns it off, but the switch attribute read still returns the old 'on'; then tap 2"
+        driver.toggle()
+        testDevice.events.add([name: "switch", value: "on"])   // stale read before the event lands
+        driver.toggle()
+
+        then: "tap 1 sent power off and tap 2 sent power on, in that order"
+        def power = testParent.allRequests.findAll { it.method == "setSwitch" }*.data*.enabled
+        power == [false, true]
+    }
+
+    def "on() and off() record lastSwitchSet on a successful write only"() {
+        given: "a known mode and speed, so on() re-asserts them rather than polling"
+        state.remove("turningOn"); state.remove("turningOff")
+        state.mode = "manual"; state.speed = "low"
+        testDevice.events.add([name: "switch", value: "off"])
+        if (fail) testParent.requestResponses = [support.TestParent.innerErrorResponse()]
+
+        when:
+        if (command == "on") driver.on() else driver.off()
+
+        then:
+        state.lastSwitchSet == expected
+
+        where:
+        command | fail  | expected
+        "on"    | false | "on"
+        "off"   | false | "off"
+        "on"    | true  | null
+        "off"   | true  | null
+    }
+
+    def "a poll syncs lastSwitchSet, so toggle follows a power change made outside Hubitat (RULE54)"() {
+        given: "Hubitat last turned it on; the poll then reports it off (turned off in the VeSync app)"
+        state.lastSwitchSet = "on"
+        def status = loadYamlFixture("Core400S.yaml").responses.device_on_manual_speed2 as Map
+        def offStatus = [result: (status.result as Map) + [enabled: false]]
+        driver.update(offStatus, null)
+        state.remove("turningOn")
+        testParent.allRequests.clear()
+
+        when:
+        driver.toggle()
+
+        then:
+        state.lastSwitchSet == "on"
+        testParent.allRequests.findAll { it.method == "setSwitch" }*.data*.enabled == [true]
+    }
+
+    // -------------------------------------------------------------------------
+    // setLevel / setMode / setSpeed dedup consistency (BP30 Layer 3)
+    // -------------------------------------------------------------------------
+
+    private List<Integer> speedWrites() {
+        testParent.allRequests.findAll { it.method == "setLevel" }*.data*.level
+    }
+
+    def "setLevel within the dedup window still writes the speed when a poll has overwritten state.mode"() {
+        given: "on, manual; setLevel(60) wrote manual + high"
+        testDevice.events.add([name: "switch", value: "on"])
+        state.mode = "manual"; state.speed = "low"
+        driver.setLevel(60)
+        assert speedWrites() == [3]
+
+        and: "a poll inside the window reports the device's previous mode"
+        state.mode = "auto"
+        testParent.allRequests.clear()
+
+        when: "setLevel(30): its manual write is a storm duplicate of the one just sent"
+        driver.setLevel(30)
+
+        then: "the speed for 30% (band 2) is still written and the level reported"
+        speedWrites() == [2]
+        lastEventValue("level") == 30
+    }
+
+    def "setLevel(60) -> setMode('sleep') -> setLevel(55) re-asserts the speed after the mode change"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        state.mode = "manual"; state.speed = "low"
+        testParent.allRequests.clear()
+
+        when:
+        driver.setLevel(60)
+        driver.setMode("sleep")
+        driver.setLevel(55)
+
+        then: "both level commands wrote speed 3 (high); the second is not a 'duplicate' of the first"
+        speedWrites() == [3, 3]
+        lastEventValue("level") == 55
+    }
+
+    def "setLevel(60) -> setAutoMode('default') -> setLevel(55) re-asserts manual mode and the speed"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        state.mode = "manual"; state.speed = "low"
+        testParent.allRequests.clear()
+
+        when:
+        driver.setLevel(60)
+        driver.setAutoMode("default")
+        driver.setLevel(55)
+
+        then:
+        speedWrites() == [3, 3]
+        testParent.allRequests.findAll { it.method == "setPurifierMode" }*.data*.mode == ["manual", "auto", "manual"]
+    }
+
+    def "consecutive same-band level commands still coalesce to one speed write"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        state.mode = "manual"; state.speed = "low"
+        testParent.allRequests.clear()
+
+        when:
+        driver.setLevel(60)
+        driver.setLevel(55)
+
+        then: "one manual write and one speed write; the level event follows the latest command"
+        speedWrites() == [3]
+        testParent.allRequests.findAll { it.method == "setPurifierMode" }.size() == 1
+        lastEventValue("level") == 55
+    }
+
+    def "setMode returns true for a storm duplicate and false for a refusal"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+
+        when:
+        def first = driver.setMode("sleep")
+        def dup = driver.setMode("sleep")
+        testParent.requestResponses = [support.TestParent.innerErrorResponse()]
+        def refused = driver.setMode("auto")
+
+        then:
+        first == true
+        dup == true
+        refused == false
+        testParent.allRequests.findAll { it.method == "setPurifierMode" }*.data*.mode == ["sleep", "auto"]
+    }
+
+    def "setLevel stops when its manual mode write is refused"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        state.mode = "sleep"
+        testParent.requestResponses = [support.TestParent.innerErrorResponse()]
+
+        when:
+        driver.setLevel(60)
+
+        then:
+        speedWrites().isEmpty()
+        lastEventValue("level") == null
+    }
+
+    // After setSpeed("auto"), state.speed holds "auto", which is not a manual speed: a manual mode
+    // write must not keep the "speed" slot on it, or a setSpeed("auto") right after is dropped.
+    def "setSpeed('auto') -> setMode('manual') -> setSpeed('auto') sends the second auto write"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        state.mode = "manual"; state.speed = "low"
+        state.remove("turningOn")
+        testParent.allRequests.clear()
+
+        when:
+        driver.setSpeed("auto")
+        driver.setMode("manual")
+        driver.setSpeed("auto")
+
+        then:
+        testParent.allRequests.findAll { it.method == "setPurifierMode" }*.data*.mode == ["auto", "manual", "auto"]
+        lastEventValue("mode") == "auto"
+    }
+
+    // setSpeed's recovery branch (state.mode not manual/sleep, e.g. auto) writes manual mode
+    // directly (handleMode, bypassing setMode's dedup). It aligns the "mode" slot, so a setMode
+    // back to auto right after is a change, not a duplicate of the first.
+    def "setMode('auto') -> setSpeed('low') -> setMode('auto') sends all three mode writes"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        state.speed = "low"
+        state.remove("turningOn")
+        testParent.allRequests.clear()
+
+        when:
+        driver.setMode("auto")
+        driver.setSpeed("low")
+        driver.setMode("auto")
+
+        then:
+        testParent.allRequests.findAll { it.method == "setPurifierMode" }*.data*.mode == ["auto", "manual", "auto"]
+        speedWrites() == [1]
+        lastEventValue("mode") == "auto"
+    }
+
     // -------------------------------------------------------------------------
     // WI-3: Core NO-ON setters detect device-off inner rejections (BP29)
     //
@@ -584,15 +788,40 @@ class LevoitCorePurifierLibSpec extends HubitatSpec {
         req?.data?.room_size == 500
     }
 
-    def "setAutoMode('default', size) routes to 1-arg handleAutoMode (mode only — no room_size)"() {
-        when:
-        driver.setAutoMode("default", 500)
+    // pyvesync set_auto_preference always sends {type, room_size}; a non-efficient preference
+    // used to send {type} only.
+    def "setAutoMode('#mode', #size) sends room_size #expected with every preference type (pyvesync parity)"() {
+        given:
+        if (stored != null) state.room_size = stored else state.remove("room_size")
 
-        then: "non-efficient modes call the 1-arg handler — room_size is NOT included in payload"
+        when:
+        if (size == null) driver.setAutoMode(mode) else driver.setAutoMode(mode, size)
+
+        then:
         def req = testParent.allRequests.find { it.method == "setAutoPreference" }
-        req?.data?.type == "default"
-        // 1-arg handleAutoMode payload: [type: mode] (no room_size key)
-        !req?.data?.containsKey("room_size")
+        req?.data == [type: mode, room_size: expected]
+
+        where:
+        mode      | size | stored | expected
+        "default" | 500  | null   | 500
+        "quiet"   | null | 350    | 350
+        "default" | null | null   | 800
+    }
+
+    def "handleAutoMode(mode) 1-arg form also sends room_size (last known, else 800)"() {
+        given:
+        state.room_size = stored
+
+        when:
+        driver.handleAutoMode("quiet")
+
+        then:
+        testParent.allRequests.find { it.method == "setAutoPreference" }?.data == [type: "quiet", room_size: expected]
+
+        where:
+        stored | expected
+        420    | 420
+        null   | 800
     }
 
     def "Phase 2b-cleanup: setAutoMode has no 200S typeName guard (relocated to AQ-only lib; 200S can't reach it)"() {

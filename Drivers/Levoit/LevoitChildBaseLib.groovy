@@ -188,8 +188,10 @@ boolean isDuplicateWrite(String slot, value) {
 // Superior 6000S.setMode is a PUBLIC setter whose dedup-suppress return value IS consumed by a
 // caller (setMistLevel's sleep-exit gates on it) — there it returns TRUE on dedup-suppress, because
 // an identical mode write within the window means the mode is already achieved, so the sleep-exit
-// should proceed rather than abort. Core setSpeed (LevoitCorePurifier) has the same shape: it returns
-// TRUE on dedup-suppress because Core setLevel gates its level event on that value. methodName +
+// should proceed rather than abort. Core setSpeed and setMode (LevoitCorePurifier) and V2-Air setMode
+// (LevoitV2Air) have the same shape: they return TRUE on dedup-suppress because a caller gates a
+// follow-on emit on that value (Core setLevel's level, V2-Air setSpeed's sleep/auto speed). A
+// refused write still returns false (it also clears the slot, so it is never a "duplicate"). methodName +
 // slot only shape the debug line, matching each prior inline message byte-for-byte.
 boolean stormDuplicate(String slot, value, String methodName) {
     if (!state.turningOn && !state.powerOnPending && isDuplicateWrite(slot, value)) {
@@ -213,6 +215,16 @@ void clearDuplicateWrite(String slot) {
     String atField  = "dupWriteAt_${slot}"
     state.remove(valField)
     state.remove(atField)
+}
+
+// BP30 Layer 3: after a successful write that changes what another slot's last write set (a
+// mode change changes the speed the device runs at), clear that slot unless it already holds the
+// value now in effect. An identical write is then sent again rather than dropped as a duplicate
+// of one the device no longer reflects, while a slot that still matches keeps coalescing.
+void clearDuplicateWriteUnless(String slot, value) {
+    String valField = "dupWriteVal_${slot}"
+    if (value != null && state[valField] == (value as String)) return
+    clearDuplicateWrite(slot)
 }
 
 // BP18 null-guard helper: log a WARN and signal the caller to skip further
@@ -506,6 +518,17 @@ String canonOnOff(v) {
     return ((v.toString().trim().toLowerCase()) in ["on","true","1","yes"]) ? "on" : "off"
 }
 
+// state.clear() for Save Preferences (updated()), keeping the listed keys. A kept key is
+// restored only when it held a non-null value, so an absent key stays absent. Used for state
+// that must outlive a settings save: the id a running device timer is cancelled by, the
+// nightlight level a plain "on" returns to, the 450S nightlight color.
+void clearStatePreserving(List keys) {
+    Map kept = [:]
+    (keys ?: []).each { k -> if (state[k as String] != null) kept[k as String] = state[k as String] }
+    state.clear()
+    kept.each { k, v -> state[k] = v }
+}
+
 // BP12: seed pref defaults at first poll method invocation.
 // Idempotent via state.prefsSeeded gate; safe to call repeatedly.
 // Insert at top of: applyStatus() for V2-API drivers; update(status,nightLight)
@@ -581,46 +604,69 @@ private hubBypass(method, Map data=[:], tag=null, cb=null) {
     return rspObj
 }
 
+// The single classifier of a bypassV2 reply; it never logs. Every success or refusal decision
+// about a reply goes through here (httpOk below, and the few callers that must react to HOW a
+// reply failed, e.g. a firmware-variant retry or a wrong-family probe), so no driver hand-rolls
+// its own predicate. kind is one of:
+//   "none"  - no reply object at all
+//   "http"  - HTTP status other than 200/201/204
+//   "body"  - a 2xx reply whose body is not a JSON object (CDN/gateway HTML page)
+//   "outer" - refused at the request level: the top-level bypassV2 code is present and non-zero
+//             (it can arrive as {code:<non-zero>, result:null}, where a null inner code alone
+//             would read as success)
+//   "inner" - accepted at the request level, refused by the device: a non-zero inner code
+//   "ok"    - outer code absent or 0 AND inner code absent or 0
+// status / outer / inner carry the raw values for diagnostics (null when absent). Each level
+// is instanceof-Map-guarded: on a non-JSON body resp.data (or result) is a String, and a bare
+// property read on it would throw MissingPropertyException.
+private Map bypassVerdict(resp) {
+    if (!resp) return [kind: "none", status: null, outer: null, inner: null]
+    Integer st = resp.status as Integer
+    def body = resp.data
+    def outer = (body instanceof Map) ? body.code : null
+    def inner = (body instanceof Map && body.result instanceof Map) ? body.result.code : null
+    String kind
+    if (!(st in [200,201,204]))                      kind = "http"
+    else if (!(body instanceof Map))                 kind = "body"
+    else if (outer != null && outer.toString() != "0") kind = "outer"
+    else if (inner == null || inner == 0)            kind = "ok"
+    else                                             kind = "inner"
+    return [kind: kind, status: st, outer: outer, inner: inner]
+}
+
 private boolean httpOk(resp) {
-    if (!resp) return false
-    def st = resp.status as Integer
-    if (st in [200,201,204]) {
-        // Type-guard before the .result read: on a non-JSON body (a CDN/gateway HTTP 200
-        // with an HTML interstitial, or a proxy error page) resp.data is a non-null String.
-        // A bare resp?.data?.result?.code would then do a property access on a String and
-        // throw MissingPropertyException, aborting the caller's command with a raw sandbox
-        // stack trace. A non-Map body is not a valid success -> return false (mirrors the
-        // hubBypass / isDeviceOffResp instanceof-Map guards elsewhere in this lib).
-        if (!(resp.data instanceof Map)) {
-            logDebug "HTTP ${st} with non-Map body (${resp.data instanceof String ? 'String' : 'non-Map'}); treating as failure"
-            return false
-        }
-        // The outer bypassV2 code (resp.data.code) is the transport-level verdict: when present and
-        // non-zero, VeSync refused the request whatever the inner code says (an auth or request
-        // refusal can arrive as {code:<non-zero>, result:null}, where a null inner code alone would
-        // read as success). Auth failures are re-authenticated by the parent before this callback
-        // runs, so this only sees one that survived re-auth or the cooldown.
+    Map v = bypassVerdict(resp)
+    if (v.kind == "none") return false
+    if (v.kind == "ok") return true
+    def st = v.status
+    if (v.kind == "body") {
+        // A non-JSON body (a CDN/gateway HTTP 200 with an HTML interstitial, or a proxy error
+        // page) is not a valid success.
+        logDebug "HTTP ${st} with non-Map body (${resp.data instanceof String ? 'String' : 'non-Map'}); treating as failure"
+        return false
+    }
+    if (v.kind == "outer") {
+        // The outer bypassV2 code is the request-level verdict: when non-zero, VeSync refused the
+        // request whatever the inner code says. Auth failures are re-authenticated by the parent
+        // before this callback runs, so this only sees one that survived re-auth or the cooldown.
         // Reported here like the non-2xx branch below (outage-aware DEBUG, else ERROR + record):
         // status reads call httpOk with no else branch, so a silent false would hide the refusal.
         // The message carries the numeric code only (a non-numeric value is not echoed).
-        def outer = resp.data.code
-        if (outer != null && outer.toString() != "0") {
-            String oc = (outer.toString() ==~ /-?\d+/) ? outer.toString() : "non-numeric"
-            if (networkOutageKnown()) {
-                logDebug "HTTP ${st}, outer code ${oc} suppressed during known network outage (BP22)"
-                return false
-            }
-            logError "HTTP ${st}, outer code ${oc}"; recordError("HTTP ${st}, outer code ${oc}", [method:"httpOk"])
+        String oc = (v.outer.toString() ==~ /-?\d+/) ? v.outer.toString() : "non-numeric"
+        if (networkOutageKnown()) {
+            logDebug "HTTP ${st}, outer code ${oc} suppressed during known network outage (BP22)"
             return false
         }
-        def inner = resp.data.result?.code
-        if (inner == null || inner == 0) return true
+        logError "HTTP ${st}, outer code ${oc}"; recordError("HTTP ${st}, outer code ${oc}", [method:"httpOk"])
+        return false
+    }
+    if (v.kind == "inner") {
         // BP29: device-off (inner 11005000) is an EXPECTED rejection, not a fault. httpOk()
         // simply returns false; the caller's failure branch decides how to report it.
         // Branches routed through reportWriteFailure() emit one WARN (no ERROR/record) for
         // device-off — the classification is stateless (re-inspects the same resp), so it
         // cannot leak into a later unrelated error. (DEBUG note kept for trace fidelity.)
-        logDebug "HTTP 200, innerCode ${inner}"
+        logDebug "HTTP 200, innerCode ${v.inner}"
         return false
     }
     // BP22 child-side dedup: during a known network outage, parent.sendBypassRequest never

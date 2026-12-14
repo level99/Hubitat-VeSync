@@ -5,15 +5,21 @@ import spock.lang.Specification
 import spock.lang.Unroll
 
 /**
- * CoreWriteInnerCodeGuardSpec — static source guard: a Core-line cloud WRITE must decide success
- * from httpOk() (which checks VeSync's outer and inner result codes), never from the HTTP status.
+ * CoreWriteInnerCodeGuardSpec — static source guard: a child cloud WRITE must decide success from
+ * httpOk() (which checks VeSync's outer and inner result codes), never from the HTTP status, and
+ * must commit state / events only once httpOk has decided. (Named for the Core line, where it
+ * started; it now covers every child driver.)
  *
  * Bug class: VeSync refuses a change with HTTP 200 + a non-zero result code. A write that decided
  * success from the HTTP status (checkHttpResponse, or a resp.status comparison) committed state,
  * emitted events and logged success for a change the device never took.
  *
- * Scope: every file matching Drivers/Levoit/LevoitCore*.groovy (the Core 200S/300S/400S/600S
- * drivers, the Core 200S Light child, LevoitCorePurifierLib, LevoitCoreAQPurifierLib).
+ * Scope (membership-based, see scopeFiles()): every Drivers/Levoit driver that #includes
+ * level99.LevoitChildBase (every child cloud driver, plus the virtual test parent), and every
+ * library those drivers include, except the infrastructure libraries LevoitChildBase and
+ * LevoitDiagnostics (they implement hubBypass / httpOk; they make no writes). bypassVerdict()
+ * (ChildBase's outer + inner code classifier, used by diagnostic probes) counts as a decider
+ * beside httpOk for V2 / V7, and a `.status` read on a bypassVerdict result is not a V5 read.
  *
  * Each file is scanned with comments AND string-literal contents blanked (offsets preserved), so
  * text inside a comment or a log string never counts. The payload method name for V1 is read from
@@ -30,8 +36,9 @@ import spock.lang.Unroll
  *   V5  a method that calls hubBypass( and reads `<receiver>.status` / `<receiver>?.status` in
  *       code, for any receiver other than state / device / settings / location (e.g.
  *       `httpOk(resp) || resp.status == 200`, or httpOk followed by a status check).
- *   V6  a method that calls hubBypass( and has a literal `return true` outside httpOk's success
- *       branch. A success branch is (see returnTrueGated):
+ *   V6  a method that calls hubBypass( and has a literal `return true`, after its first hubBypass(
+ *       call, outside httpOk's success branch (a `return true` before the first write is a C3 /
+ *       dedup short-circuit, not a write decision). A success branch is (see returnTrueGated):
  *         - the body of an `if` (at any nesting depth) whose whole condition is `httpOk(<id>)` or a
  *           variable assigned from httpOk, optionally followed by `&& ...` (a condition containing
  *           `||` never gates);
@@ -55,8 +62,20 @@ import spock.lang.Unroll
  *   V8  a scanned file containing a triple-quoted string (`"""` or `'''`) anywhere, comments
  *       included. The blanker handles single- and double-quoted strings only, so it refuses to
  *       scan such a file rather than risk mis-blanking it silently.
+ *   V9  a method that calls hubBypass( and ORs httpOk(...) with another test, in an `if`
+ *       condition, a `return` or an assignment (`if (httpOk(resp) || resp?.data?.code == 0)`):
+ *       the other test can turn a refused write into a success.
+ *   V10 a method that calls hubBypass( and commits state or an event — `sendEvent(`, or an
+ *       assignment to `state.<key>` / `state[<key>]` — after its first hubBypass( call, outside
+ *       every httpOk-decided region: the success branch (as for V6), or the failure branch (a
+ *       negated-gate body or the else of a positive gate, at any depth), which httpOk decided
+ *       too. Catches a failure branch that reports without returning and then commits, and a
+ *       commit gated on the reply (`if (resp)`) instead of the httpOk result.
  *
  * Known limits (each a deliberate trade-off, fixed by rewriting the code shape):
+ *   - V10 sees direct commits only; a commit made inside a helper the method calls is not traced.
+ *   - V6 / V10 do not check what happens before the first hubBypass( call: a `return true` on a
+ *     dedup hit (the method reports success for a write it did not send) is not flagged.
  *   - V6 checks literal `return true` only; a success value carried in a variable
  *     (`r = true; ... return r`) is not traced.
  *   - V7 flags a hubBypass( on the right of a ternary (`def r = c ? hubBypass(..) : x`) as
@@ -69,13 +88,36 @@ import spock.lang.Unroll
  */
 class CoreWriteInnerCodeGuardSpec extends Specification {
 
-    static final List<String> READ_METHODS = ["getPurifierStatus"]
+    static final List<String> READ_METHODS = ["getPurifierStatus", "getHumidifierStatus",
+                                              "getTowerFanStatus", "getFanStatus"]
     static final List<String> WRITE_HELPERS = ["handlePower", "handleSpeed", "handleMode",
                                                "handleAutoMode", "writeAutoPreference"]
+    /** Infrastructure libraries: they implement hubBypass / httpOk / logging, they make no writes. */
+    static final List<String> INFRA_LIBS = ["LevoitChildBase", "LevoitDiagnostics"]
 
-    @Shared List<File> coreFiles = new File("Drivers/Levoit").listFiles()
-            .findAll { it.name ==~ /LevoitCore.*\.groovy/ }
-            .sort { it.name }
+    /** `#include level99.<X>` names in a file (comment-free, anchored at line start). */
+    static List<String> includesOf(File f) {
+        def m = blank(f.getText("UTF-8"), false) =~ /(?m)^[ \t]*#include\s+level99\.(\w+)\s*$/
+        List<String> out = []
+        while (m.find()) out << m.group(1)
+        return out
+    }
+
+    /**
+     * The scanned set: every driver that #includes level99.LevoitChildBase (the child-write
+     * infrastructure, so every child cloud driver), plus every library those drivers include,
+     * minus the infrastructure libraries themselves. Membership-based, so a new driver or family
+     * library is covered without editing this list.
+     */
+    static List<File> scopeFiles() {
+        File dir = new File("Drivers/Levoit")
+        List<File> drivers = dir.listFiles().findAll { it.name.endsWith(".groovy") && "LevoitChildBase" in includesOf(it) }
+        Set<String> libs = (drivers.collectMany { includesOf(it) } as Set) - INFRA_LIBS
+        List<File> libFiles = libs.collect { new File(dir, "${it}Lib.groovy") }.findAll { it.exists() }
+        return (drivers + libFiles).sort { it.name }
+    }
+
+    @Shared List<File> scopedFiles = scopeFiles()
 
     // ---------------------------------------------------------------------------------------
     // Predicate implementation
@@ -222,11 +264,33 @@ class CoreWriteInnerCodeGuardSpec extends Specification {
      * carried in a variable (`r = true; ... return r`) is not traced.
      */
     static boolean returnTrueGated(String body) {
+        Map<String, List<List<Integer>>> r = httpOkRegions(body)
+        def first = body =~ /\bhubBypass\s*\(/
+        int from = first.find() ? first.start() : 0
+        def rt = body =~ /\breturn\s+true\b/
+        while (rt.find()) {
+            if (rt.start() < from) continue   // a pre-write short-circuit (C3 gate, dedup) is not a write decision
+            if (!inSuccess(r, rt.start())) return false
+        }
+        return true
+    }
+
+    /**
+     * The httpOk-decided regions of a (blanked) method body:
+     *   pos   — bodies of `if` gates whose whole condition is httpOk(<id>) / a variable assigned from
+     *           it, optionally `&& ...` (a condition with `||` never gates), at any depth;
+     *   exit  — top-level early exits (an `if (!gate)` block, or the else of a top-level positive
+     *           gate) whose last top-level statement is an unconditional return / throw: the code
+     *           after their end runs only on success;
+     *   fail  — every negated-gate body and every else of a positive gate, at any depth: the
+     *           failure branch, which httpOk also decided.
+     */
+    static Map<String, List<List<Integer>>> httpOkRegions(String body) {
         List<String> vars = []
         def asg = body =~ /\b(\w+)\s*=\s*httpOk\s*\(/
         while (asg.find()) vars << asg.group(1)
         String gate = vars ? /(?:httpOk\s*\(\s*\w+\s*\)|(?:${vars.join('|')})\b)/ : /httpOk\s*\(\s*\w+\s*\)/
-        List<List<Integer>> pos = [], neg = []
+        List<List<Integer>> pos = [], neg = [], fail = []
         def iff = body =~ /\bif\s*\(/
         while (iff.find()) {
             int open = iff.end() - 1
@@ -242,26 +306,86 @@ class CoreWriteInnerCodeGuardSpec extends Specification {
             boolean topLevel = depthAt(body, iff.start()) == 1
             if (isPos) {
                 pos << range
-                if (topLevel) {
-                    List<Integer> els = elseBody(body, range[1])
-                    if (els != null && endsInExit(body.substring(els[0], els[1] + 1))) neg << els
+                List<Integer> els = elseBody(body, range[1])
+                if (els != null) {
+                    fail << els
+                    if (topLevel && endsInExit(body.substring(els[0], els[1] + 1))) neg << els
                 }
-            } else if (topLevel && endsInExit(body.substring(range[0], range[1] + 1))) {
-                neg << range
+            } else {
+                fail << range
+                if (topLevel && endsInExit(body.substring(range[0], range[1] + 1))) neg << range
             }
         }
-        def rt = body =~ /\breturn\s+true\b/
-        while (rt.find()) {
-            int at = rt.start()
-            boolean inPos = pos.any { at >= it[0] && at <= it[1] }
-            boolean afterNeg = neg.any { at > it[1] }
-            if (!inPos && !afterNeg) return false
-        }
-        return true
+        return [pos: pos, exit: neg, fail: fail]
     }
 
-    /** Deciding-position use of httpOk on the given variable (V2 positions). */
-    static String decidingHttpOk(String v) { /(?:\bif\s*\(\s*|\breturn\s+|=\s*)!?\s*httpOk\s*\(\s*${v}\s*\)/ }
+    /** True when `at` lies in a success branch: a positive gate body, or after a top-level early exit. */
+    static boolean inSuccess(Map<String, List<List<Integer>>> r, int at) {
+        r.pos.any { at >= it[0] && at <= it[1] } || r.exit.any { at > it[1] }
+    }
+
+    /** A state / event commit: `sendEvent(` (any receiver) or an assignment to a `state` key. */
+    static final String COMMIT = /\bsendEvent\s*\(|\bstate\s*\??\.\s*\w+\s*(?:[-+*\/]?=)(?!=)|\bstate\s*\[[^\]]*\]\s*=(?!=)/
+
+    /**
+     * V10 predicate: positions of state / event commits that follow the method's first hubBypass(
+     * call and lie outside every httpOk-decided region (success branch, or the failure branch,
+     * which httpOk decided too). Commits before the first write are not write results.
+     */
+    static List<Integer> ungatedCommits(String body) {
+        def first = body =~ /\bhubBypass\s*\(/
+        if (!first.find()) return []
+        int from = first.start()
+        Map<String, List<List<Integer>>> r = httpOkRegions(body)
+        List<Integer> out = []
+        def cm = body =~ COMMIT
+        while (cm.find()) {
+            int at = cm.start()
+            if (at < from) continue
+            if (inSuccess(r, at) || r.fail.any { at >= it[0] && at <= it[1] }) continue
+            out << at
+        }
+        return out
+    }
+
+    /** True when `text` calls httpOk( without a `!` directly in front (a success test). */
+    static boolean hasPositiveHttpOk(String text) {
+        def m = text =~ /\bhttpOk\s*\(/
+        while (m.find()) {
+            if (!text.substring(0, m.start()).replaceAll(/\s+$/, "").endsWith("!")) return true
+        }
+        return false
+    }
+
+    /**
+     * V9 predicate: an `if` condition, `return` or assignment that ORs a non-negated httpOk(...)
+     * with another test. `!httpOk(resp) || x` only adds failure conditions, so it is not flagged.
+     */
+    static List<Integer> httpOkOrs(String body) {
+        List<Integer> out = []
+        def iff = body =~ /\bif\s*\(/
+        while (iff.find()) {
+            int open = iff.end() - 1
+            int close = matching(body, open)
+            if (close < 0) continue
+            String cond = body.substring(open + 1, close)
+            if (hasPositiveHttpOk(cond) && cond.contains("||")) out << iff.start()
+        }
+        def stmt = body =~ /(?m)(?:\breturn\b|(?<![=!<>])=(?!=))[^;\n]*\bhttpOk\s*\([^;\n]*/
+        while (stmt.find()) {
+            if (stmt.group().contains("||") && hasPositiveHttpOk(stmt.group())) out << stmt.start()
+        }
+        return out
+    }
+
+    /**
+     * The inner-code-aware deciders: httpOk (writes and status reads) and bypassVerdict (the
+     * ChildBase classifier diagnostic probes use, which reads the outer and inner codes too).
+     */
+    static final String DECIDER = /(?:httpOk|bypassVerdict)/
+
+    /** Deciding-position use of a DECIDER on the given variable (V2 positions). */
+    static String decidingHttpOk(String v) { /(?:\bif\s*\(\s*|\breturn\s+|=\s*)!?\s*${DECIDER}\s*\(\s*${v}\s*\)/ }
 
     /**
      * V7 predicate: names of the problems with hubBypass results in the body. Each hubBypass( call
@@ -295,7 +419,23 @@ class CoreWriteInnerCodeGuardSpec extends Specification {
     }
 
     /** A `.status` read on a reply-like receiver (`resp.status`, `r?.status`); not state/device/settings/location. */
-    static final String STATUS_READ = /\b(?!(?:state|device|settings|location)\b)\w+\s*\??\.\s*status\b/
+    static final String STATUS_READ = /\b(?!(?:state|device|settings|location)\b)(\w+)\s*\??\.\s*status\b/
+
+    /**
+     * V5 predicate: `.status` reads on a reply-like receiver, other than a variable assigned from
+     * bypassVerdict(...) (its map carries the HTTP status as one field beside the outer and inner
+     * codes; reading it is not an HTTP-status decision).
+     */
+    static boolean statusReads(String body) {
+        Set<String> verdicts = [] as Set
+        def vm = body =~ /\b(\w+)\s*=\s*bypassVerdict\s*\(/
+        while (vm.find()) verdicts << vm.group(1)
+        def m = body =~ STATUS_READ
+        while (m.find()) {
+            if (!(m.group(1) in verdicts)) return true
+        }
+        return false
+    }
 
     /** Violation strings for one file's source; empty when the file honours the contract. */
     static List<String> violations(String fileName, String raw) {
@@ -319,6 +459,10 @@ class CoreWriteInnerCodeGuardSpec extends Specification {
         // V1: direct sendBypassRequest whose payload method is not a status read.
         def call = s =~ /\bsendBypassRequest\s*\(/
         while (call.find()) {
+            // A parent that DEFINES sendBypassRequest (the virtual test parent) serves writes; its
+            // own definition line is not a call.
+            String linePre = s.substring(s.lastIndexOf('\n', call.start()) + 1, call.start())
+            if (linePre =~ /^[ \t]*(?:(?:private|public|protected|static|final)\s+)*(?:def\s+)?(?:[A-Z]\w*|def|void|boolean)\s+$/) continue
             int open = call.end() - 1
             int close = matching(s, open)
             String args = close > 0 ? c.substring(open, close + 1) : c.substring(open)
@@ -333,16 +477,22 @@ class CoreWriteInnerCodeGuardSpec extends Specification {
             String name = mdef[0]
             String body = s.substring(mdef[1] as int, (mdef[2] as int) + 1)
             if (!(body =~ /\bhubBypass\s*\(/)) return
-            if (!(body =~ /(?:\bif\s*\(\s*|\breturn\s+|=\s*)!?\s*httpOk\s*\(/))
+            if (!(body =~ /(?:\bif\s*\(\s*|\breturn\s+|=\s*)!?\s*${DECIDER}\s*\(/))
                 out << "${fileName} V2 ${name}() calls hubBypass but httpOk() never decides the outcome"
             if (body =~ /\bcheckHttpResponse\s*\(/)
                 out << "${fileName} V3 ${name}() decides a hubBypass write with checkHttpResponse (HTTP status only)"
-            if (body =~ STATUS_READ)
+            if (statusReads(body))
                 out << "${fileName} V5 ${name}() tests .status in a hubBypass write (HTTP status decides, not httpOk)"
             if (!returnTrueGated(body))
                 out << "${fileName} V6 ${name}() returns a literal true outside httpOk's success branch"
             hubBypassResultProblems(body).each { String p ->
                 out << "${fileName} V7 ${name}(): ${p}"
+            }
+            httpOkOrs(body).each { int at ->
+                out << "${fileName}:${lineOf(s, (mdef[1] as int) + at)} V9 ${name}() ORs httpOk() with another test, so a refused write can still count as success"
+            }
+            ungatedCommits(body).each { int at ->
+                out << "${fileName}:${lineOf(s, (mdef[1] as int) + at)} V10 ${name}() commits state or an event after a write, outside httpOk's success branch"
             }
         }
 
@@ -370,12 +520,23 @@ class CoreWriteInnerCodeGuardSpec extends Specification {
     // Gate: the real Core sources
     // ---------------------------------------------------------------------------------------
 
-    def "the Core file set is the full Core line (guard is not vacuous)"() {
-        expect: "drivers + Light child + both Core libs"
-        coreFiles*.name.containsAll([
+    def "the scanned set is every ChildBase driver and its family libraries (guard is not vacuous)"() {
+        expect: "every child cloud driver + every family library"
+        scopedFiles*.name.containsAll([
             "LevoitCore200S.groovy", "LevoitCore300S.groovy", "LevoitCore400S.groovy",
             "LevoitCore600S.groovy", "LevoitCore200S Light.groovy",
-            "LevoitCorePurifierLib.groovy", "LevoitCoreAQPurifierLib.groovy"])
+            "LevoitCorePurifierLib.groovy", "LevoitCoreAQPurifierLib.groovy",
+            "LevoitVital100S.groovy", "LevoitVital200S.groovy", "LevoitVitalPurifierLib.groovy",
+            "LevoitEverestAir.groovy", "LevoitSproutAir.groovy", "LevoitV2AirLib.groovy",
+            "LevoitTowerFan.groovy", "LevoitPedestalFan.groovy", "LevoitFanLib.groovy",
+            "LevoitClassic200S.groovy", "LevoitClassic300S.groovy", "LevoitDual200S.groovy",
+            "LevoitLV600S.groovy", "LevoitLV600SHubConnect.groovy", "LevoitOasisMist450S.groovy",
+            "LevoitOasisMist1000S.groovy", "LevoitSproutHumidifier.groovy",
+            "LevoitSuperior6000S.groovy", "LevoitHumidifierLib.groovy", "LevoitGeneric.groovy"])
+
+        and: "the infrastructure libraries and the non-ChildBase parent are out of scope"
+        !scopedFiles*.name.any { it in ["LevoitChildBaseLib.groovy", "LevoitDiagnosticsLib.groovy",
+                                         "VeSyncIntegration.groovy", "Notification Tile.groovy"] }
     }
 
     def "the parser sees the Core write helpers (method parsing is not vacuous)"() {
@@ -389,12 +550,12 @@ class CoreWriteInnerCodeGuardSpec extends Specification {
     }
 
     @Unroll
-    def "#name: every Core write is decided by httpOk, not the HTTP status"() {
+    def "#name: every child write is decided by httpOk, not the HTTP status"() {
         expect:
         violations(name, file.getText("UTF-8")) == []
 
         where:
-        file << coreFiles
+        file << scopedFiles
         name = file.name
     }
 
@@ -853,6 +1014,170 @@ def f(x, c, list) {
 def checkHttpResponse(action, resp) {
 	if (resp.status == 200) return true
 	return false
+}
+'''
+        expect:
+        violations("fixture", src) == []
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Fleet-wide shapes (the scope widened past the Core line)
+    // ---------------------------------------------------------------------------------------
+
+    def "must-catch V2/V5: the v2.11 humidifier sendModeRequest that decided from resp.status (LV600S, Dual 200S, 450S)"() {
+        given: "verbatim from LevoitLV600S.groovy at 7e5644a (the Core-only scope never scanned it)"
+        String src = '''
+private boolean sendModeRequest(String payloadValue, String userMode, boolean isRetry){
+    def resp = hubBypass("setHumidityMode", [mode: payloadValue], "setHumidityMode(${payloadValue})")
+    boolean bodyIsMap = resp?.data instanceof Map
+    def innerCode = bodyIsMap ? resp.data.result?.code : null
+    boolean ok = bodyIsMap && (resp?.status in [200,201,204]) && (innerCode == null || innerCode == 0)
+    if (ok) {
+        state.mode = userMode
+        device.sendEvent(name:"mode", value: userMode)
+        logInfo "Mode: ${userMode}"
+        return true
+    } else if (!isRetry) {
+        String alternate = (payloadValue == "auto") ? "humidity" : "auto"
+        return sendModeRequest(alternate, userMode, true)
+    } else {
+        reportWriteError("Mode rejected by both payload variants", [method:"setHumidityMode"])
+        return false
+    }
+}
+'''
+        when:
+        List<String> v = violations("fixture", src)
+
+        then:
+        v.any { it.contains("V2") && it.contains("sendModeRequest") }
+        v.any { it.contains("V5") && it.contains("sendModeRequest") }
+    }
+
+    def "must-catch V10 (S4): a failure branch that reports but does not return, then the commit"() {
+        given:
+        String src = '''
+def setDisplay(onOff) {
+    def resp = hubBypass("setDisplay", [screenSwitch: 1], "setDisplay")
+    if (!httpOk(resp)) { reportWriteFailure("Display write failed", resp, [method:"setDisplay"]) }
+    state.display = "on"
+    device.sendEvent(name:"displayOn", value:"on")
+}
+'''
+        expect:
+        violations("fixture", src).count { it.contains("V10") && it.contains("setDisplay") } == 2
+    }
+
+    def "must-catch V9 (S2): httpOk ORed with an inner-code test"() {
+        given:
+        String src = '''
+def setChildLock(onOff) {
+    def resp = hubBypass("setChildLock", [childLockSwitch: 1], "setChildLock")
+    if (httpOk(resp) || resp?.data?.code == 0) {
+        device.sendEvent(name:"childLock", value:"on")
+    }
+}
+'''
+        expect:
+        violations("fixture", src).any { it.contains("V9") && it.contains("setChildLock") }
+    }
+
+    def "must-catch V9: #shape"() {
+        expect:
+        violations("fixture", src).any { it.contains("V9") }
+
+        where:
+        shape                         | src
+        "return httpOk(r) || x"       | 'def f(x) {\n    def r = hubBypass("setLevel", [level: 1], "t")\n    return httpOk(r) || x\n}\n'
+        "ok = httpOk(r) || x"         | 'def f(x) {\n    def r = hubBypass("setLevel", [level: 1], "t")\n    boolean ok = httpOk(r) || x\n    if (ok) device.sendEvent(name:"level", value: 1)\n}\n'
+    }
+
+    def "must-not-catch V9: #shape (a negated httpOk in an OR only adds failure conditions)"() {
+        expect: "no V9 (V6 still judges the return true separately: a condition with || never gates)"
+        violations("fixture", src).every { !it.contains("V9") }
+
+        where:
+        shape                                  | src
+        "if (!httpOk(r) || x) return"          | 'def f(x) {\n    def r = hubBypass("setLevel", [level: 1], "t")\n    if (!httpOk(r) || x) { reportWriteError("x", [method:"f"]); return false }\n    return true\n}\n'
+        "boolean bad = ! httpOk(r) || x"       | 'def f(x) {\n    def r = hubBypass("setLevel", [level: 1], "t")\n    boolean bad = ! httpOk(r) || x\n    if (!httpOk(r)) return false\n    return true\n}\n'
+    }
+
+    def "must-catch V10 (S1): ok = httpOk(resp), then a commit gated on resp instead of ok"() {
+        given:
+        String src = '''
+def setMistLevel(level) {
+    def resp = hubBypass("setVirtualLevel", [levelIdx: 0, virtualLevel: 3, levelType: "mist"], "setMistLevel")
+    boolean ok = httpOk(resp)
+    if (resp) device.sendEvent(name:"mistLevel", value: 3)
+    return ok
+}
+'''
+        expect:
+        violations("fixture", src).any { it.contains("V10") && it.contains("setMistLevel") }
+    }
+
+    def "must-catch V10: #shape"() {
+        expect:
+        violations("fixture", src).any { it.contains("V10") }
+
+        where:
+        shape                                           | src
+        "state assignment after the write, ungated"     | 'def f() {\n    def r = hubBypass("setLevel", [level: 1], "t")\n    state.speed = "low"\n    if (httpOk(r)) logDebug "ok"\n}\n'
+        "state[key] commit gated on the reply, not httpOk" | 'def f(x) {\n    def r = hubBypass("setLevel", [level: 1], "t")\n    if (httpOk(r)) logDebug "ok"\n    if (r?.data) state["speed"] = "low"\n}\n'
+        "commit after a nested (non-top-level) early exit" | 'def f(x) {\n    def r = hubBypass("setLevel", [level: 1], "t")\n    if (x) { if (!httpOk(r)) return }\n    device.sendEvent(name:"level", value: 1)\n}\n'
+    }
+
+    def "must-not-catch V10: #shape"() {
+        expect:
+        violations("fixture", src) == []
+
+        where:
+        shape                                              | src
+        "commit inside if (httpOk)"                        | 'def f() {\n    def r = hubBypass("setLevel", [level: 1], "t")\n    if (httpOk(r)) { state.speed = "low"; device.sendEvent(name:"speed", value:"low") }\n}\n'
+        "commit after a top-level early exit"              | 'def f() {\n    def r = hubBypass("setLevel", [level: 1], "t")\n    if (!httpOk(r)) { reportWriteFailure("x", r, [method:"f"]); return }\n    state.speed = "low"\n    device.sendEvent(name:"speed", value:"low")\n}\n'
+        "commit gated on an ok variable"                   | 'def f() {\n    def r = hubBypass("setLevel", [level: 1], "t")\n    boolean ok = httpOk(r)\n    if (ok) device.sendEvent(name:"speed", value:"low")\n    return ok\n}\n'
+        "failure-branch bookkeeping"                       | 'def f() {\n    def r = hubBypass("setSwitch", [powerSwitch: 1], "t")\n    if (httpOk(r)) { device.sendEvent(name:"switch", value:"on") } else { state.remove("x"); state.powerOnPending = false }\n}\n'
+        "commits before the write are not write results"   | 'def f() {\n    state.lastSwitchSet = "on"\n    device.sendEvent(name:"info", value:"x")\n    def r = hubBypass("setSwitch", [powerSwitch: 1], "t")\n    return httpOk(r)\n}\n'
+        "state.x == comparison is not a commit"            | 'def f() {\n    def r = hubBypass("setLevel", [level: 1], "t")\n    if (!httpOk(r)) return false\n    return state.speed == "low"\n}\n'
+    }
+
+    def "must-not-catch V6: a pre-write short-circuit (C3 gate, dedup) returning true is not a write decision"() {
+        given:
+        String src = '''
+def doSetDisplayScreenSwitch(onOff) {
+    String canon = canonOnOff(onOff)
+    if (device.currentValue("displayOn") == canon) return true
+    if (stormDuplicate("display", canon, "setDisplay")) return true
+    def resp = hubBypass("setDisplay", [screenSwitch: 1], "setDisplay")
+    if (httpOk(resp)) { device.sendEvent(name:"displayOn", value: canon); return true }
+    reportWriteFailure("Display write failed", resp, [method:"setDisplay"])
+    return false
+}
+'''
+        expect:
+        violations("fixture", src) == []
+    }
+
+    def "must-not-catch: a diagnostic probe decided by bypassVerdict, reading its status field"() {
+        given:
+        String src = '''
+private Map runProbeMethod(String method){
+    def result = [httpStatus: -1]
+    def resp = hubBypass(method, [:], "captureDiagnostics/${method}")
+    Map v = bypassVerdict(resp)
+    result.httpStatus = v.status
+    return result
+}
+'''
+        expect:
+        violations("fixture", src) == []
+    }
+
+    def "must-not-catch V1: a parent's own sendBypassRequest definition is not a call"() {
+        given:
+        String src = '''
+def Boolean sendBypassRequest(equipment, payload, Closure closure) {
+    return true
 }
 '''
         expect:

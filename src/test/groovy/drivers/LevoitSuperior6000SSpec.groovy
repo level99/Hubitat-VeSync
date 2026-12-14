@@ -1003,10 +1003,13 @@ class LevoitSuperior6000SSpec extends HubitatSpec {
         testParent.allRequests.clear()
 
         when:
-        driver.setDisplay("on")
+        def ok = driver.setDisplay("on")
 
         then: "no API call was made"
         testParent.allRequests.findAll { it.method == "setDisplay" }.isEmpty()
+
+        and: "it reports that the display was not changed (false), not a success"
+        ok == false
 
         and: "an INFO log was emitted (not an ERROR)"
         testLog.infos.any { it.toLowerCase().contains("sleep") }
@@ -1436,8 +1439,10 @@ class LevoitSuperior6000SSpec extends HubitatSpec {
     }
 
     def "stopDrying() sends setDryingMode {dryingLevel: 0, exitDryState: 1} and never calls on()"() {
-        given:
+        given: "a drying cycle is running"
         settings.descriptionTextEnable = true
+        applyDrying(1, 1, 7200)
+        testParent.allRequests.clear()
 
         when:
         def ok = driver.stopDrying()
@@ -1452,8 +1457,10 @@ class LevoitSuperior6000SSpec extends HubitatSpec {
 
     @Unroll
     def "#command refused by VeSync (inner code -1) reports a failure and claims no success (BP29)"() {
-        given: "the cloud refuses the write at the device level"
+        given: "a drying cycle is running (so stopDrying sends) and the cloud refuses the write at the device level"
         settings.descriptionTextEnable = true
+        applyDrying(1, 1, 7200)
+        testParent.allRequests.clear()
         testParent.requestResponses = [TestParent.innerErrorResponse()]
 
         when:
@@ -1639,5 +1646,320 @@ class LevoitSuperior6000SSpec extends HubitatSpec {
         then:
         lastEventValue("mistLevel") == 3
         (lastEventValue("info") as String).contains("Mist: L3")
+    }
+
+    // -------------------------------------------------------------------------
+    // Dry-cycle command behaviour (live-verified on an LEH-S601S, 2026-12-14):
+    //   stop with a cycle running -> the cycle pauses and the unit ends OFF;
+    //   stop with NO cycle running -> accepted, and it turns the unit OFF (so it is not sent);
+    //   power-off / mode write during a cycle -> the cycle pauses;
+    //   power-on / mist write during a cycle -> drying continues, nothing changes;
+    //   a start can be refused with result.code 11017000 under top-level code 0.
+    // -------------------------------------------------------------------------
+
+    private int requestIndex(Closure match) {
+        testParent.allRequests.findIndexOf(match)
+    }
+
+    def "stopDrying() success reports switch off, lastSwitchSet off and dryingMode paused"() {
+        given: "a cycle is running (the unit reports powerSwitch 1)"
+        settings.descriptionTextEnable = true
+        applyDrying(1, 1, 7200)
+        assert lastEventValue("switch") == "on"
+        testParent.allRequests.clear()
+
+        when:
+        driver.stopDrying()
+
+        then:
+        lastEventValue("switch") == "off"
+        state.lastSwitchSet == "off"
+        lastEventValue("dryingMode") == "paused"
+        state.lastDryingMode == "paused"
+    }
+
+    def "stopDrying() then setMistLevel(5) powers the unit on (setSwitch 1) before the mist write"() {
+        given: "a cycle is running in manual mode"
+        applyDrying(1, 1, 7200)
+        driver.stopDrying()
+        testParent.allRequests.clear()
+
+        when:
+        driver.setMistLevel(5)
+
+        then: "a power-on is sent, and before the mist write"
+        int powerOn = requestIndex { it.method == "setSwitch" && it.data.powerSwitch == 1 }
+        int mist    = requestIndex { it.method == "setVirtualLevel" && it.data.virtualLevel == 5 }
+        powerOn >= 0
+        mist > powerOn
+    }
+
+    def "stopDrying() then toggle() sends power on"() {
+        given: "a cycle is running; the switch reads on"
+        applyDrying(1, 1, 7200)
+        driver.stopDrying()
+        testParent.allRequests.clear()
+
+        when:
+        driver.toggle()
+
+        then:
+        testParent.allRequests.any { it.method == "setSwitch" && it.data.powerSwitch == 1 }
+        !testParent.allRequests.any { it.method == "setSwitch" && it.data.powerSwitch == 0 }
+    }
+
+    def "stopDrying() with no cycle running sends nothing, returns true and logs why"() {
+        given: "the unit is on and the last poll reported a paused cycle (dryingState 2)"
+        settings.descriptionTextEnable = true
+        driver.applyStatus(humidifierStatusEnvelope(offStatus([powerSwitch: 1,
+            dryingMode: [dryingState: 2, autoDryingSwitch: 0, dryingLevel: 1, dryingRemain: 7200]])))
+        testParent.allRequests.clear()
+
+        when:
+        def ok = driver.stopDrying()
+
+        then: "no request at all: a stop now would turn the unit off"
+        ok == true
+        testParent.allRequests.isEmpty()
+
+        and: "the switch is left as reported and the no-op is explained"
+        lastEventValue("switch") == "on"
+        testLog.infos.any { it.contains("the drying cycle is not running (paused or done)") }
+    }
+
+    def "stopDrying() right after an accepted startDrying (no poll yet) is sent"() {
+        given: "the last poll reported no cycle; a start was then accepted"
+        applyDrying(0, 1)
+        driver.startDrying("2 hours")
+        testParent.allRequests.clear()
+
+        when:
+        driver.stopDrying()
+
+        then:
+        dryingWrites().size() == 1
+        dryingWrites()[0].data == [dryingLevel: 0, exitDryState: 1]
+    }
+
+    def "a poll that still reports the old (no-cycle) state right after a start keeps the start pending"() {
+        given:
+        applyDrying(0, 1)
+        driver.startDrying("2 hours")
+        assert state.dryingStartPendingAt == driver.now()
+
+        when: "a stale poll reports no cycle, then Stop Drying"
+        applyDrying(0, 1)
+        testParent.allRequests.clear()
+        driver.stopDrying()
+
+        then: "the stop is still sent"
+        dryingWrites()*.data == [[dryingLevel: 0, exitDryState: 1]]
+    }
+
+    def "a poll reporting the cycle running ends the pending start (the reported state decides from then on)"() {
+        given:
+        applyDrying(0, 1)
+        driver.startDrying("2 hours")
+
+        when:
+        applyDrying(1, 1, 7200)
+
+        then:
+        state.dryingStartPendingAt == null
+        state.lastDryingMode == "active"
+    }
+
+    def "a start no poll ever confirms stops counting as running after 3 minutes"() {
+        given: "a start accepted 180 s ago; no poll has reported dryingState since"
+        settings.descriptionTextEnable = true
+        applyDrying(0, 1)
+        state.dryingStartPendingAt = driver.now() - 180_000L
+        testParent.allRequests.clear()
+
+        when:
+        driver.stopDrying()
+
+        then: "nothing is sent"
+        testParent.allRequests.isEmpty()
+        testLog.infos.any { it.contains("the drying cycle is not running") }
+    }
+
+    def "a start accepted 179 s ago still counts as running"() {
+        given:
+        applyDrying(0, 1)
+        state.dryingStartPendingAt = driver.now() - 179_000L
+        testParent.allRequests.clear()
+
+        when:
+        driver.stopDrying()
+
+        then:
+        dryingWrites().size() == 1
+    }
+
+    def "off() during a cycle reports dryingMode paused; off() with no cycle leaves dryingMode alone"() {
+        given:
+        settings.descriptionTextEnable = true
+        if (drying) applyDrying(1, 1, 7200) else applyDrying(0, 1)
+        int dryingEventsBefore = testDevice.allEvents("dryingMode").size()
+
+        when:
+        driver.off()
+
+        then:
+        lastEventValue("switch") == "off"
+        lastEventValue("dryingMode") == expected
+        testDevice.allEvents("dryingMode").size() == dryingEventsBefore + (drying ? 1 : 0)
+
+        where:
+        drying | expected
+        true   | "paused"
+        false  | "idle"
+    }
+
+    def "setMode('auto') during a cycle reports dryingMode paused and leaves the unit on"() {
+        given:
+        applyDrying(1, 1, 7200)
+        testParent.allRequests.clear()
+
+        when:
+        def ok = driver.setMode("auto")
+
+        then:
+        ok == true
+        lastEventValue("dryingMode") == "paused"
+        lastEventValue("switch") == "on"
+        !testParent.allRequests.any { it.method == "setSwitch" }
+    }
+
+    def "a refused setMode during a cycle leaves dryingMode active"() {
+        given:
+        applyDrying(1, 1, 7200)
+        testParent.requestResponses = [TestParent.innerErrorResponse()]
+
+        when:
+        def ok = driver.setMode("auto")
+
+        then:
+        ok == false
+        lastEventValue("dryingMode") == "active"
+    }
+
+    def "on() and setMistLevel during a cycle leave dryingMode active"() {
+        given: "a cycle is running; the switch attribute reads off so on() really writes"
+        applyDrying(1, 1, 7200)
+        testDevice.events.add([name: "switch", value: "off"])
+        state.lastSwitchSet = "off"
+        int dryingEventsBefore = testDevice.allEvents("dryingMode").size()
+
+        when:
+        driver.on()
+        driver.setMistLevel(4)
+
+        then: "both writes went out"
+        testParent.allRequests.any { it.method == "setSwitch" && it.data.powerSwitch == 1 }
+        testParent.allRequests.any { it.method == "setVirtualLevel" && it.data.virtualLevel == 4 }
+
+        and: "no drying-state change"
+        testDevice.allEvents("dryingMode").size() == dryingEventsBefore
+        state.lastDryingMode == "active"
+    }
+
+    def "startDrying refused with result code 11017000 under top-level code 0 is a failure with VeSync's code and msg"() {
+        given: "the live refusal reply from the fixture"
+        settings.descriptionTextEnable = true
+        applyDrying(2, 0, 1659)
+        def reply = loadYamlFixture("LEH-S601S.yaml").replies.start_drying_refused as Map
+        testParent.requestResponses = [[status: 200, data: reply]]
+        int eventsBefore = testDevice.events.size()
+
+        when:
+        def ok = driver.startDrying("30 minutes")
+
+        then: "false, and the error carries VeSync's own code and message verbatim"
+        ok == false
+        testLog.errors.any { it.contains("Start drying write failed") && it.contains("11017000") && it.contains("request success") }
+
+        and: "nothing was emitted or remembered as started"
+        testDevice.events.size() == eventsBefore
+        state.dryingStartPendingAt == null
+        state.dryingLevel == 1
+        !testLog.infos.any { it.contains("Wick drying start requested") }
+    }
+
+    def "temperature: a 0 reading is skipped like a missing one; a real reading is emitted"() {
+        when:
+        driver.applyStatus(humidifierStatusEnvelope(offStatus([temperature: raw])))
+
+        then:
+        testDevice.allEvents("temperature").size() == (emitted ? 1 : 0)
+
+        where:
+        raw  | emitted
+        0    | false
+        null | false
+        683  | true
+    }
+
+    def "setMode returns true for a storm duplicate of a successful mode write, sending one request"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        testParent.allRequests.clear()
+
+        when:
+        def first = driver.setMode("manual")
+        def second = driver.setMode("manual")
+
+        then:
+        first == true
+        second == true
+        testParent.allRequests.findAll { it.method == "setHumidityMode" }.size() == 1
+    }
+
+    def "setMistLevel's sleep exit proceeds when its manual write is a storm duplicate"() {
+        given: "a manual write just succeeded, but the mode attribute still reads sleep"
+        testDevice.events.add([name: "switch", value: "on"])
+        driver.setMode("manual")
+        testDevice.events.add([name: "mode", value: "sleep"])
+        testParent.allRequests.clear()
+
+        when:
+        driver.setMistLevel(5)
+
+        then: "the duplicate manual write is skipped and the mist write still goes out"
+        !testParent.allRequests.any { it.method == "setHumidityMode" }
+        testParent.allRequests.any { it.method == "setVirtualLevel" && it.data.virtualLevel == 5 }
+        !testLog.warns.any { it.contains("could not exit sleep mode") }
+    }
+
+    def "setDisplay outside sleep returns true when the display already matches or the write succeeds, false when refused"() {
+        given:
+        testDevice.events.add([name: "mode", value: "manual"])
+        testDevice.events.add([name: "displayOn", value: "on"])
+
+        when:
+        def same = driver.setDisplay("on")
+        def changed = driver.setDisplay("off")
+        testDevice.events.add([name: "displayOn", value: "off"])
+        testParent.cannedResponse = TestParent.innerErrorResponse()
+        def refused = driver.setDisplay("on")
+
+        then:
+        same == true
+        changed == true
+        refused == false
+    }
+
+    def "Save Preferences keeps no driver state (preservedStateKeys is empty)"() {
+        given:
+        state.dryingLevel = 2
+        state.lastDryingMode = "active"
+
+        when:
+        driver.updated()
+
+        then:
+        state.dryingLevel == null
+        state.lastDryingMode == null
     }
 }

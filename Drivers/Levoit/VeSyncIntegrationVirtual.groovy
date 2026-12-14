@@ -589,15 +589,25 @@ import groovy.transform.Field
             if (data?.containsKey("green"))      snap.rgbNightLight.green      = data.green
             if (data?.containsKey("blue"))       snap.rgbNightLight.blue       = data.blue
             if (data?.containsKey("colorMode"))  snap.rgbNightLight.colorMode  = data.colorMode
+            if (data?.containsKey("speed"))      snap.rgbNightLight.speed      = data.speed
+            if (data?.containsKey("colorSliderLocation")) snap.rgbNightLight.colorSliderLocation = data.colorSliderLocation
         }
     ],
 
     "v2_humidifier": [
+        // LEH-S601S (live-verified 2026-12-14): a power-off or a mode write during a drying cycle
+        // pauses it (dryingState 1 -> 2, remain frozen); a power-on leaves it running.
         "setSwitch": { Map snap, Map data ->
-            if (data?.containsKey("powerSwitch")) snap.powerSwitch = data.powerSwitch
+            if (data?.containsKey("powerSwitch")) {
+                snap.powerSwitch = data.powerSwitch
+                if (data.powerSwitch == 0 && snap.dryingMode?.dryingState == 1) snap.dryingMode.dryingState = 2
+            }
         },
         "setHumidityMode": { Map snap, Map data ->
-            if (data?.containsKey("workMode")) snap.workMode = data.workMode
+            if (data?.containsKey("workMode")) {
+                snap.workMode = data.workMode
+                if (snap.dryingMode?.dryingState == 1) snap.dryingMode.dryingState = 2
+            }
         },
         "setVirtualLevel": { Map snap, Map data ->
             if (data?.containsKey("virtualLevel")) {
@@ -619,12 +629,14 @@ import groovy.transform.Field
                 snap.dryingMode = snap.dryingMode ?: [:]
                 snap.dryingMode.autoDryingSwitch = data.autoDryingSwitch
             }
-            // LEH-S601S drying cycle (live-verified 2026-12-13): {dryingLevel:1|2} starts a cycle and
-            // the unit powers itself on; {dryingLevel:0, exitDryState:1} pauses it and the unit ends off.
+            // LEH-S601S drying cycle (live-verified 2026-12-13/14): {dryingLevel:1|2} starts a cycle and
+            // the unit powers itself on; {dryingLevel:0, exitDryState:1} pauses a running cycle, and
+            // the unit ends off. With no cycle running the stop still turns the unit off and leaves
+            // the drying state as it was.
             if (data?.containsKey("dryingLevel")) {
                 snap.dryingMode = snap.dryingMode ?: [:]
                 if (data.exitDryState == 1 || data.dryingLevel == 0) {
-                    snap.dryingMode.dryingState = 2   // paused; dryingRemain stays frozen
+                    if (snap.dryingMode.dryingState == 1) snap.dryingMode.dryingState = 2   // paused; remain frozen
                     snap.powerSwitch = 0
                 } else {
                     snap.dryingMode.dryingState = 1

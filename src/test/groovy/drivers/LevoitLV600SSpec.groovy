@@ -1325,4 +1325,45 @@ class LevoitLV600SSpec extends HubitatSpec {
         and: "no setVirtualLevel mist command was sent"
         testParent.allRequests.every { it.method != "setVirtualLevel" }
     }
+
+    // A refusal carried only in the top-level code (result null, or an inner code 0) is a failed
+    // write, and it says nothing about the firmware variant: no alternate-value retry, no mode,
+    // no cached variant. Only a device-level (inner) rejection of the mode value retries.
+    @Unroll
+    def "setMode('auto') refused for a reason other than the mode value (#label) fails with no retry, no mode and no cached variant"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        settings.descriptionTextEnable = false
+        testParent.requestResponses = [[status: 200, data: body]]
+
+        when:
+        def ok = driver.sendModeRequest("auto", "auto", false)
+
+        then:
+        ok == false
+        testParent.allRequests.findAll { it.method == "setHumidityMode" }*.data*.mode == ["auto"]
+        !eventEmitted("mode", "auto")
+        state.firmwareVariant == null
+        testLog.errors.any { it.contains("Mode write failed: auto") }
+
+        where:
+        label                 | body
+        "result null"         | [code: -11000000, msg: "refused", result: null]
+        "inner code 0"        | [code: -11000000, msg: "refused", result: [code: 0]]
+        "device off"          | [code: 0, msg: "request success", result: [code: 11005000]]
+    }
+
+    def "setMode('auto') with an inner rejection of 'auto' still retries 'humidity' and caches alt"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        testParent.requestResponses = [TestParent.innerErrorResponse()]
+
+        when:
+        driver.setMode("auto")
+
+        then:
+        testParent.allRequests.findAll { it.method == "setHumidityMode" }*.data*.mode == ["auto", "humidity"]
+        state.firmwareVariant == "alt"
+        eventEmitted("mode", "auto")
+    }
 }

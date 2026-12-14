@@ -89,6 +89,7 @@ class PyvesyncCoverageSpec extends Specification {
         [label: "Dual200S",        ourFile: "LUH-D301S.yaml",      pyFile: "Dual200S.yaml"],
         [label: "LV600S",          ourFile: "LUH-A602S.yaml",      pyFile: "LUH-A602S-WUS.yaml"],
         [label: "OasisMist450S",   ourFile: "LUH-O451S-WUS.yaml",  pyFile: "LUH-O451S-WUS.yaml"],
+        [label: "OasisMist450S-WEU", ourFile: "LUH-O451S-WEU.yaml", pyFile: "LUH-O451S-WEU.yaml"],
 
         // ----- Fans -----
         [label: "TowerFan",        ourFile: "LTF-F422S.yaml",      pyFile: "LTF-F422S.yaml"],

@@ -151,6 +151,10 @@ metadata {
 // VeSyncHumid1000S toggle_switch: {powerSwitch: int(toggle), switchIdx: 0}
 // Different from VeSyncHumid200300S which uses {enabled: bool, id: 0}
 Map powerPayload(boolean on){ [powerSwitch: on ? 1 : 0, switchIdx: 0] }
+// LevoitHumidifier hook: state keys kept across Save Preferences (updated() clears the rest).
+List preservedStateKeys(){ [] }
+// LevoitHumidifier hook after a successful power write: nothing else changes with power here.
+void afterPowerWrite(boolean on){ }
 
 // toggle: provided by #include level99.LevoitHumidifier
 

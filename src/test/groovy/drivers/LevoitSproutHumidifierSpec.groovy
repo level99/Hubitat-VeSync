@@ -1000,7 +1000,50 @@ class LevoitSproutHumidifierSpec extends HubitatSpec {
         req.data.nightLightSwitch == 1
 
         where:
-        badBr << ["abc", "", true]
+        badBr << ["abc", true]
+    }
+
+    // A blank Rule Machine slot ("" or whitespace) is "not given", like null: the nightlight
+    // comes back at the remembered level, which it does not overwrite. It used to coerce to 0,
+    // take the 50 floor and store 50 as the remembered level.
+    def "setNightlight('on', '#blank') restores the remembered brightness and keeps it"() {
+        given: "the remembered level is 35"
+        settings.descriptionTextEnable = false
+        state.nightlightLastBrightness = 35
+
+        when:
+        driver.setNightlight("on", blank)
+
+        then:
+        def req = testParent.allRequests.find { it.method == "setLightStatus" }
+        req.data.brightness == 35
+        req.data.nightLightSwitch == 1
+        state.nightlightLastBrightness == 35
+
+        where:
+        blank << ["", "   "]
+    }
+
+    def "setNightlight('on', 60, '') treats a blank color temperature as not given (3500 K)"() {
+        when:
+        driver.setNightlight("on", 60, "")
+
+        then:
+        def req = testParent.allRequests.find { it.method == "setLightStatus" }
+        req.data.brightness == 60
+        req.data.colorTemperature == 3500
+    }
+
+    def "setDryingMode logs the Dry Mode: Power Off setting and writes autoDryingSwitch"() {
+        given:
+        settings.descriptionTextEnable = true
+
+        when:
+        driver.setDryingMode("on")
+
+        then:
+        testParent.allRequests.find { it.method == "setDryingMode" }?.data == [autoDryingSwitch: 1]
+        testLog.infos.any { it.contains("Dry Mode: Power Off set: on") }
     }
 
     def "BP26: setNightlight('on', '55.7') does not throw; brightness truncates to 55"() {

@@ -61,9 +61,13 @@ those already apply repo-wide — this is repo-local *doc* discipline.
 ## Mechanical enforcers (the [enforced] half)
 
 - **RULE59** (`tests/lint_rules/docverify.py`) — the index docs name only things that exist:
-  the BP-catalog title range equals its highest entry; every cited `RULE<N>` resolves to a real
-  `def check_rule<N>`; relative `.md` cross-references resolve on disk.
+  the BP-catalog title range equals its highest entry, and a catalog with entries but no title
+  range FAILs; every cited `RULE<N>` (or letter-suffixed `RULE<N>c`) resolves to a module-level
+  `def check_rule<N>_<suffix>` or bare `def check_rule<N>` (read from the Python AST; in a
+  lettered series, where `check_rule<N>b_…` exists, `RULE<N>a` names the unsuffixed rule), and an
+  empty rule inventory FAILs; relative `.md` cross-references resolve on disk.
 - **RULE18 / RULE19 / RULE21** — driver ↔ manifest ↔ `README.md` / `readme.md` existence + consistency.
+- **RULE65** — `README.md`'s manual-install library table lists exactly the files in `Drivers/Levoit/` that declare `library(`.
 - **RULE20** — per-driver `version:` lockstep with `levoitManifest.json`.
 - **`docs/BUG-PATTERNS.md`** — the canonical bug-pattern catalog (rule 1's home; cited by number everywhere).
 

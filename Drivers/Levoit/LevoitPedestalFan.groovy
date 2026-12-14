@@ -317,7 +317,9 @@ def setMode(mode){
     // out-of-window re-request always fires, so a drifted cloud state stays correctable from
     // Hubitat (see isDuplicateWrite). The turningOn/powerOnPending guard keeps an in-flight
     // power-on's establishment write from being suppressed. Layers 1+2 are the primary storm fix.
-    if (stormDuplicate("mode", m, "setMode")) return false
+    // Returns true: an identical mode write succeeded within the window (a failed one clears the
+    // slot), so the mode is in place.
+    if (stormDuplicate("mode", m, "setMode")) return true
     // Map user-facing "sleep" to API "advancedSleep" (pyvesync device_map.py + HA finding #d)
     String apiMode = (m == "sleep") ? "advancedSleep" : m
     def resp = hubBypass("setFanMode", [workMode: apiMode], "setFanMode(${apiMode})")
@@ -325,9 +327,14 @@ def setMode(mode){
         state.mode = m   // store user-facing label, not API literal
         device.sendEvent(name:"mode", value: m)
         logInfo "Mode: ${m}"
+        // BP30: a mode change changes the speed the fan runs at, so a level write recorded before
+        // it must not dedup the next identical one (FanLib fanLevelSlotAfterMode).
+        clearDuplicateWriteUnless("fanLevel", fanLevelSlotAfterMode(m))
+        return true
     } else {
         clearDuplicateWrite("mode")   // B1: failed write must not suppress an immediate retry
         reportWriteError("Mode write failed: ${m}", [method:"setFanMode"])
+        return false
     }
 }
 

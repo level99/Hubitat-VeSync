@@ -464,6 +464,93 @@ class LevoitGenericSpec extends HubitatSpec {
         setPowerReq.data.powerSwitch == 1
     }
 
+    // The V2 setSwitch attempt is a probe: a refusal that sends the driver to V1 setPower (inner
+    // -1, or a request refused at the top level) is DEBUG only, and a fallback that succeeds
+    // logs no ERROR at all. Only the final failure is reported.
+    @Unroll
+    def "#command falls back to setPower quietly when setSwitch is refused (#label)"() {
+        given:
+        settings.descriptionTextEnable = true
+        testParent.requestResponses = [[status: 200, data: body]]
+
+        when:
+        command == "on" ? driver.on() : driver.off()
+
+        then: "setPower was sent and succeeded"
+        testParent.allRequests*.method == ["setSwitch", "setPower"]
+        lastEventValue("switch") == (command == "on" ? "on" : "off")
+
+        and: "the refused probe logged no ERROR"
+        testLog.errors.isEmpty()
+
+        where:
+        command | label                   | body
+        "on"    | "top-level code"        | [code: -11004000, msg: "Method not found", result: null]
+        "off"   | "top-level code"        | [code: -11004000, msg: "Method not found", result: null]
+        "on"    | "inner code -1"         | [code: 0, result: [code: -1]]
+    }
+
+    @Unroll
+    def "on() does not fall back for a non-method refusal (top-level code #code) and reports it"() {
+        given:
+        testParent.requestResponses = [[status: 200, data: [code: code, msg: "refused", result: null]]]
+
+        when:
+        driver.on()
+
+        then:
+        testParent.allRequests*.method == ["setSwitch"]
+        testLog.errors.any { it.contains("outer code ${code}") }
+        testLog.errors.any { it.contains("Power on failed") }
+
+        where: "rate limit, token / auth and device-offline codes from pyvesync utils/errors.py; -11300030 and -11201022 match by base code"
+        code << [-11003000, -16906000, -11001000, -11201000, -11202000, -11300000, -11300027, -11302000, -11300030, -11201022]
+    }
+
+    def "on() reports the final failure once when both setSwitch and setPower are refused"() {
+        given:
+        testParent.requestResponses = [[status: 200, data: [code: -11000000, result: null]],
+                                       [status: 200, data: [code: -11000000, result: null]]]
+
+        when:
+        driver.on()
+
+        then: "one outer-code ERROR (from the setPower reply) plus the failure line"
+        testLog.errors.findAll { it.contains("outer code") }.size() == 1
+        testLog.errors.any { it.contains("setPower V1 fallback also failed") }
+    }
+
+    def "update(): a purifier probe refused at the top level is quiet when the humidifier read succeeds"() {
+        given:
+        testParent.requestResponses = [
+            [status: 200, data: [code: -11000000, msg: "refused", result: null]],
+            TestParent.successResponse([powerSwitch: 1, humidity: 44, targetHumidity: 50])
+        ]
+
+        when:
+        driver.update()
+
+        then: "both reads were sent, the humidifier data applied, and no ERROR was logged"
+        testParent.allRequests*.method == ["getPurifierStatus", "getHumidifierStatus"]
+        lastEventValue("humidity") == 44
+        testLog.errors.isEmpty()
+    }
+
+    def "update(): when both reads fail, the final (humidifier) refusal is reported"() {
+        given:
+        testParent.requestResponses = [
+            [status: 200, data: [code: -11000000, result: null]],
+            [status: 200, data: [code: -11000001, result: null]]
+        ]
+
+        when:
+        driver.update()
+
+        then:
+        !testLog.errors.any { it.contains("outer code -11000000") }
+        testLog.errors.any { it.contains("outer code -11000001") }
+    }
+
     // -------------------------------------------------------------------------
     // SwitchLevel 2-arg overload
     // -------------------------------------------------------------------------

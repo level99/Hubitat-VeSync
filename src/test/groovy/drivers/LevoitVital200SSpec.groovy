@@ -1635,4 +1635,106 @@ class LevoitVital200SSpec extends HubitatSpec {
         ((state.errorHistory ?: [:]) as Map).values().flatten().isEmpty()
         testLog.debugs.any { it.contains("outer code -11300030") && it.contains("known network outage") }
     }
+
+    // BP30 cross-slot (shared LevoitVitalPurifier lib): a speed write also sets manual mode and a
+    // mode change sets the speed the purifier runs at, so within the 2 s dedup window a command
+    // repeated after a different one in between is a change, not a duplicate.
+    private List<String> vitalWrites() {
+        testParent.allRequests.findAll { it.method in ["setLevel", "setPurifierMode"] }.collect {
+            it.method == "setLevel" ? "speed:${it.data.manualSpeedLevel}" : "mode:${it.data.workMode}"
+        }
+    }
+
+    def "#seq within the dedup window sends #expected"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        state.speed = "low"; state.mode = "manual"
+        testParent.allRequests.clear()
+
+        when:
+        seq.each { cmd ->
+            if (cmd.startsWith("level")) driver.setLevel(cmd.substring(5) as Integer)
+            else if (cmd in ["low", "medium", "high", "max"]) driver.setSpeed(cmd)
+            else driver.setMode(cmd)
+        }
+
+        then:
+        vitalWrites() == expected
+
+        where: "Vital 200S fan levels: low 2, high 4 (level 1 is the setLevel(25) band)"
+        seq                              | expected
+        ["low", "auto", "low"]           | ["speed:2", "mode:auto", "speed:2"]
+        ["auto", "low", "auto"]          | ["mode:auto", "speed:2", "mode:auto"]
+        ["level25", "auto", "level25"]   | ["speed:1", "mode:auto", "speed:1"]
+        ["high", "level25", "high"]      | ["speed:4", "speed:1", "speed:4"]
+        ["low", "low"]                   | ["speed:2"]
+        ["auto", "auto"]                 | ["mode:auto"]
+    }
+
+    // A poll in sleep mode leaves state.speed "sleep", which is not a manual speed: a manual mode
+    // write must not keep the "speed" slot on it, or a setSpeed("sleep") right after is dropped.
+    def "setSpeed('sleep') -> (poll: speed sleep) -> setMode('manual') -> setSpeed('sleep') sends the second sleep write"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        state.mode = "manual"; state.speed = "low"
+        testParent.allRequests.clear()
+
+        when:
+        driver.setSpeed("sleep")
+        state.speed = "sleep"
+        driver.setMode("manual")
+        driver.setSpeed("sleep")
+
+        then:
+        testParent.allRequests.findAll { it.method == "setPurifierMode" }*.data*.workMode == ["sleep", "sleep"]
+        lastEventValue("mode") == "sleep"
+    }
+
+    def "setMode('sleep') then setSpeed('sleep') reports speed on although the mode write is a storm duplicate"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        driver.setMode("sleep")
+        testParent.allRequests.clear()
+        int speedEventsBefore = testDevice.allEvents("speed").size()
+
+        when:
+        driver.setSpeed("sleep")
+
+        then:
+        !testParent.allRequests.any { it.method == "setPurifierMode" }
+        testDevice.allEvents("speed").size() == speedEventsBefore + 1
+        lastEventValue("speed") == "on"
+    }
+
+    def "setSpeed returns true on success and for a repeated identical write, false for a refused write"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+
+        when:
+        def first = driver.setSpeed("medium")
+        def dup = driver.setSpeed("medium")
+        testParent.cannedResponse = TestParent.innerErrorResponse()
+        def refused = driver.setSpeed("high")
+
+        then:
+        first == true
+        dup == true
+        refused == false
+    }
+
+    def "setMode returns true for a storm duplicate and false for a refused write"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+
+        when:
+        def first = driver.setMode("auto")
+        def dup = driver.setMode("auto")
+        testParent.cannedResponse = TestParent.innerErrorResponse()
+        def refused = driver.setMode("sleep")
+
+        then:
+        first == true
+        dup == true
+        refused == false
+    }
 }

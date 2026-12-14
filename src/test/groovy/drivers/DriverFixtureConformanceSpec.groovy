@@ -34,6 +34,8 @@ import support.HubitatSpec
  *   off      — true to start with switch=off (default: switch=on, so auto-on guards
  *              do not add a power write and C3 gates do not suppress the write)
  *   state    — Map merged into driver state before the call (e.g. hardware variant)
+ *   exact    — true to also compare the data VALUES: every matching request's data must equal
+ *              the fixture's payload.data (for payloads whose values the driver computes)
  *   waive    — reason string; the operation is not driven
  *   mismatch — [why: <reported finding>, sends: <method the driver sends>,
  *              keys: [<data keys the driver sends>]] for a known, reported mismatch
@@ -165,7 +167,8 @@ class DriverFixtureConformanceSpec extends HubitatSpec {
             set_humidity_mode:       [call: { d -> d.setMode("humidity") }],
             start_drying_2_hours:    [off: true, call: { d -> d.startDrying("2 hours") }],
             start_drying_30_minutes: [off: true, call: { d -> d.startDrying("30 minutes") }],
-            stop_drying:             [call: { d -> d.stopDrying() }],
+            // stopDrying is sent only while a cycle runs (with none, it would turn the unit off).
+            stop_drying:             [state: [lastDryingMode: "active"], call: { d -> d.stopDrying() }],
             update:                  [call: { d -> d.update() }],
         ]],
         "LEH-B381S-WUS.yaml": [driver: "LevoitSproutHumidifier.groovy", ops: [
@@ -184,8 +187,9 @@ class DriverFixtureConformanceSpec extends HubitatSpec {
             turn_off_automatic_stop: [call: { d -> d.setAutoStop("off") }],
             turn_on_drying_mode:     [call: { d -> d.setDryingMode("on") }],
             turn_off_drying_mode:    [call: { d -> d.setDryingMode("off") }],
-            set_nightlight_on:       [call: { d -> d.setNightlight("on", 80, 3500) }],
-            set_nightlight_off:      [call: { d -> d.setNightlight("off", 0, 3500) }],
+            turn_on_nightlight:        [call: { d -> d.setNightlight("on") }],
+            turn_off_nightlight:       [call: { d -> d.setNightlight("off") }],
+            set_nightlight_brightness: [call: { d -> d.setNightlight("on", 50) }],
             update:                  [call: { d -> d.update() }],
         ]],
         "LUH-M101S-WUS.yaml": [driver: "LevoitOasisMist1000S.groovy", ops: [
@@ -297,6 +301,14 @@ class DriverFixtureConformanceSpec extends HubitatSpec {
             turn_on_automatic_stop:     [call: { d -> d.setAutoStop("on") }],
             turn_off_automatic_stop:    [call: { d -> d.setAutoStop("off") }],
             update:                     [call: { d -> d.update() }],
+        ]],
+        // The EU variant's RGB nightlight; the commands are gated to that variant.
+        "LUH-O451S-WEU.yaml": [driver: "LevoitOasisMist450S.groovy", ops: [
+            // exact: the RGB, brightness and slider are computed by the driver, so values are compared.
+            set_rgb_nightlight:         [exact: true, state: [deviceType: "LUH-O451S-WEU"], call: { d -> d.setColor([hue: 3, saturation: 100, level: 100]) }],
+            turn_off_rgb_nightlight:    [exact: true, state: [deviceType: "LUH-O451S-WEU", nightlightHue: 10.8, nightlightSaturation: 100,
+                                                          nightlightBrightness: 40, nightlightColorMode: "color"],
+                                         call: { d -> d.setNightlightSwitch("off") }],
         ]],
 
         // ----- Fans -----
@@ -470,6 +482,14 @@ class DriverFixtureConformanceSpec extends HubitatSpec {
         } else {
             assert problem == null :
                 "${fixtureFile} ${opName}: ${problem}\n  driver: Drivers/Levoit/${fixtureEntry.driver}"
+            if (opEntry.exact) {
+                Map fixtureData = ((((new Yaml().load(new File(FIXTURE_DIR, fixtureFile as String).text) as Map)
+                    .requests as Map)[opName] as Map).payload as Map).data as Map
+                sent.findAll { it.method == fixtureMethod }.each { Map req ->
+                    assert (req.data as Map) == fixtureData :
+                        "${fixtureFile} ${opName}: data values differ: driver ${req.data}, fixture ${fixtureData}"
+                }
+            }
         }
 
         where:

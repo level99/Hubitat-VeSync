@@ -29,10 +29,11 @@
  *
  *  IMPORTANT: pyvesync PR #505 ("fix: set correct auto mode for LV600S")
  *    reports that LUH-A602S-WEU requires mode:"humidity" (not mode:"auto") to
- *    switch into auto mode. This PR is OPEN and unmerged as of 2026-04-27.
+ *    switch into auto mode. The PR was closed without merging (2026-07-11).
  *    The canonical pyvesync fixture (LUH-A602S-WUS.yaml, commit c98729c) uses
- *    mode:"auto". We follow the canonical fixture. If auto mode fails on your
- *    device, this is the suspected cause -- please report with a debug log.
+ *    mode:"auto". setMode("auto") sends "auto" first and, when the humidifier
+ *    refuses that mode value, retries once with "humidity" and remembers which
+ *    one it accepts (see sendModeRequest).
  *    See: https://github.com/webdjoe/pyvesync/pull/505
  *
  *  CLASS NOTE (naming trap): LUH-A602S uses VeSyncHumid200300S (same class as Classic
@@ -134,6 +135,10 @@ metadata {
 // Humidifier switch payload: {enabled: bool, id: 0}
 // NOT purifier shape {powerSwitch: int, switchIdx: 0}
 Map powerPayload(boolean on){ [enabled: on, id: 0] }
+// LevoitHumidifier hook: state keys kept across Save Preferences (updated() clears the rest).
+List preservedStateKeys(){ [] }
+// LevoitHumidifier hook after a successful power write: nothing else changes with power here.
+void afterPowerWrite(boolean on){ }
 
 
 // ---------- Mode ----------
@@ -152,7 +157,7 @@ Map powerPayload(boolean on){ [enabled: on, id: 0] }
 //     state.firmwareVariant is cleared in updated() so firmware updates get re-detected.
 //   Read-path: normalize "auto", "autoPro", "humidity" -> "auto" in user-facing attribute.
 //     This ensures the mode attribute is consistent across firmware variants.
-//   Source: https://github.com/webdjoe/pyvesync/pull/505 (pyvesync PR #505, open 2026-04-27);
+//   Source: https://github.com/webdjoe/pyvesync/pull/505 (pyvesync PR #505, closed without merging 2026-07-11);
 //     https://raw.githubusercontent.com/webdjoe/pyvesync/master/src/tests/api/
 //       vesynchumidifier/LUH-A602S-WUS.yaml (commit c98729c, set_auto_mode payload).
 //   Refutation: community user reports auto mode broken even after fallback to "humidity"
@@ -198,13 +203,8 @@ def setMode(mode){
 // isRetry      -- true when this is the alternate-payload retry (prevents infinite recursion).
 private boolean sendModeRequest(String payloadValue, String userMode, boolean isRetry){
     def resp = hubBypass("setHumidityMode", [mode: payloadValue], "setHumidityMode(${payloadValue})")
-    // Type-guard before the .result read: a non-JSON error body makes resp.data a String, and
-    // resp?.data?.result?.code would then throw MissingPropertyException. A non-Map body is not
-    // a success -> bodyIsMap gates ok to false (clean retry/fail, never a raw stack-trace crash).
-    boolean bodyIsMap = resp?.data instanceof Map
-    def innerCode = bodyIsMap ? resp.data.result?.code : null
-    boolean ok = bodyIsMap && (resp?.status in [200,201,204]) && (innerCode == null || innerCode == 0)
-    if (ok) {
+    // httpOk is the shared success check (it also rejects a non-zero top-level code).
+    if (httpOk(resp)) {
         String detectedVariant = (payloadValue == "auto") ? "std" : "alt"
         if (state.firmwareVariant != detectedVariant) {
             state.firmwareVariant = detectedVariant
@@ -214,7 +214,18 @@ private boolean sendModeRequest(String payloadValue, String userMode, boolean is
         device.sendEvent(name:"mode", value: userMode)
         logInfo "Mode: ${userMode}"
         return true
-    } else if (!isRetry) {
+    }
+    // Only a device-level refusal of the mode value (inner code, e.g. 11000000 "Mode value
+    // invalid") says which firmware variant this is. A refused request (non-zero top-level code),
+    // an HTTP failure, a non-JSON body or a device-off refusal (11005000, BYPASS_DEVICE_IS_OFF)
+    // says nothing about it: report it, with no retry of the alternate value and no variant cached.
+    Map verdict = bypassVerdict(resp)
+    def innerCode = verdict.inner
+    if (verdict.kind != "inner" || isDeviceOffResp(resp)) {
+        reportWriteError("Mode write failed: ${userMode}", [method:"setHumidityMode"])
+        return false
+    }
+    if (!isRetry) {
         // Canonical payload rejected -- try alternate once
         String alternate = (payloadValue == "auto") ? "humidity" : "auto"
         logDebug "setMode(${userMode}): payload '${payloadValue}' rejected (inner code: ${innerCode}); trying alternate firmware variant '${alternate}'"

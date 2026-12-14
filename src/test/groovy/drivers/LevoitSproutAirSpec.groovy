@@ -1519,4 +1519,45 @@ class LevoitSproutAirSpec extends HubitatSpec {
         then: "setMode succeeded -> speed emitted"
         lastEventValue("speed") == "sleep"
     }
+
+    // BP30 Layer 3 (shared LevoitV2Air lib, same contract as EverestAir): the mode and fanSpeed
+    // dedup slots stay consistent, and a storm duplicate counts as success for setSpeed's emit.
+    private List<String> v2AirWrites() {
+        testParent.allRequests.findAll { it.method in ["setLevel", "setPurifierMode"] }.collect {
+            it.method == "setLevel" ? "speed:${it.data.manualSpeedLevel}" : "mode:${it.data.workMode}"
+        }
+    }
+
+    def "#first -> #second -> #first within the window sends all three writes"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        testParent.allRequests.clear()
+
+        when:
+        [first, second, first].each { cmd -> cmd == "low" ? driver.setSpeed("low") : driver.setMode("auto") }
+
+        then:
+        v2AirWrites() == expected
+
+        where:
+        first  | second | expected
+        "low"  | "auto" | ["speed:1", "mode:auto", "speed:1"]
+        "auto" | "low"  | ["mode:auto", "speed:1", "mode:auto"]
+    }
+
+    def "setMode('sleep') then setSpeed('sleep') emits speed 'sleep' although the mode write is a storm duplicate"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        driver.setMode("sleep")
+        testParent.allRequests.clear()
+        int speedEventsBefore = testDevice.allEvents("speed").size()
+
+        when:
+        driver.setSpeed("sleep")
+
+        then:
+        !testParent.allRequests.any { it.method == "setPurifierMode" }
+        testDevice.allEvents("speed").size() == speedEventsBefore + 1
+        lastEventValue("speed") == "sleep"
+    }
 }

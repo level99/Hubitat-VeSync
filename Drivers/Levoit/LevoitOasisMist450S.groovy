@@ -208,15 +208,24 @@ metadata {
 
 // Lifecycle, refresh, toggle, update (0/1/2-arg), hubBypass, httpOk
 // are provided by #include level99.LevoitHumidifier (LevoitHumidifierLib.groovy).
-// NOTE: lib updated() calls state.clear(), which also clears state.firmwareVariant and
-//   state.rgbNightlightSetTime -- firmware re-detection and 180s stale-data gate reset
-//   both happen automatically on updated().
+// NOTE: lib updated() clears state except the keys preservedStateKeys() lists (the stored RGB
+//   nightlight). state.firmwareVariant and state.rgbNightlightSetTime are cleared, so firmware
+//   re-detection and the 180s stale-data gate reset both happen automatically on updated().
 
 // ---------- Power ----------
 // Power on/off provided by #include level99.LevoitHumidifier; payload supplied via this hook.
 // Humidifier switch payload: {enabled: bool, id: 0}
 // NOT purifier shape {powerSwitch: int, switchIdx: 0}
 Map powerPayload(boolean on){ [enabled: on, id: 0] }
+// LevoitHumidifier hook: state keys kept across Save Preferences (updated() clears the rest).
+// The stored RGB nightlight (WEU) color, level, mode, animation speed and slider position, which
+// every nightlight write resends; losing them would make the next toggle change the light.
+List preservedStateKeys(){ NIGHTLIGHT_STATE_KEYS }
+// LevoitHumidifier hook after a successful power write: nothing else changes with power here.
+void afterPowerWrite(boolean on){ }
+@groovy.transform.Field static final List NIGHTLIGHT_STATE_KEYS = [
+    "nightlightHue", "nightlightSaturation", "nightlightBrightness", "nightlightColorMode",
+    "nightlightSpeed", "nightlightSliderLocation"]
 
 
 // ---------- Mode ----------
@@ -279,13 +288,8 @@ def setMode(mode){
 // isRetry      -- true when this is the alternate-payload retry (prevents infinite recursion).
 private boolean sendModeRequest(String payloadValue, String userMode, boolean isRetry){
     def resp = hubBypass("setHumidityMode", [mode: payloadValue], "setHumidityMode(${payloadValue})")
-    // Type-guard before the .result read: a non-JSON error body makes resp.data a String, and
-    // resp?.data?.result?.code would then throw MissingPropertyException. A non-Map body is not
-    // a success -> bodyIsMap gates ok to false (clean retry/fail, never a raw stack-trace crash).
-    boolean bodyIsMap = resp?.data instanceof Map
-    def innerCode = bodyIsMap ? resp.data.result?.code : null
-    boolean ok = bodyIsMap && (resp?.status in [200,201,204]) && (innerCode == null || innerCode == 0)
-    if (ok) {
+    // httpOk is the shared success check (it also rejects a non-zero top-level code).
+    if (httpOk(resp)) {
         String detectedVariant = (payloadValue == "auto") ? "std" : "alt"
         if (state.firmwareVariant != detectedVariant) {
             state.firmwareVariant = detectedVariant
@@ -295,7 +299,18 @@ private boolean sendModeRequest(String payloadValue, String userMode, boolean is
         device.sendEvent(name:"mode", value: userMode)
         logInfo "Mode: ${userMode}"
         return true
-    } else if (!isRetry) {
+    }
+    // Only a device-level refusal of the mode value (inner code, e.g. 11000000 "Mode value
+    // invalid") says which firmware variant this is. A refused request (non-zero top-level code),
+    // an HTTP failure, a non-JSON body or a device-off refusal (11005000, BYPASS_DEVICE_IS_OFF)
+    // says nothing about it: report it, with no retry of the alternate value and no variant cached.
+    Map verdict = bypassVerdict(resp)
+    def innerCode = verdict.inner
+    if (verdict.kind != "inner" || isDeviceOffResp(resp)) {
+        reportWriteError("Mode write failed: ${userMode}", [method:"setHumidityMode"])
+        return false
+    }
+    if (!isRetry) {
         // Canonical payload rejected -- try alternate once
         String alternate = (payloadValue == "auto") ? "humidity" : "auto"
         logDebug "setMode(${userMode}): payload '${payloadValue}' rejected (inner code: ${innerCode}); trying alternate firmware variant '${alternate}'"
@@ -423,6 +438,9 @@ private boolean isRgbVariant(){
 //   state.nightlightSaturation   0-100, full precision
 //   state.nightlightBrightness   40-100
 //   state.nightlightColorMode    the device's mode: white | color | flow | marquee
+//   state.nightlightSpeed        the animation speed the device reported (flow / marquee)
+//   state.nightlightSliderLocation  the colorSliderLocation the device reported or a color
+//                                pick sent; switch-only writes resend it as-is
 // Explicit null checks, not elvis: a stored saturation of 0 (white) is a real value.
 private BigDecimal storedNightlightNumber(raw, BigDecimal fallback, BigDecimal lo, BigDecimal hi){
     BigDecimal v = fallback
@@ -437,6 +455,8 @@ private BigDecimal storedNightlightHueDeg(){ storedNightlightNumber(state.nightl
 private BigDecimal storedNightlightSat(){ storedNightlightNumber(state.nightlightSaturation, 100.0, 0.0, 100.0) }
 // Default 40 with no history: the VeSync app and pyvesync both start the nightlight at 40.
 private Integer storedNightlightBrightness(){ safeIntArg(state.nightlightBrightness, 40, 40, 100) }
+// A stored whole number (speed, slider position), or null when none is stored or it isn't one.
+private Integer storedNightlightInt(raw){ parseLevelOrNull(raw) }
 
 // Build the 8-key setLightStatus payload from a hue (degrees), saturation (0-100), brightness
 // and colorMode. RGB is computed at full value for colorSliderLocation, then dimmed for the
@@ -482,6 +502,13 @@ def setNightlightSwitch(value){
     String mode = (state.nightlightColorMode as String) ?: "color"
     def payload = buildNightlightPayload(action, storedNightlightHueDeg(), storedNightlightSat(),
                                          storedNightlightBrightness(), mode)
+    // Resend the animation speed and slider position the light has, rather than speed 0 and a
+    // slider recomputed from the stored color (which would restart a flow/marquee animation at
+    // another speed). With none stored, the built values stand.
+    Integer storedSpeed = storedNightlightInt(state.nightlightSpeed)
+    Integer storedSlider = storedNightlightInt(state.nightlightSliderLocation)
+    if (storedSpeed != null) payload.speed = storedSpeed
+    if (storedSlider != null) payload.colorSliderLocation = storedSlider
     def resp = hubBypass("setLightStatus", payload, "setNightlightSwitch(${action})")
     if (httpOk(resp)) {
         state.rgbNightlightSetTime = now()
@@ -532,6 +559,8 @@ private void sendNightlightColor(BigDecimal hueDeg, BigDecimal sat, Integer brig
         state.nightlightSaturation = sat
         state.nightlightBrightness = brightness
         state.nightlightColorMode  = "color"
+        state.nightlightSpeed      = payload.speed
+        state.nightlightSliderLocation = payload.colorSliderLocation
         state.nightlightAction     = "on"
         device.sendEvent(name:"hue",         value: hue100)
         device.sendEvent(name:"saturation",  value: sat100)
@@ -712,9 +741,11 @@ def probeNightLight(){
     // without needing to enable logging prefs. logAlways routes through the lib helper
     // (log.info directly) — no credential exposure risk since child drivers don't carry auth.
     // The inner code is the key signal -- 0 = device accepted, non-zero = device rejected.
-    // Type-guard before the .result read: a non-JSON error body makes resp.data a String;
-    // resp?.data?.result?.code would then throw. Non-Map body -> null -> INCONCLUSIVE branch.
-    def innerCode = (resp?.data instanceof Map) ? resp.data.result?.code : null
+    // bypassVerdict reads it without throwing on a non-JSON body (null -> INCONCLUSIVE branch).
+    // A request VeSync refused at the top level never reached the device, so it is inconclusive
+    // whatever inner code it carries.
+    Map verdict = bypassVerdict(resp)
+    def innerCode = (verdict.kind == "outer") ? null : verdict.inner
     if (innerCode == null) {
         // Null inner code: response was malformed or device is offline.
         logAlways "[OasisMist 450S] Nightlight probe INCONCLUSIVE -- no inner code in response " +
@@ -929,6 +960,11 @@ def applyStatus(status){
                     device.sendEvent(name:"nightlightBrightness", value: shownBr)
                 }
                 if (nlColorMode?.trim()) state.nightlightColorMode = nlColorMode.trim()
+                // Animation speed and slider position: kept so a switch-only write resends them.
+                Integer nlSpeed = storedNightlightInt(nl?.speed)
+                Integer nlSlider = storedNightlightInt(nl?.colorSliderLocation)
+                if (nlSpeed != null) state.nightlightSpeed = nlSpeed
+                if (nlSlider != null) state.nightlightSliderLocation = nlSlider
                 // Convert RGB -> HSV for standard ColorControl hue/saturation attributes.
                 // Hue: 0-360 internally, Hubitat ColorControl expects 0-100 (percent of circle).
                 // Saturation: 0.0-1.0 -> 0-100.
@@ -948,10 +984,14 @@ def applyStatus(status){
                         emitColor = (state.nightlightHue != null || state.nightlightSaturation != null)
                     } else if (state.nightlightHue != null && state.nightlightSaturation != null
                                && nlBrightness != null
-                               && reportedMatchesStoredColor(nlR, nlG, nlB, nlBrightness)) {
+                               && reportedMatchesStoredColor(nlR, nlG, nlB,
+                                      nlBrightness > 0 ? nlBrightness : storedNightlightBrightness())) {
                         // The report is the stored color re-dimmed exactly as a write would send it.
                         // Keep the stored full-precision color: re-deriving from the rounded, dimmed
                         // RGB re-quantizes it, and repeated poll -> toggle cycles would drift.
+                        // A light that is off reports brightness 0 with the RGB it last showed, so
+                        // compare at the stored level (the dimming clamps 0 up to 40, which would
+                        // never match a color stored at another level).
                         hueDeg = storedNightlightHueDeg()
                         sat    = storedNightlightSat()
                     } else {

@@ -101,7 +101,9 @@ requests:
       method: setDryingMode
       source: APP
 
-  # Not in pyvesync (PyvesyncCoverageSpec skips driver-only operations). Live-verified on an
+  # Not in pyvesync's LEH-S601S test YAML, so PyvesyncCoverageSpec skips them as driver-only
+  # operations. "humidity" itself is a pyvesync mode for this model (device_map.py lists
+  # autoPro/sleep/humidity/manual); the drying-cycle payloads are in neither. Live-verified on an
   # LEH-S601S-WUS on 2026-12-13: every request below replied code 0.
   set_humidity_mode:
     payload:
@@ -353,3 +355,17 @@ responses:
       cleanStatus: 0
       remainTime: 0
       totalTime: 3600
+
+# Full bypassV2 replies (before the envelope peel) for refusal shapes the driver must treat as a
+# failed command, not a success.
+replies:
+  # Live-verified 2026-12-14: a drying start refused after a cycle had been paused by a mode write.
+  # HTTP 200, top-level code 0 and msg "request success"; only result.code carries the refusal.
+  # A check of the HTTP status and top-level code alone would read it as success.
+  start_drying_refused:
+    code: 0
+    msg: request success
+    result:
+      code: 11017000
+      traceId: test-trace
+    traceId: test-trace

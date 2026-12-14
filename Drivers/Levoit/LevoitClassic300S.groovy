@@ -106,6 +106,10 @@ metadata {
 // Humidifier switch payload: {enabled: bool, id: 0}
 // NOT purifier shape {powerSwitch: int, switchIdx: 0}
 Map powerPayload(boolean on){ [enabled: on, id: 0] }
+// LevoitHumidifier hook: state keys kept across Save Preferences (updated() clears the rest).
+List preservedStateKeys(){ [] }
+// LevoitHumidifier hook after a successful power write: nothing else changes with power here.
+void afterPowerWrite(boolean on){ }
 
 // ---------- Mode ----------
 // BP24: SHOULD-ON — asking an off device to change mode auto-turns it on (ensureSwitchOn below,
@@ -262,6 +266,9 @@ def applyStatus(status){
     // every sibling in the VeSyncHumid200300S family (Classic 200S, Dual 200S, LV600S,
     // OasisMist 450S), so rules that check mode == "auto" keep working whichever alias the
     // firmware reports. sleep and manual pass through as-received.
+    // This normalization is read-only and defensive: setMode has no auto -> "humidity" write
+    // fallback (unlike LV600S / Dual 200S / OasisMist 450S), because the Classic 300S, like the
+    // Classic 200S, is sold only as US SKUs, with no known firmware that refuses {mode:"auto"}.
     String rawMode = (r.mode ?: "manual") as String
     String userMode = (rawMode in ["humidity", "autoPro"]) ? "auto" : rawMode
     state.mode = userMode

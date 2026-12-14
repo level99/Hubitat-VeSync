@@ -70,9 +70,7 @@ def updated() {
     // Preserve state.timerId across state.clear() — it's the id an active device timer must
     // reference to be cancelled. Wiping it on every Save Preferences would leave cancelTimer()
     // unable to cancel a running timer (silent no-op). Mirrors LevoitFanLib.updated().
-    def savedTimerId = state.timerId
-    state.clear()
-    if (savedTimerId != null) state.timerId = savedTimerId
+    clearStatePreserving(["timerId"])
     unschedule()
     initialize()
 
@@ -102,6 +100,7 @@ def on() {
     try {
         if (handlePower(true)) {
             logInfo "Power on"
+            state.lastSwitchSet = "on"
             handleEvent("switch", "on")
 
             if (state.speed != null) {
@@ -150,6 +149,7 @@ def off() {
         // (Vital/EverestAir/Fan/Humidifier all gate their power-off write).
         if (handlePower(false)) {
             logInfo "Power off"
+            state.lastSwitchSet = "off"
             handleEvent("switch", "off")
             handleEvent("speed", "off")
             return true
@@ -168,9 +168,12 @@ def toggle() {
     // not settled) and both call on() — the BP30 storm window then swallows the 2nd on(), leaving
     // the device stuck ON when the user's 2nd tap meant OFF. state.powerOnPending persists for the
     // whole BP30 power-on window (and singleThreaded serializes the taps), so a 2nd tap arriving
-    // during that window observes the pending power-on here and correctly toggles OFF. Outside an
-    // in-flight burst the device is settled, so device.currentValue("switch") is accurate — and
-    // reading it keeps toggle() consistent with ensureSwitchOn() and the rest of the fleet. Null
+    // during that window observes the pending power-on here and correctly toggles OFF. That check
+    // stays even with lastSwitchSet: a poll inside the window can still report the old "off".
+    // Otherwise, like every other family, toggle reads state.lastSwitchSet first: on()/off() set it
+    // when their write succeeds and each poll's switch emit syncs it (emitSwitchState, RULE54), so
+    // it is fresh even when device.currentValue("switch") still returns the previous value right
+    // after a quick tap. currentValue is the fallback before either has run. Null
     // (never-reported device) is treated as off.
     //
     // The in-flight check is the shared powerOnWindowActive() helper (also used by
@@ -180,7 +183,7 @@ def toggle() {
     // leave it stale-true, and a later external OFF (which never clears the flag) would then make
     // the next tap toggle the wrong direction.
     String current = (state.turningOn || powerOnWindowActive()) ? "on"
-                     : (device.currentValue("switch") ?: "off")
+                     : (state.lastSwitchSet ?: device.currentValue("switch") ?: "off")
     if (current == "on")
         off()
     else
@@ -375,6 +378,8 @@ def setSpeed(speed) {
         // state.speed/the speed event advanced to a value the device never took (matches Vital).
         if (handleSpeed(s)) {
             state.speed = s
+            // BP30 cross-slot: a speed write runs the purifier in manual mode.
+            clearDuplicateWriteUnless("mode", "manual")
             handleEvent("speed", s)
             logInfo "Speed: ${s}"
             return true
@@ -412,6 +417,9 @@ def setSpeed(speed) {
             // write failed; on failure leave state untouched and let the next poll reconcile.
             if (handleMode("manual", "Mode write failed: manual", [method:"setSpeed"])) {
                 state.mode = "manual"
+                // BP30 cross-slot: this manual write bypasses setMode's dedup, so align the "mode"
+                // slot (setMode auto -> setSpeed low -> setMode auto must send all three).
+                clearDuplicateWriteUnless("mode", "manual")
                 handleEvent("mode", "manual")
             }
         }
@@ -447,7 +455,9 @@ def setMode(mode) {
     // out-of-window re-request always fires, so a drifted cloud state stays correctable from
     // Hubitat (see isDuplicateWrite). The turningOn/powerOnPending guard keeps an in-flight
     // power-on's establishment write from being suppressed. Layers 1+2 are the primary storm fix.
-    if (stormDuplicate("mode", m, "setMode")) return false
+    // Returns true: an identical mode write succeeded within the window (a failed one clears the
+    // slot), so the mode is in place. setLevel and setSpeed gate their follow-on writes on this.
+    if (stormDuplicate("mode", m, "setMode")) return true
 
     // Only commit state + emit events when the cloud accepted the mode change. Previously
     // state.mode + the mode/speed events were set unconditionally, creating a state-vs-reality
@@ -459,6 +469,11 @@ def setMode(mode) {
         state.mode = m
         handleEvent("mode", m)
         logInfo "Mode: ${m}"
+        // The device now runs at this mode's speed (auto / sleep, or the last manual speed). A
+        // speed write recorded before it is no longer in place, so it must not dedup the next
+        // identical one (e.g. setLevel(60) -> setMode("sleep") -> setLevel(55) re-asserts high).
+        // An unchanged effective speed keeps the slot, so consecutive same-band levels still coalesce.
+        clearDuplicateWriteUnless("speed", effectiveSpeedSlotValue(m))
 
         switch(m)
         {
@@ -477,6 +492,16 @@ def setMode(mode) {
         clearDuplicateWrite("mode")   // B1: failed write must not suppress an immediate retry
     }
     return ok   // A1-delegation: callers (Core.setSpeed auto/sleep) observe this to clear their own slot on failure
+}
+
+// The "speed" dedup-slot value (setSpeed's lowercase speed name) that matches the speed a device
+// runs at in mode m: "auto" / "sleep" for those modes, the last manual speed for manual. state.speed
+// can hold "auto" (setSpeed("auto")); that is not a manual speed, so it keeps nothing (null), and
+// a setSpeed("auto") right after setMode("manual") is sent.
+String effectiveSpeedSlotValue(String m) {
+    if (m != "manual") return m
+    String sp = state.speed as String
+    return (sp in getSpeedBands().values().collect { it as String }) ? sp : null
 }
 
 // Bucket B5 (#142 Phase 2e): table-driven speed cycle. The cycle order is the
@@ -517,11 +542,11 @@ def setLevel(value)
     // BP23: auto-on when switch is off (SwitchLevel capability convention).
     // state.turningOn re-entrance guard is inside ensureSwitchOn().
     ensureSwitchOn()
-    // Always assert manual mode. A refused mode write (setMode false, state.mode not manual) stops
-    // here: setSpeed would otherwise retry the same refused sleep->manual write. setMode also returns
-    // false for a storm duplicate, but that leaves state.mode "manual" from the identical write just
-    // issued, so the speed write still goes ahead.
-    if (!setMode("manual") && state.mode != "manual") return
+    // Always assert manual mode. A refused mode write stops here: setSpeed would otherwise retry the
+    // same refused sleep->manual write. A storm duplicate returns true (an identical manual write
+    // succeeded within the window), so the speed write still goes ahead. state.mode is not read:
+    // a poll inside the window can overwrite it with the device's previous mode.
+    if (!setMode("manual")) return
 
     // Derive the band from the per-model band count (Phase 2c getSpeedBands()).
     // Thresholds (i*100).intdiv(N) reproduce the exact prior boundaries:
