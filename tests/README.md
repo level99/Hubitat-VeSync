@@ -93,6 +93,7 @@ Exit codes:
 - **`frozen_driver_names`**: maps each driver filename to its expected metadata `name` value. This enforces Bug Pattern #9 (don't change driver names on existing files).
 - **`pii_allow_patterns`**: regex patterns that suppress PII findings on matching lines (for documentation that uses placeholder values).
 - **`blocked_domains`**: domains to flag if found in committed files. The public list holds placeholders only; real private domains go in the gitignored `tests/lint_config.local.yaml` (same key), which `lint.py` merges in when it exists.
+- **`blocked_terms`** (RULE62): install-specific terms (device labels, names in them, real hub ids) flagged case-insensitively as whole words in every committable file: tracked files plus untracked files that aren't gitignored. The overlay beside whichever `--config` is in use (by default `tests/lint_config.local.yaml`) is excluded. The public list stays empty; real terms go only in that gitignored overlay. If the overlay has a `blocked_terms` key (or a misspelling of it) but no terms load, lint emits one WARN (`RULE62_no_blocked_terms`); a misspelled key also gets a stderr note at load ("key ... is not overlay-mergeable; ignored"), so it shows up twice. An overlay that only sets `blocked_domains` is fine.
 - **`pii_token_allowlist`**: specific strings to exclude from the token-shaped-string check.
 
 ### Running the lint rule tests (pytest)

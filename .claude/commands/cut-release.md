@@ -372,7 +372,7 @@ Released: [Release v<X.Y[.Z]>](https://github.com/level99/Hubitat-VeSync/release
 
 **TMI rules (HARD — match the rest of the cut-release procedure):**
 
-- **No maintainer-environment references** — never write "the maintainer's hub", "post-deploy on dev1064", "verified on Master Air Purifier 1070", etc. Generalize to "live-verified on hub" or drop.
+- **No maintainer-environment references** — never write "the maintainer's hub", "post-deploy on dev<id>", "verified on <device label> <id>", etc. Generalize to "live-verified on hub" or drop.
 - **No personal/family detail** — never write "the kid's nap routine", "the noise machine", or anything specific to the maintainer's domestic setup.
 - **No implementation jargon end-users won't recognize** — skip `MissingMethodException`, `state.turningOn`, "sandbox-swallowed", "re-entrance flag", lint rule numbers, exception class FQNs. Reword in plain language symptom + outcome.
 - **No pipeline-process detail** — never mention dev/QA/tester rounds, agent dispatches, model choices, "QA APPROVE'd through 3 rounds".

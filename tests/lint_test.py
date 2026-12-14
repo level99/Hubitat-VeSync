@@ -993,6 +993,52 @@ class TestRule16PrivateDomainOverlay:
         assert "lint_config.local.yaml" in msg, msg
         assert expect in msg, msg
 
+    @pytest.mark.parametrize("overlay_text", [
+        "blocked_terms: 9999\n",
+        'blocked_terms: "Zebra Lamp"\n',
+        "blocked_terms: [9999]\n",
+        'blocked_terms: ["  "]\n',
+    ])
+    def test_unusable_blocked_terms_fail_loudly(self, monkeypatch, capsys, tmp_path, overlay_text):
+        """blocked_terms gets the same strict validation as blocked_domains."""
+        with pytest.raises(SystemExit) as exc:
+            self._run_lint(monkeypatch, capsys, tmp_path, self.PUBLIC_CFG, overlay_text,
+                           self.HOST_LINE)
+        msg = str(exc.value.code)
+        assert "lint_config.local.yaml" in msg and "'blocked_terms' must be a list" in msg, msg
+
+    @pytest.mark.parametrize("public, overlay", [
+        ("blocked_domains: '*.x.invalid'\n", None),                       # bare string
+        ("blocked_domains: '*.x.invalid'\n", 'blocked_domains: ["*.y.invalid"]\n'),  # + overlay
+        ("blocked_domains: [5]\n", None),                                 # non-string entry
+        ('blocked_domains: [""]\n', None),                                # empty string
+    ])
+    def test_malformed_public_domains_is_one_fail(self, tmp_path, public, overlay):
+        """A malformed public blocked_domains is one FAIL naming the config file, and the
+        per-file scan does not iterate it character by character."""
+        import importlib.util
+        from lint_rules.pii_scan import check_rule16_blocked_domains_shape
+        tests_dir = tmp_path / "tests"
+        tests_dir.mkdir()
+        (tests_dir / "lint_config.yaml").write_text(public, encoding="utf-8")
+        if overlay:
+            (tests_dir / "lint_config.local.yaml").write_text(overlay, encoding="utf-8")
+        spec = importlib.util.spec_from_file_location("lint_dom_shape", TESTS_DIR / "lint.py")
+        lint_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(lint_mod)
+        config = lint_mod.load_config(tests_dir / "lint_config.yaml")
+        shape = check_rule16_blocked_domains_shape(repo_root=tmp_path, config=config)
+        assert [(f["severity"], f["rule_id"], f["file"]) for f in shape] == [
+            ("FAIL", "RULE16_bad_blocked_domains", "tests/lint_config.yaml")]
+        per_file = run_rule(check_rule16_pii_scan, "a . x * - invalid y hub.x.invalid\n",
+                            "README.md", config=config)
+        assert [f for f in per_file if f["rule_id"] == "RULE16_personal_domain"] == []
+
+    def test_well_formed_domains_pass_shape_check(self):
+        from lint_rules.pii_scan import check_rule16_blocked_domains_shape
+        for cfg in ({}, {"blocked_domains": []}, {"blocked_domains": ["*.x.invalid"]}):
+            assert check_rule16_blocked_domains_shape(repo_root=REPO_ROOT, config=cfg) == []
+
     def test_public_blocked_domains_are_placeholders_only(self):
         """
         The committed list must never name a real domain: every entry must sit
@@ -1008,6 +1054,245 @@ class TestRule16PrivateDomainOverlay:
             f"tests/lint_config.yaml blocked_domains names non-placeholder domain(s) {offenders}; "
             "private domains belong in the gitignored tests/lint_config.local.yaml"
         )
+
+
+class TestRule62BlockedTerms:
+    """
+    RULE62: terms from the gitignored overlay's blocked_terms are flagged in any
+    committable file (tracked, or untracked and not ignored). Synthetic terms only;
+    the real ones live in the local overlay.
+    """
+
+    def _repo(self, tmp_path, overlay, files):
+        """A throwaway git repo with tests/lint_config.yaml (+ optional overlay) and files."""
+        import subprocess
+        (tmp_path / "tests").mkdir()
+        (tmp_path / "tests" / "lint_config.yaml").write_text("blocked_terms: []\n", encoding="utf-8")
+        if overlay is not None:
+            (tmp_path / "tests" / "lint_config.local.yaml").write_text(overlay, encoding="utf-8")
+        for rel, text in files.items():
+            p = tmp_path / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(text, bytes):
+                p.write_bytes(text)
+            else:
+                p.write_text(text, encoding="utf-8")
+        subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+        subprocess.run(["git", "-C", str(tmp_path), "add", "-A"], check=True)
+        return tmp_path
+
+    def _run(self, tmp_path, overlay, files):
+        import importlib.util
+        from lint_rules.blocked_terms import check_rule62_blocked_terms
+        spec = importlib.util.spec_from_file_location("lint_terms_t", TESTS_DIR / "lint.py")
+        lint_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(lint_mod)
+        root = self._repo(tmp_path, overlay, files)
+        config = lint_mod.load_config(root / "tests" / "lint_config.yaml")
+        return check_rule62_blocked_terms(repo_root=root, config=config)
+
+    OVERLAY = 'blocked_terms:\n  - "Zebra Lamp"\n  - "9999"\n'
+
+    def test_overlay_term_in_doc_is_flagged(self, tmp_path):
+        """must-catch: an overlay-only phrase in a tracked doc (outside lint's per-file scan set)."""
+        hits = self._run(tmp_path, self.OVERLAY, {"docs/notes.md": "Seen on the Zebra Lamp purifier.\n"})
+        assert [(h["rule_id"], h["file"], h["line"]) for h in hits] == [
+            ("RULE62_blocked_term", "docs/notes.md", 1)]
+        assert "Zebra" not in hits[0]["title"]
+
+    def test_mixed_case_and_wrapped_phrase_flagged(self, tmp_path):
+        """must-catch: case-insensitive, and whitespace between words may vary."""
+        hits = self._run(tmp_path, self.OVERLAY, {"README.md": "zEBRA   lamp test\n"})
+        assert len(hits) == 1
+
+    def test_numeric_id_flagged_as_whole_word(self, tmp_path):
+        """must-catch: a numeric id standing alone (e.g. after 'device' or '#')."""
+        hits = self._run(tmp_path, self.OVERLAY, {".github/x.yml": "# seen on id 9999 and #9999\n"})
+        assert len(hits) == 1
+
+    def test_no_overlay_is_noop(self, tmp_path):
+        """must-not-catch: without the overlay (a contributor clone, CI) nothing is emitted,
+        not even the no-terms WARN."""
+        assert self._run(tmp_path, None, {"docs/notes.md": "Zebra Lamp 9999\n"}) == []
+
+    @pytest.mark.parametrize("text", [
+        "build 99991 and v9999 and 19999\n",     # numeric id inside a longer token
+        "ZebraLamp and Zebra Lamps\n",            # phrase as part of a longer word
+        "a zebra crossing near the lamp\n",       # the words apart
+    ])
+    def test_partial_matches_not_flagged(self, tmp_path, text):
+        """must-not-catch: no whole-word/phrase occurrence."""
+        assert self._run(tmp_path, self.OVERLAY, {"docs/notes.md": text}) == []
+
+    def _recheck(self, root):
+        """Re-run RULE62 on an existing throwaway repo (after files changed post-`git add`)."""
+        import importlib.util
+        from lint_rules.blocked_terms import check_rule62_blocked_terms
+        spec = importlib.util.spec_from_file_location("lint_terms_t2", TESTS_DIR / "lint.py")
+        lint_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(lint_mod)
+        config = lint_mod.load_config(root / "tests" / "lint_config.yaml")
+        return check_rule62_blocked_terms(repo_root=root, config=config)
+
+    def test_ignored_note_and_overlay_not_scanned(self, tmp_path):
+        """must-not-catch: a gitignored note and the overlay itself are out of scope."""
+        root = tmp_path
+        hits = self._run(root, self.OVERLAY, {"README.md": "clean\n", ".gitignore": "TODO*.md\n"})
+        assert hits == []
+        (root / "TODO.md").write_text("Zebra Lamp\n", encoding="utf-8")   # ignored, never staged
+        assert self._recheck(root) == []
+
+    def test_excludes_the_overlay_of_the_config_actually_loaded(self, tmp_path):
+        """With --config tests/custom.yaml the overlay is tests/custom.local.yaml: that file is
+        excluded (even force-added), while a stray lint_config.local.yaml that was NOT loaded
+        is an ordinary committable file and is scanned."""
+        import importlib.util
+        import subprocess
+        from lint_rules.blocked_terms import check_rule62_blocked_terms
+        root = tmp_path
+        (root / "tests").mkdir()
+        (root / "tests" / "custom.yaml").write_text("blocked_terms: []\n", encoding="utf-8")
+        (root / "tests" / "custom.local.yaml").write_text(self.OVERLAY, encoding="utf-8")
+        (root / "tests" / "lint_config.local.yaml").write_text("old note: Zebra Lamp\n", encoding="utf-8")
+        (root / "README.md").write_text("clean\n", encoding="utf-8")
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        subprocess.run(["git", "-C", str(root), "add", "-A", "-f"], check=True)
+        spec = importlib.util.spec_from_file_location("lint_terms_t3", TESTS_DIR / "lint.py")
+        lint_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(lint_mod)
+        config = lint_mod.load_config(root / "tests" / "custom.yaml")
+        assert config["blocked_terms"] == ["Zebra Lamp", "9999"]
+        hits = check_rule62_blocked_terms(repo_root=root, config=config)
+        assert [h["file"] for h in hits] == ["tests/lint_config.local.yaml"]
+
+    @pytest.mark.parametrize("public, overlay", [
+        ("blocked_terms: Zebra Lamp\n", None),                 # scalar, no overlay
+        ("blocked_terms: Zebra Lamp\n", 'blocked_terms: ["9999"]\n'),  # scalar + overlay
+        ("blocked_terms: [5]\n", None),                        # non-string entry
+    ])
+    def test_malformed_public_terms_is_one_fail(self, tmp_path, public, overlay):
+        """A scalar in the public config is a single FAIL naming the file, not one-letter patterns."""
+        import importlib.util
+        import subprocess
+        from lint_rules.blocked_terms import check_rule62_blocked_terms
+        root = tmp_path
+        (root / "tests").mkdir()
+        (root / "tests" / "lint_config.yaml").write_text(public, encoding="utf-8")
+        if overlay:
+            (root / "tests" / "lint_config.local.yaml").write_text(overlay, encoding="utf-8")
+        (root / "README.md").write_text("a e i o u Zebra Lamp 9999\n", encoding="utf-8")
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+        spec = importlib.util.spec_from_file_location("lint_terms_t4", TESTS_DIR / "lint.py")
+        lint_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(lint_mod)
+        config = lint_mod.load_config(root / "tests" / "lint_config.yaml")
+        hits = check_rule62_blocked_terms(repo_root=root, config=config)
+        assert [(h["severity"], h["rule_id"], h["file"]) for h in hits] == [
+            ("FAIL", "RULE62_bad_blocked_terms", "tests/lint_config.yaml")]
+
+    def test_compile_terms_refuses_a_string(self):
+        from lint_rules.blocked_terms import compile_terms
+        with pytest.raises(TypeError):
+            compile_terms("Zebra Lamp")
+
+    def test_untracked_unignored_file_is_flagged(self, tmp_path):
+        """must-catch: a brand-new file not yet `git add`ed is still committable, so it is scanned."""
+        root = tmp_path
+        assert self._run(root, self.OVERLAY, {"README.md": "clean\n", ".gitignore": "TODO*.md\n"}) == []
+        (root / "docs").mkdir()
+        (root / "docs" / "new.md").write_text("draft about the Zebra Lamp\n", encoding="utf-8")
+        hits = self._recheck(root)
+        assert [(h["rule_id"], h["file"], h["line"]) for h in hits] == [
+            ("RULE62_blocked_term", "docs/new.md", 1)]
+
+    def test_phrase_wrapped_across_lines_is_flagged(self, tmp_path):
+        """must-catch: a two-word label split by a markdown line wrap; reported at its first line."""
+        hits = self._run(tmp_path, self.OVERLAY,
+                         {"docs/notes.md": "intro\nseen on the Zebra\nLamp purifier\n"})
+        assert [(h["file"], h["line"]) for h in hits] == [("docs/notes.md", 2)]
+
+    def test_svg_is_scanned(self, tmp_path):
+        """must-catch: .svg is XML text and can carry a label."""
+        hits = self._run(tmp_path, self.OVERLAY,
+                         {"docs/diagram.svg": "<svg><title>Zebra Lamp</title></svg>\n"})
+        assert [h["file"] for h in hits] == ["docs/diagram.svg"]
+
+    def test_utf16_file_is_decoded_and_flagged(self, tmp_path):
+        """must-catch: a UTF-16-LE file with a BOM (read as UTF-8 it would match nothing)."""
+        data = b"\xff\xfe" + "line one\r\nthe Zebra Lamp unit\r\n".encode("utf-16-le")
+        hits = self._run(tmp_path, self.OVERLAY, {"docs/export.txt": data})
+        assert [(h["file"], h["line"]) for h in hits] == [("docs/export.txt", 2)]
+
+    @pytest.mark.parametrize("name, data, expect_hit", [
+        ("docs/legacy.txt", "caf\xe9 near the Zebra Lamp\n".encode("cp1252"), True),   # cp1252 fallback
+        ("tools/run", b"#!/bin/sh\necho Zebra Lamp\n", True),                          # no suffix
+        ("docs/blob.bin", b"\x89PNG\r\n\x1a\n\x00\x00Zebra Lamp\x00", False),           # NULs, no BOM
+    ])
+    def test_content_sniffing(self, tmp_path, name, data, expect_hit):
+        """Encoding/binary detection goes by content, not suffix."""
+        hits = self._run(tmp_path, self.OVERLAY, {name: data})
+        assert bool(hits) is expect_hit, hits
+
+    @pytest.mark.parametrize("codec", ["utf-16-le", "utf-16-be"])
+    def test_bomless_utf16_is_decoded_and_flagged(self, tmp_path, codec):
+        """must-catch: BOM-less UTF-16 (NULs on alternate bytes) is text, not binary."""
+        data = "line one\nthe Zebra Lamp unit\n".encode(codec)
+        assert not data.startswith((b"\xff\xfe", b"\xfe\xff"))
+        hits = self._run(tmp_path, self.OVERLAY, {"docs/export.txt": data})
+        assert [(h["file"], h["line"]) for h in hits] == [("docs/export.txt", 2)]
+
+    def test_binary_with_scattered_nuls_is_skipped(self, tmp_path):
+        """must-not-catch: random binary with scattered NULs is not mistaken for UTF-16."""
+        import random
+        rng = random.Random(1234)
+        blob = bytearray(rng.randrange(256) for _ in range(4096))
+        for i in range(0, 4096, 37):
+            blob[i] = 0
+        blob[100:110] = b"Zebra Lamp"
+        from lint_rules.blocked_terms import decode_text
+        assert decode_text(bytes(blob)) is None
+        assert self._run(tmp_path, self.OVERLAY, {"docs/blob.dat": bytes(blob)}) == []
+
+    def test_decode_text_unit(self):
+        from lint_rules.blocked_terms import decode_text
+        assert decode_text(b"\xff\xfe\x00\x00" + "hi".encode("utf-32-le")) == "hi"   # UTF-32 before UTF-16
+        assert decode_text(b"\xfe\xff" + "hi".encode("utf-16-be")) == "hi"
+        assert decode_text(b"\xef\xbb\xbfhi") == "hi"
+        assert decode_text(b"a\x00b") is None
+
+    @pytest.mark.parametrize("overlay", [
+        "blocked_terms: []\n",                                         # empty list
+        'blocked_term: ["Zebra Lamp"]\n',                             # misspelled (also warned at load)
+        'blockedTerms: ["Zebra Lamp"]\n',                             # camelCase
+        'blocked_domains: ["*.x.invalid"]\nBlocked-Terms: ["Zebra Lamp"]\n',  # misspelled beside domains
+    ])
+    def test_overlay_naming_terms_but_loading_none_warns(self, tmp_path, overlay):
+        """An overlay that names blocked_terms (or a near miss) but loads no terms gets one WARN."""
+        hits = self._run(tmp_path, overlay, {"README.md": "Zebra Lamp\n"})
+        assert [(h["severity"], h["rule_id"]) for h in hits] == [("WARN", "RULE62_no_blocked_terms")]
+
+    def test_domains_only_overlay_is_silent(self, tmp_path):
+        """must-not-catch: an overlay that only enforces domains never meant to supply terms."""
+        assert self._run(tmp_path, 'blocked_domains: ["*.x.invalid"]\n', {"README.md": "Zebra Lamp\n"}) == []
+
+    def test_overlay_meant_terms_unit(self):
+        from lint_rules.blocked_terms import overlay_meant_terms
+        assert overlay_meant_terms(["blocked_terms"]) == ["blocked_terms"]
+        assert overlay_meant_terms(["blocked_trems", "BLOCKED_TERMS"]) == ["blocked_trems", "BLOCKED_TERMS"]
+        assert overlay_meant_terms(["blocked_domains", "pii_allow_patterns", "exemptions"]) == []
+        assert overlay_meant_terms(None) == []
+
+    def test_public_blocked_terms_stay_empty_or_placeholder(self):
+        """The committed list must never hold a real term (angle-bracket placeholders only)."""
+        import yaml
+        cfg = yaml.safe_load((TESTS_DIR / "lint_config.yaml").read_text(encoding="utf-8")) or {}
+        assert "blocked_terms" in cfg, "tests/lint_config.yaml must declare blocked_terms: []"
+        offenders = [t for t in (cfg.get("blocked_terms") or [])
+                     if not (str(t).startswith("<") and str(t).endswith(">"))]
+        assert offenders == [], (
+            f"tests/lint_config.yaml blocked_terms holds non-placeholder term(s) {offenders}; "
+            "real terms belong in the gitignored tests/lint_config.local.yaml")
 
 
 # ---------------------------------------------------------------------------

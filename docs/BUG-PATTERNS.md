@@ -370,7 +370,7 @@ Drivers cannot subscribe to location events; use `schedule()` for periodic work,
 
 `runIn(1800, "logDebugOff")` in `updated()` is in-memory only and evaporates across reboots; `settings.debugOutput` persists. Same architectural shape as BP14.
 
-**Symptom:** Debug log spam running indefinitely after a hub reboot — roughly 2.75 lines/sec from `sendBypassRequest` / API-trace calls. Parent device `1064` observed generating weeks of continuous debug spam, caught manually. User may report "my logs are flooded."
+**Symptom:** Debug log spam running indefinitely after a hub reboot — roughly 2.75 lines/sec from `sendBypassRequest` / API-trace calls. A parent device was observed generating weeks of continuous debug spam, caught manually. User may report "my logs are flooded."
 
 **Root cause:** Same class as BP14. `runIn(1800, "logDebugOff")` in `updated()` is in-memory only; it evaporates across hub reboots. `settings.debugOutput` persists across reboots (Hubitat settings are disk-backed). `updated()` does NOT auto-fire on hub-reboot recovery (platform fact, same constraint as BP14). Result: `debugOutput=true` forever with no further user action, until the user manually opens Preferences and saves.
 
@@ -414,7 +414,7 @@ Call sites:
 - The watchdog is idempotent: O(1) overhead once debug is off (`settings?.debugOutput` is false → first condition fails → return immediately).
 - INFO log format: `"BP16 watchdog: 30 min elapsed since debug enable; auto-disabling now (post-reboot self-heal)"` — explicit BP16 token, matches BP14's migration log style. Visible in Live Logs without debug enabled.
 
-**Live-verified on maintainer hub 2026-05-04:** debug enabled via Save Preferences on Sup6000S device 1072 at 02:41:46 UTC (`updated()` fires `state.debugEnabledAt = now()`). Hub rebooted at 02:42 UTC (~90 sec downtime). First post-reboot poll at 02:44:11 UTC fired `update()` → `applyStatus()` → `ensureDebugWatchdog()` → `applyStatus raw r ...` DEBUG entry — debug logging continued (elapsed ~3 min, well under the 30-min threshold). Confirms three load-bearing claims: (1) `settings.debugOutput` persists across reboot, (2) `state.debugEnabledAt` persists across reboot (Hubitat state-variable contract), (3) `ensureDebugWatchdog` is wired at applyStatus entry and reads state correctly. The 30-min elapsed → auto-disable trigger remains Spock-unit-test covered (`LevoitChildBaseLibSpec`); the in-test window is too short to exercise it directly. **Operational footnote**: discovered that Hubitat's MCP `update_device` preference-change API does NOT fire `updated()` lifecycle hook — only the device-page Save Preferences UI button does. Test scenarios that depend on `state.debugEnabledAt` being seeded require the UI click; programmatic preference toggles via MCP write the preference value but skip the lifecycle hook.
+**Live-verified on maintainer hub 2026-05-04:** debug enabled via Save Preferences on a Superior 6000S at 02:41:46 UTC (`updated()` fires `state.debugEnabledAt = now()`). Hub rebooted at 02:42 UTC (~90 sec downtime). First post-reboot poll at 02:44:11 UTC fired `update()` → `applyStatus()` → `ensureDebugWatchdog()` → `applyStatus raw r ...` DEBUG entry — debug logging continued (elapsed ~3 min, well under the 30-min threshold). Confirms three load-bearing claims: (1) `settings.debugOutput` persists across reboot, (2) `state.debugEnabledAt` persists across reboot (Hubitat state-variable contract), (3) `ensureDebugWatchdog` is wired at applyStatus entry and reads state correctly. The 30-min elapsed → auto-disable trigger remains Spock-unit-test covered (`LevoitChildBaseLibSpec`); the in-test window is too short to exercise it directly. **Operational footnote**: discovered that Hubitat's MCP `update_device` preference-change API does NOT fire `updated()` lifecycle hook — only the device-page Save Preferences UI button does. Test scenarios that depend on `state.debugEnabledAt` being seeded require the UI click; programmatic preference toggles via MCP write the preference value but skip the lifecycle hook.
 
 **Flag this pattern** whenever a driver diff adds a `runIn(1800, "logDebugOff")` without the accompanying `state.debugEnabledAt = now()` state-tracking. It is BLOCKING — the fix is incomplete without the timestamp.
 
@@ -537,7 +537,7 @@ It is BLOCKING — broken library save = HPM install failure for all users = uns
 
 ## BP21 — BP17 self-heal loops on chronically-offline devices
 
-**Root cause:** `ensurePollHealth()` triggers `getDevices()` configModule refresh when 5 consecutive empty polls occur (BP17 fix). The Resync succeeds (VeSync cloud knows the device even if it's offline), but if the device is genuinely offline (unplugged / off WiFi / off VeSync cloud), the next 5 polls also return empty → BP17 fires again → infinite ~5min self-heal cycle. Live-confirmed observation on device 1070 (DNI `vsaq63affce48109fb60322ea72bb2b1`), last activity ~8h before the bug was filed.
+**Root cause:** `ensurePollHealth()` triggers `getDevices()` configModule refresh when 5 consecutive empty polls occur (BP17 fix). The Resync succeeds (VeSync cloud knows the device even if it's offline), but if the device is genuinely offline (unplugged / off WiFi / off VeSync cloud), the next 5 polls also return empty → BP17 fires again → infinite ~5min self-heal cycle. Live-confirmed observation on an offline air purifier, last activity ~8h before the bug was filed.
 
 Additionally: the prior code emitted `logError "No status returned from ${method}"` on every empty poll, generating one ERROR per device per poll cycle indefinitely — log noise that makes logs unreadable for offline devices.
 
@@ -581,7 +581,7 @@ Per-child `online` attribute: declared in metadata for all child drivers except 
 - Any new child driver — verify it declares `attribute "online", "string"` (RULE28 will flag missing `#include`/`command "captureDiagnostics"`; analogous check for `online` attribute is manual)
 - Recovery path — verify `markChildOnline(dni)` is called in the `status != null` branch when `state.deviceOfflineSince.containsKey(dni)`
 
-**Refutation evidence:** the fix was live-confirmed to stop the loop on device 1070 (DNI `vsaq63affce48109fb60322ea72bb2b1`). The `online:"false"` attribute was visible on the child device's page within one poll cycle after the parent's `updated()` ran.
+**Refutation evidence:** the fix was live-confirmed to stop the loop on the same offline air purifier. The `online:"false"` attribute was visible on the child device's page within one poll cycle after the parent's `updated()` ran.
 
 ---
 
@@ -933,7 +933,7 @@ VeSync rejects a bypassV2 write with inner result code `11005000` (= `BYPASS_DEV
 
 **Fix scope:** class-wide — every child cloud driver/lib `on()`/`off()` power path AND every `setMode`/`setSpeed`/`setSpeedLevel`/`setFanSpeed` redundant-write entry point, across all device families (Core/Vital/Fan/Humidifier purifiers + EverestAir + SproutAir).
 
-**Symptom:** A purifier (or fan/humidifier) hit by multiple overlapping commands within a few hundred ms thrashes instead of settling. Real-world incident (Core 200S "Willow Noise", prod logs): 3 `on()` invocations inside a 360 ms window produced — all within 0.36 s — 3× "Power on", 4× "Speed: high", and **4× "Mode write failed: manual"** (ERROR). A dependent night-light child commanded `setLevel(100)` 32 ms before the parent's switch flipped on did NOT actually light for ~20 minutes: it was starved because the parent purifier was being repeatedly power-cycled/mode-thrashed and never settled on the VeSync cloud.
+**Symptom:** A purifier (or fan/humidifier) hit by multiple overlapping commands within a few hundred ms thrashes instead of settling. Real-world incident (a Core 200S, prod logs): 3 `on()` invocations inside a 360 ms window produced — all within 0.36 s — 3× "Power on", 4× "Speed: high", and **4× "Mode write failed: manual"** (ERROR). A dependent night-light child commanded `setLevel(100)` 32 ms before the parent's switch flipped on did NOT actually light for ~20 minutes: it was starved because the parent purifier was being repeatedly power-cycled/mode-thrashed and never settled on the VeSync cloud.
 
 **Root cause (four compounding facts):**
 1. `on()` fires several async cloud writes back-to-back (Core: `handlePower`→`handleSpeed`→`setMode`; Vital: `handlePower` then `runInMillis(500, configureOnState)`) and returns immediately — none waits for the cloud to confirm.

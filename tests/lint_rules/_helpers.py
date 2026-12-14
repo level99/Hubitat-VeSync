@@ -126,6 +126,34 @@ def make_finding_for_file(severity, rule_id, title, file_str, lineno, context, w
 
 
 # ---------------------------------------------------------------------------
+# String-list config values (blocked_domains, blocked_terms)
+# ---------------------------------------------------------------------------
+
+def malformed_string_list(raw):
+    """None if `raw` is absent or a list of non-empty strings, else a description.
+
+    A bare string must never be iterated as a list: "Zebra Lamp" or "*.x.invalid"
+    would become one-character patterns that match nearly every line."""
+    if raw is None:
+        return None
+    if not isinstance(raw, list):
+        return f"must be a YAML list of strings, got {type(raw).__name__}: {raw!r}"
+    bad = [t for t in raw if not (isinstance(t, str) and t.strip())]
+    if bad:
+        return f"must hold only non-empty strings, got {bad!r}"
+    return None
+
+
+def config_file_label(config: dict, repo_root: Path) -> str:
+    """Repo-relative path of the config file lint loaded (lint.load_config records it)."""
+    cfg = config.get('_config_path') or "tests/lint_config.yaml"
+    try:
+        return Path(cfg).resolve().relative_to(Path(repo_root).resolve()).as_posix()
+    except ValueError:
+        return str(cfg)
+
+
+# ---------------------------------------------------------------------------
 # Library-file detection
 # ---------------------------------------------------------------------------
 

@@ -136,10 +136,12 @@ def _apply_exemptions(findings: list, exemption_set: set, repo_root: Path) -> tu
 # Load config
 # ---------------------------------------------------------------------------
 
-# Keys a gitignored local overlay may contribute, and how. Only list-valued
-# privacy keys belong here: an overlay must never be able to add exemptions or
-# change rule behavior, or a local run would disagree with CI.
-OVERLAY_MERGE_KEYS = ('blocked_domains',)
+# Keys a gitignored local overlay may contribute. An overlay may only ADD to
+# privacy enforcement lists, so a local run is stricter than CI (it enforces
+# private values CI never sees) and never looser. It may not add exemptions,
+# allow-patterns, or change any other rule's configuration; any other key is
+# warned about and ignored.
+OVERLAY_MERGE_KEYS = ('blocked_domains', 'blocked_terms')
 
 
 def local_overlay_path(config_path: Path) -> Path:
@@ -162,9 +164,16 @@ def load_config(config_path: Path) -> dict:
     enforcement the file exists to provide.
     """
     config = _load_yaml_file(config_path)
+    # Rules that validate a public value name the file it came from.
+    config['_config_path'] = str(config_path)
     overlay_path = local_overlay_path(config_path)
     if overlay_path.exists():
+        # Lets a rule tell "no overlay" (silent) from "overlay with nothing for me" (WARN).
+        config['_local_overlay'] = str(overlay_path)
         overlay = _load_overlay_strict(overlay_path)
+        # The overlay's own top-level keys (merged or not), so a rule can tell a
+        # misspelled key for it from an overlay that never meant to configure it.
+        config['_local_overlay_keys'] = [str(k) for k in overlay.keys()]
         for key, value in overlay.items():
             if key not in OVERLAY_MERGE_KEYS:
                 print(f"[WARN] {overlay_path.name}: key {key!r} is not overlay-mergeable; ignored",
@@ -173,7 +182,12 @@ def load_config(config_path: Path) -> dict:
             if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() for v in value):
                 _overlay_fail(overlay_path, f"{key!r} must be a list of non-empty strings, "
                                             f"got {type(value).__name__}: {value!r}")
-            merged = list(config.get(key) or [])
+            public = config.get(key)
+            if public is not None and not isinstance(public, list):
+                # A malformed public value (e.g. a bare string, which list() would split
+                # into letters) is left as-is for the owning rule to report as a FAIL.
+                continue
+            merged = list(public or [])
             for item in value:
                 if item not in merged:
                     merged.append(item)
@@ -298,8 +312,10 @@ def _collect_per_file_rules():
 
 def _collect_repo_level_rules():
     """Return list of (check_fn, needs_repo_root) for repo-wide checks."""
-    from lint_rules import manifest_consistency, doc_sync, version_lockstep, readme_devices_sync, whitelist_parity, docverify, spec_vacuity, spec_empty
+    from lint_rules import manifest_consistency, doc_sync, version_lockstep, readme_devices_sync, whitelist_parity, docverify, spec_vacuity, spec_empty, blocked_terms, pii_scan
     return [
+        pii_scan.check_rule16_blocked_domains_shape,
+        blocked_terms.check_rule62_blocked_terms,
         manifest_consistency.check_rule18_manifest_consistency,
         doc_sync.check_rule19_doc_sync,
         version_lockstep.check_rule20_version_lockstep,

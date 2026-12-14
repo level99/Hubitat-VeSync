@@ -5,7 +5,7 @@
 #   - A new driver is added (add to frozen_driver_names after it ships and has a stable name)
 #   - PII allow-patterns need updating (e.g. a readme example uses a placeholder IP)
 #   - A placeholder domain in the public block list needs changing (real private
-#     domains go in the gitignored tests/lint_config.local.yaml overlay)
+#     domains and blocked_terms go in the gitignored tests/lint_config.local.yaml overlay)
 #   - A known design exception needs to be recorded (use exemptions below — never silent)
 
 
@@ -87,6 +87,24 @@ blocked_domains: []
 # Example shape (placeholders only):
 #   - "*.example.internal"
 #   - "myhub.local"
+
+
+# ---------------------------------------------------------------------------
+# RULE62: blocked install-specific terms
+# ---------------------------------------------------------------------------
+# Terms flagged in every committable file (tracked, or untracked and not
+# gitignored): device labels, names inside them, real hub device/driver/app ids.
+# Matched case-insensitively as whole words/phrases (an id "9999" does not match
+# inside "99991").
+#
+# This public list stays EMPTY: every real term is private by nature and goes
+# in the gitignored tests/lint_config.local.yaml under the same key. It must be a
+# YAML list (with dashes); a bare string is a lint FAIL, not a term.
+
+blocked_terms: []
+# Example shape (placeholders only — put real entries in the local overlay):
+#   - "<device label>"
+#   - "<hub device id>"
 
 
 # ---------------------------------------------------------------------------

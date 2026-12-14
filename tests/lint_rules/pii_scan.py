@@ -19,7 +19,10 @@ in documentation that DESCRIBE these patterns without containing real values
 
 import re
 from pathlib import Path
-from lint_rules._helpers import make_finding, make_finding_for_path
+from lint_rules._helpers import (
+    make_finding, make_finding_for_path, make_finding_for_file,
+    malformed_string_list, config_file_label,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -108,8 +111,11 @@ def check_rule16_pii_scan(path, raw_lines, cleaned_lines, raw_text, config, rel_
 
     allow_patterns = [re.compile(p) for p in config.get('pii_allow_patterns', [])]
     # Public list from lint_config.yaml, already merged by lint.load_config()
-    # with any gitignored lint_config.local.yaml overlay.
-    blocked_domains = config.get('blocked_domains') or []
+    # with any gitignored lint_config.local.yaml overlay. A malformed value (e.g. a
+    # bare string) is never iterated here; the repo-level
+    # check_rule16_blocked_domains_shape reports it once as a FAIL.
+    raw_domains = config.get('blocked_domains')
+    blocked_domains = raw_domains if malformed_string_list(raw_domains) is None and raw_domains else []
     personal_domain_patterns = [
         re.compile(re.escape(d).replace(r'\*', r'[\w.-]+'), re.IGNORECASE)
         for d in blocked_domains
@@ -217,6 +223,28 @@ def check_rule16_pii_scan(path, raw_lines, cleaned_lines, raw_text, config, rel_
                 break  # one per line per domain type
 
     return findings
+
+
+def check_rule16_blocked_domains_shape(repo_root, config):
+    """Repo-level: one FAIL naming the config file when blocked_domains is malformed.
+
+    Per-file reporting would repeat it for every scanned file, and iterating a bare
+    string would turn each character into a domain pattern."""
+    problem = malformed_string_list(config.get('blocked_domains'))
+    if not problem:
+        return []
+    shown = config_file_label(config, repo_root)
+    return [make_finding_for_file(
+        severity="FAIL",
+        rule_id="RULE16_bad_blocked_domains",
+        title=f"blocked_domains in {shown} is malformed",
+        file_str=shown, lineno=0, context="",
+        why=f"Rule 16 (PII Scan): blocked_domains {problem}. Domain enforcement cannot run "
+            "on it.",
+        fix="Write blocked_domains as a YAML list (`blocked_domains: []` publicly; real "
+            "domains as `- \"*.example.internal\"`-style entries only in the gitignored "
+            "local overlay).",
+    )]
 
 
 ALL_RULES = [check_rule16_pii_scan]
