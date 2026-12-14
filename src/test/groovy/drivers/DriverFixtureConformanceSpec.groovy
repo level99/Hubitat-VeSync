@@ -60,7 +60,7 @@ class DriverFixtureConformanceSpec extends HubitatSpec {
             turn_off:        [call: { d -> d.off() }],
             set_fan_speed:   [call: { d -> d.setSpeed("high") }],
             set_manual_mode: [call: { d -> d.setMode("manual") },
-                              mismatch: [why: "fixture and pyvesync send setLevel {id, level, type}",
+                              mismatch: [why: "fixture and pyvesync send setLevel {id, level, type}; the cloud also accepts our setPurifierMode (live-verified 2026-11-30)",
                                          sends: "setPurifierMode", keys: ["mode"]]],
             set_sleep_mode:  [call: { d -> d.setMode("sleep") }],
             update:          [call: { d -> d.update() }],
