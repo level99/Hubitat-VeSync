@@ -27,6 +27,9 @@
  *  Project:    https://github.com/level99/Hubitat-VeSync
  *
  *  History:
+ *    2026-12-13: v2.11 applyStatus normalizes the firmware auto aliases "humidity"/"autoPro" to
+ *                      "auto" (mode attribute, state.mode and info tile), matching the rest of the
+ *                      VeSyncHumid200300S family.
  *    2026-04-29: v2.4  Added captureDiagnostics command + diagnostics attribute via
  *                      LevoitDiagnostics library. Added recordError() ring-buffer calls at
  *                      all logError sites.
@@ -255,9 +258,14 @@ def applyStatus(status){
     if (targetH != null) device.sendEvent(name:"targetHumidity", value: targetH)
 
     // ---- Mode ----
+    // Read path: normalize the firmware auto aliases "humidity"/"autoPro" to "auto", matching
+    // every sibling in the VeSyncHumid200300S family (Classic 200S, Dual 200S, LV600S,
+    // OasisMist 450S), so rules that check mode == "auto" keep working whichever alias the
+    // firmware reports. sleep and manual pass through as-received.
     String rawMode = (r.mode ?: "manual") as String
-    state.mode = rawMode
-    device.sendEvent(name:"mode", value: rawMode)
+    String userMode = (rawMode in ["humidity", "autoPro"]) ? "auto" : rawMode
+    state.mode = userMode
+    device.sendEvent(name:"mode", value: userMode)
 
     // ---- Mist level — use mist_virtual_level (active running level) ----
     // mist_level = last-set manual level; mist_virtual_level = currently active
@@ -355,7 +363,7 @@ def applyStatus(status){
     if (r.humidity != null) parts << "Humidity: ${r.humidity as Integer}%"
     if (targetH != null)    parts << "Target: ${targetH}%"
     if (mistVirtual != null) parts << "Mist: ${mistVirtual > 0 ? 'L'+mistVirtual+' (1-9)' : 'off'}"
-    parts << "Mode: ${rawMode}"
+    parts << "Mode: ${userMode}"
     parts << "Water: ${waterLacksStr == 'yes' ? 'empty' : 'ok'}"
     device.sendEvent(name:"info", value: parts.join("<br>"))
 }

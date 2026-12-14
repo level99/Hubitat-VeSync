@@ -47,6 +47,12 @@
  *  Project:    https://github.com/level99/Hubitat-VeSync
  *
  *  History:
+ *    2026-12-13: v2.11 RGB nightlight (WEU): applyStatus now stores the reported color, brightness
+ *                      and colorMode (outside the 180 s stale window), so setNightlightSwitch/setHue/
+ *                      setSaturation send the light's current color instead of the last one the
+ *                      driver set. setNightlightSwitch resends the reported colorMode (white/color/
+ *                      flow/marquee); color picks send "color". Default brightness 40 (was 100).
+ *                      Hue is stored at full precision, so setSaturation no longer drifts it.
  *    2026-04-29: v2.4  Phase 5 — captureDiagnostics + error ring-buffer via LevoitDiagnosticsLib.
  *    2026-04-27: v2.2  RGB nightlight support for LUH-O451S-WEU (EU variant only).
  *                      Ships as [PREVIEW] pending live-hardware validation. Based on
@@ -96,8 +102,10 @@
 //     colorSliderLocation}. RGB is HSV-brightness-adjusted (V = brightness/100, H+S from
 //     raw color). colorSliderLocation is nearest-point on 8-color gradient (0-100).
 //   180-second stale-data gate: after each RGB write, state.rgbNightlightSetTime is set
-//     to now(). applyStatus suppresses RGB attribute updates within 180s of last write
-//     to prevent stale poll data overwriting a just-sent command.
+//     to now(). applyStatus suppresses RGB attribute and stored-color updates within 180s
+//     of last write to prevent stale poll data overwriting a just-sent command. Outside
+//     that window it stores the reported color, brightness and colorMode in state, which
+//     every later write reads back (pyvesync does the same).
 //   colorSliderLocation gradient source: pyvesync RGBNightlightColor.GRADIENT (PR #502,
 //     merged upstream; verified 2026-09-19). 8 anchor colors, in order; positions are
 //     DERIVED as i*(100/7) (~0,14,29,43,57,71,86,100), not stored per-anchor. The slider
@@ -407,8 +415,56 @@ private boolean isRgbVariant(){
     return false
 }
 
-// setNightlightSwitch: turn RGB nightlight on or off, keeping last-known color + brightness.
-// Sends setLightStatus with action="on"|"off" and brightness from state (default 100).
+// Stored nightlight color, read back by every write so a write that changes one thing
+// keeps the rest. The state keys are written by the commands below on success AND by
+// applyStatus from the device's reported rgbNightLight (outside the 180 s stale window),
+// so a color picked in the VeSync app is what the next driver write sends:
+//   state.nightlightHue          degrees 0-360, full precision (not rounded)
+//   state.nightlightSaturation   0-100, full precision
+//   state.nightlightBrightness   40-100
+//   state.nightlightColorMode    the device's mode: white | color | flow | marquee
+// Explicit null checks, not elvis: a stored saturation of 0 (white) is a real value.
+private BigDecimal storedNightlightNumber(raw, BigDecimal fallback, BigDecimal lo, BigDecimal hi){
+    BigDecimal v = fallback
+    if (raw instanceof Number) {
+        v = raw as BigDecimal
+    } else if (raw != null && (raw as String).trim().isBigDecimal()) {
+        v = (raw as String).trim().toBigDecimal()
+    }
+    return [lo, [hi, v].min()].max()
+}
+private BigDecimal storedNightlightHueDeg(){ storedNightlightNumber(state.nightlightHue, 0.0, 0.0, 360.0) }
+private BigDecimal storedNightlightSat(){ storedNightlightNumber(state.nightlightSaturation, 100.0, 0.0, 100.0) }
+// Default 40 with no history: the VeSync app and pyvesync both start the nightlight at 40.
+private Integer storedNightlightBrightness(){ safeIntArg(state.nightlightBrightness, 40, 40, 100) }
+
+// Build the 8-key setLightStatus payload from a hue (degrees), saturation (0-100), brightness
+// and colorMode. RGB is computed at full value for colorSliderLocation, then dimmed for the
+// payload (the app and pyvesync send brightness-adjusted RGB).
+private Map buildNightlightPayload(String action, BigDecimal hueDeg, BigDecimal sat, Integer brightness, String colorMode){
+    def (Integer rawR, Integer rawG, Integer rawB) = hsvToRgb((hueDeg as double) / 360.0d, (sat as double) / 100.0d, 1.0d)
+    def (Integer adjR, Integer adjG, Integer adjB) = applyBrightnessToRgb(rawR, rawG, rawB, brightness)
+    return [
+        action: action, brightness: brightness,
+        red: adjR, green: adjG, blue: adjB,
+        colorMode: colorMode, speed: 0,
+        colorSliderLocation: colorSliderLocation(rawR, rawG, rawB)
+    ]
+}
+
+// True when the reported (dimmed) RGB is what a write of the stored color at the reported
+// brightness would send -- same helpers as buildNightlightPayload -- within 1 per channel,
+// so a firmware that rounds the dimmed RGB slightly differently still matches.
+private boolean reportedMatchesStoredColor(Integer r, Integer g, Integer b, Integer brightness){
+    def (Integer rawR, Integer rawG, Integer rawB) = hsvToRgb((storedNightlightHueDeg() as double) / 360.0d,
+                                                             (storedNightlightSat() as double) / 100.0d, 1.0d)
+    def (Integer expR, Integer expG, Integer expB) = applyBrightnessToRgb(rawR, rawG, rawB, brightness)
+    return Math.abs(expR - r) <= 1 && Math.abs(expG - g) <= 1 && Math.abs(expB - b) <= 1
+}
+
+// setNightlightSwitch: turn RGB nightlight on or off, keeping last-known color, brightness
+// and colorMode (white/color/flow/marquee), so toggling never changes what the light shows.
+// Sends setLightStatus with action="on"|"off"; brightness from state (default 40).
 // BP24: NO-ON — configures a device preference; powering on is not implied.
 def setNightlightSwitch(value){
     logDebug "setNightlightSwitch(${value})"
@@ -422,19 +478,10 @@ def setNightlightSwitch(value){
     // would incorrectly suppress legitimate writes.
     String v = (value as String).trim().toLowerCase()
     String action = canonOnOff(v)
-    // Keep last color + brightness when toggling -- pull from state or use defaults
-    Integer brightness = (state.nightlightBrightness as Integer) ?: 100
-    Integer hue = (state.nightlightHue as Integer) ?: 0          // degrees 0-360
-    Integer sat = (state.nightlightSaturation as Integer) ?: 100 // 0-100
-    def (Integer r, Integer g, Integer b) = hsvToRgb(hue / 360.0, sat / 100.0, 1.0)
-    def (Integer adjR, Integer adjG, Integer adjB) = applyBrightnessToRgb(r, g, b, brightness)
-    Integer sliderLoc = colorSliderLocation(r, g, b)
-    def payload = [
-        action: action, brightness: brightness,
-        red: adjR, green: adjG, blue: adjB,
-        colorMode: "color", speed: 0,
-        colorSliderLocation: sliderLoc
-    ]
+    // Keep last color, brightness and colorMode when toggling (matches pyvesync set_rgb_nightlight).
+    String mode = (state.nightlightColorMode as String) ?: "color"
+    def payload = buildNightlightPayload(action, storedNightlightHueDeg(), storedNightlightSat(),
+                                         storedNightlightBrightness(), mode)
     def resp = hubBypass("setLightStatus", payload, "setNightlightSwitch(${action})")
     if (httpOk(resp)) {
         state.rgbNightlightSetTime = now()
@@ -463,25 +510,28 @@ def setColor(Map colorMap){
     // colorMap.level is Hubitat's SwitchLevel (0-100) -- use as brightness if provided.
     // brightness must be in range 40-100 (firmware floor at 40 per pyvesync PR #502).
     Integer brightness = (colorMap?.level != null)
-        ? Math.max(40, Math.min(100, safeIntArg(colorMap.level, 100)))
-        : safeIntArg(state.nightlightBrightness, 100)
-    // Raw (pre-brightness) RGB from hue/sat at full value -- used for colorSliderLocation.
-    def (Integer rawR, Integer rawG, Integer rawB) = hsvToRgb(hue100 / 100.0, sat100 / 100.0, 1.0)
-    // Brightness-adjusted RGB for the actual payload.
-    def (Integer adjR, Integer adjG, Integer adjB) = applyBrightnessToRgb(rawR, rawG, rawB, brightness)
-    Integer sliderLoc = colorSliderLocation(rawR, rawG, rawB)
-    def payload = [
-        action: "on", brightness: brightness,
-        red: adjR, green: adjG, blue: adjB,
-        colorMode: "color", speed: 0,
-        colorSliderLocation: sliderLoc
-    ]
-    def resp = hubBypass("setLightStatus", payload, "setColor(h=${hue100},s=${sat100},b=${brightness})")
+        ? Math.max(40, Math.min(100, safeIntArg(colorMap.level, 40)))
+        : storedNightlightBrightness()
+    // Hubitat hue 0-100 -> degrees; exact (BigDecimal), so nothing is rounded away.
+    sendNightlightColor((hue100 as BigDecimal) * 3.6, sat100 as BigDecimal, brightness,
+                        "setColor(h=${hue100},s=${sat100},b=${brightness})")
+}
+
+// Shared color write for setColor/setHue/setSaturation: turns the nightlight on with the given
+// color. Picking a color sends colorMode "color", as the VeSync app does for its color slider
+// and presets (pyvesync instead resends the stored mode; a color pick in "marquee" or "white"
+// mode would then not show the color). On success stores the color at full precision.
+private void sendNightlightColor(BigDecimal hueDeg, BigDecimal sat, Integer brightness, String ctx){
+    def payload = buildNightlightPayload("on", hueDeg, sat, brightness, "color")
+    def resp = hubBypass("setLightStatus", payload, ctx)
     if (httpOk(resp)) {
+        Integer hue100 = Math.round((hueDeg / 3.6) as double) as Integer
+        Integer sat100 = Math.round(sat as double) as Integer
         state.rgbNightlightSetTime = now()
-        state.nightlightHue        = (hue100 * 360 / 100) as Integer  // store as 0-360 internally
-        state.nightlightSaturation = sat100
+        state.nightlightHue        = hueDeg      // degrees 0-360, full precision
+        state.nightlightSaturation = sat
         state.nightlightBrightness = brightness
+        state.nightlightColorMode  = "color"
         state.nightlightAction     = "on"
         device.sendEvent(name:"hue",         value: hue100)
         device.sendEvent(name:"saturation",  value: sat100)
@@ -502,23 +552,26 @@ def setHue(hue){
     if (!requireNotNull(hue, "setHue")) return
     if (!isRgbVariant()) return
     Integer hue100 = safeIntArg(hue, 0, 0, 100)   // BP26 + I1
-    Integer sat100 = (state.nightlightSaturation as Integer) ?: 100
-    Integer brightness = (state.nightlightBrightness as Integer) ?: 100
-    setColor([hue: hue100, saturation: sat100, level: brightness])
+    Integer brightness = storedNightlightBrightness()
+    // Picking a hue means picking a color: a stored saturation of 0 (white/grey) would make
+    // the hue invisible, so use full saturation then.
+    BigDecimal sat = storedNightlightSat()
+    if (sat <= 0) sat = 100.0
+    sendNightlightColor((hue100 as BigDecimal) * 3.6, sat, brightness,
+                        "setHue(h=${hue100},b=${brightness})")
 }
 
 // setSaturation: adjust saturation only, keeping current hue and brightness, turning nightlight on.
-// saturation is 0-100 (Hubitat convention).
+// saturation is 0-100 (Hubitat convention). The stored hue is used at full precision, so a
+// saturation-only change never shifts the hue.
 def setSaturation(saturation){
     logDebug "setSaturation(${saturation})"
     if (!requireNotNull(saturation, "setSaturation")) return
     if (!isRgbVariant()) return
-    // Convert stored internal hue (0-360) back to Hubitat hue (0-100) for setColor round-trip.
-    Integer hueInternal = (state.nightlightHue as Integer) ?: 0  // 0-360
-    Integer hue100      = (hueInternal * 100 / 360) as Integer   // -> 0-100
     Integer sat100      = safeIntArg(saturation, 100, 0, 100)   // BP26 + I1
-    Integer brightness  = (state.nightlightBrightness as Integer) ?: 100
-    setColor([hue: hue100, saturation: sat100, level: brightness])
+    Integer brightness  = storedNightlightBrightness()
+    sendNightlightColor(storedNightlightHueDeg(), sat100 as BigDecimal, brightness,
+                        "setSaturation(s=${sat100},b=${brightness})")
 }
 
 // ---------- RGB pure-function helpers (testable, no driver state dependencies) ----------
@@ -858,19 +911,67 @@ def applyStatus(status){
                 Integer nlR = nl?.red   as Integer
                 Integer nlG = nl?.green as Integer
                 Integer nlB = nl?.blue  as Integer
-                if (nlAction != null) device.sendEvent(name:"nightlightSwitch",     value: nlAction)
-                if (nlBrightness != null) device.sendEvent(name:"nightlightBrightness", value: nlBrightness)
+                String nlColorMode = nl?.colorMode as String
+                // Store what the device reports (as pyvesync _set_rgb_nightlight_state does), so the
+                // next setNightlightSwitch/setHue/setSaturation sends the color, brightness and mode
+                // the light actually has -- e.g. after a change made in the VeSync app.
+                if (nlAction != null) {
+                    state.nightlightAction = nlAction
+                    device.sendEvent(name:"nightlightSwitch",     value: nlAction)
+                }
+                if (nlBrightness != null) {
+                    // A light that is off can report brightness 0; storing it would lose the
+                    // user's level (the write clamp would turn it into 40). Store only a real level.
+                    // nightlightBrightness is the level the light comes back at (as on the Sprout):
+                    // a 0 report shows the remembered level (40 if none is known), not 0.
+                    if (nlBrightness > 0) state.nightlightBrightness = nlBrightness
+                    Integer shownBr = (nlBrightness > 0) ? nlBrightness : storedNightlightBrightness()
+                    device.sendEvent(name:"nightlightBrightness", value: shownBr)
+                }
+                if (nlColorMode?.trim()) state.nightlightColorMode = nlColorMode.trim()
                 // Convert RGB -> HSV for standard ColorControl hue/saturation attributes.
                 // Hue: 0-360 internally, Hubitat ColorControl expects 0-100 (percent of circle).
                 // Saturation: 0.0-1.0 -> 0-100.
                 if (nlR != null && nlG != null && nlB != null) {
                     def (double h, double s, double v) = rgbToHsv(nlR, nlG, nlB)
-                    Integer hue100 = (int)(h * 100)
-                    Integer sat100 = (int)(s * 100)
-                    device.sendEvent(name:"hue",        value: hue100)
-                    device.sendEvent(name:"saturation", value: sat100)
+                    BigDecimal hueDeg = h * 360.0d
+                    BigDecimal sat    = s * 100.0d
+                    // HSV hue/saturation are independent of brightness (V), so the reported dimmed
+                    // RGB gives the full-brightness color.
+                    boolean emitColor = true
+                    if (Math.max(nlR, Math.max(nlG, nlB)) == 0) {
+                        // All-zero RGB carries no color: keep the stored one. With nothing stored,
+                        // there is no color to show: leave the hue/saturation attributes as they are
+                        // rather than invent one.
+                        hueDeg = storedNightlightHueDeg()
+                        sat    = storedNightlightSat()
+                        emitColor = (state.nightlightHue != null || state.nightlightSaturation != null)
+                    } else if (state.nightlightHue != null && state.nightlightSaturation != null
+                               && nlBrightness != null
+                               && reportedMatchesStoredColor(nlR, nlG, nlB, nlBrightness)) {
+                        // The report is the stored color re-dimmed exactly as a write would send it.
+                        // Keep the stored full-precision color: re-deriving from the rounded, dimmed
+                        // RGB re-quantizes it, and repeated poll -> toggle cycles would drift.
+                        hueDeg = storedNightlightHueDeg()
+                        sat    = storedNightlightSat()
+                    } else {
+                        // Grey/white (saturation 0) carries no hue: keep the stored hue, store sat 0.
+                        if (s > 0.0d) {
+                            state.nightlightHue = hueDeg      // degrees, full precision
+                        } else {
+                            hueDeg = storedNightlightHueDeg()
+                        }
+                        state.nightlightSaturation = sat
+                    }
+                    // Round, as the write path does, so the attribute matches what a write would emit.
+                    Integer hue100 = Math.round((hueDeg / 3.6) as double) as Integer
+                    Integer sat100 = Math.round(sat as double) as Integer
+                    if (emitColor) {
+                        device.sendEvent(name:"hue",        value: hue100)
+                        device.sendEvent(name:"saturation", value: sat100)
+                    }
                     device.sendEvent(name:"colorMode",  value: "RGB")
-                    logDebug "applyStatus: rgbNightLight action=${nlAction} brightness=${nlBrightness} RGB=(${nlR},${nlG},${nlB}) hue=${hue100} sat=${sat100}"
+                    logDebug "applyStatus: rgbNightLight action=${nlAction} brightness=${nlBrightness} colorMode=${nlColorMode} RGB=(${nlR},${nlG},${nlB}) hue=${hue100} sat=${sat100}"
                 }
             } else if (settings?.debugOutput && nl != null) {
                 logDebug "applyStatus: rgbNightLight field present but unexpected type: ${nl?.class}"

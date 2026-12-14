@@ -270,7 +270,7 @@ Wick drying:
 | event | Values | Description |
 | --- | --- | --- |
 | switch | on, off | Power |
-| mode | auto, sleep, manual | Current mode |
+| mode | auto, sleep, manual | Current mode (firmware that reports auto as `humidity` or `autoPro` shows `auto`) |
 | humidity | % | Current ambient humidity |
 | targetHumidity | 30-80 | Auto-mode target humidity |
 | mistLevel | 0-9 | Reported mist level (0 = inactive) |
@@ -309,7 +309,7 @@ Covers 5 model codes: LUH-O451S-WUS, LUH-O451S-WUSR, LUH-O451S-WEU (EU 4.5L vari
 | humidityHigh | yes, no | Whether humidity exceeds the high-alarm threshold |
 | info | HTML | Tile summary |
 | nightlightSwitch | on, off | RGB nightlight power state (**LUH-O451S-WEU only**) |
-| nightlightBrightness | 40-100 | RGB nightlight brightness (**LUH-O451S-WEU only**; firmware floor at 40) |
+| nightlightBrightness | 40-100 | RGB nightlight brightness: the level the light is on at, or comes back at while it is off (use `nightlightSwitch` to check whether it is on) (**LUH-O451S-WEU only**; firmware floor at 40) |
 | hue | 0-100 | ColorControl hue (0-100 Hubitat scale) (**LUH-O451S-WEU only**) |
 | saturation | 0-100 | ColorControl saturation (**LUH-O451S-WEU only**) |
 | colorMode | RGB | Color mode (**LUH-O451S-WEU only**) |
@@ -317,6 +317,8 @@ Covers 5 model codes: LUH-O451S-WUS, LUH-O451S-WUSR, LUH-O451S-WEU (EU 4.5L vari
 Commands: `setMode`, `setMistLevel` (1-9), `setHumidity` (40-80), `setWarmMistLevel` (0-3), `setDisplay`, `setAutoStop`, `toggle`.
 
 RGB commands (**LUH-O451S-WEU only** — no-op with INFO log on other variants): `setNightlightSwitch` (on/off), `setColor` (Hubitat ColorControl map: hue 0-100, saturation 0-100, level 0-100), `setHue` (0-100), `setSaturation` (0-100).
+
+Each RGB command keeps whatever it doesn't change: `setNightlightSwitch` keeps the color, brightness and light mode (`white`, `color`, `flow` or `marquee`); `setHue` keeps saturation and brightness (if the light is white, `setHue` uses full saturation so the hue shows); `setSaturation` keeps hue and brightness; `setColor` without a level keeps brightness. The kept values are the ones the humidifier last reported, so a color chosen in the VeSync app carries over. Picking a color (`setColor`, `setHue`, `setSaturation`) switches the light to `color` mode. With nothing known yet, or when `setColor` gets a level that isn't a number, brightness is 40. While the light is off, `nightlightBrightness` keeps showing the level it will come back at, even if VeSync reports 0. For 3 minutes after an RGB command, the driver ignores the nightlight values the humidifier reports, because VeSync can report the old values for a while after a change.
 
 ### LV600S Humidifier (LUH-A602S-*) *— v2.2 preview*
 
