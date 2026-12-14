@@ -1591,4 +1591,48 @@ class LevoitVital200SSpec extends HubitatSpec {
         and: "no unknown-mode error was logged"
         !testLog.errors.any { it.toLowerCase().contains("unknown mode") }
     }
+
+    // -------------------------------------------------------------------------
+    // A refusal carried only in the outer bypassV2 code (data.code non-zero, result null) on the
+    // self-fetch status read. The read has no else branch after httpOk, so httpOk itself must
+    // report it: exactly one ERROR + one record from httpOk, and no "No status returned" line
+    // (httpOk returns false, so the status-parse branch never runs).
+    // -------------------------------------------------------------------------
+
+    def "update() self-fetch refused in the outer code (result null) logs exactly one ERROR and one record"() {
+        given:
+        state.remove("errorHistory")
+        testParent.requestResponses = [[status: 200, data: [code: -11300030, msg: "device offline", result: null, traceId: "t"]]]
+
+        when:
+        driver.update()
+
+        then: "the status read was attempted"
+        testParent.allRequests*.method == ["getPurifierStatus"]
+
+        and: "one ERROR naming the outer code; no msg text, no 'No status returned' second line"
+        testLog.errors*.toString() == ["HTTP 200, outer code -11300030"]
+
+        and: "one diagnostics record from httpOk"
+        def recs = ((state.errorHistory ?: [:]) as Map).values().flatten()
+        recs.size() == 1
+        recs[0].msg.toString() == "HTTP 200, outer code -11300030"
+        recs[0].ctx?.method == "httpOk"
+    }
+
+    def "update() self-fetch outer-code refusal during a known network outage is DEBUG only (BP22)"() {
+        given:
+        settings.debugOutput = true
+        state.remove("errorHistory")
+        testParent.networkUnreachable = true
+        testParent.requestResponses = [[status: 200, data: [code: -11300030, result: null, traceId: "t"]]]
+
+        when:
+        driver.update()
+
+        then:
+        testLog.errors.isEmpty()
+        ((state.errorHistory ?: [:]) as Map).values().flatten().isEmpty()
+        testLog.debugs.any { it.contains("outer code -11300030") && it.contains("known network outage") }
+    }
 }

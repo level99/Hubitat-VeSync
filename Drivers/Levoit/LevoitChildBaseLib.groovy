@@ -188,8 +188,9 @@ boolean isDuplicateWrite(String slot, value) {
 // Superior 6000S.setMode is a PUBLIC setter whose dedup-suppress return value IS consumed by a
 // caller (setMistLevel's sleep-exit gates on it) — there it returns TRUE on dedup-suppress, because
 // an identical mode write within the window means the mode is already achieved, so the sleep-exit
-// should proceed rather than abort. methodName + slot only shape the debug line, matching each prior
-// inline message byte-for-byte.
+// should proceed rather than abort. Core setSpeed (LevoitCorePurifier) has the same shape: it returns
+// TRUE on dedup-suppress because Core setLevel gates its level event on that value. methodName +
+// slot only shape the debug line, matching each prior inline message byte-for-byte.
 boolean stormDuplicate(String slot, value, String methodName) {
     if (!state.turningOn && !state.powerOnPending && isDuplicateWrite(slot, value)) {
         logDebug "${methodName}: identical ${slot} write within dedup window (storm duplicate); skipping"
@@ -592,6 +593,24 @@ private boolean httpOk(resp) {
         // hubBypass / isDeviceOffResp instanceof-Map guards elsewhere in this lib).
         if (!(resp.data instanceof Map)) {
             logDebug "HTTP ${st} with non-Map body (${resp.data instanceof String ? 'String' : 'non-Map'}); treating as failure"
+            return false
+        }
+        // The outer bypassV2 code (resp.data.code) is the transport-level verdict: when present and
+        // non-zero, VeSync refused the request whatever the inner code says (an auth or request
+        // refusal can arrive as {code:<non-zero>, result:null}, where a null inner code alone would
+        // read as success). Auth failures are re-authenticated by the parent before this callback
+        // runs, so this only sees one that survived re-auth or the cooldown.
+        // Reported here like the non-2xx branch below (outage-aware DEBUG, else ERROR + record):
+        // status reads call httpOk with no else branch, so a silent false would hide the refusal.
+        // The message carries the numeric code only (a non-numeric value is not echoed).
+        def outer = resp.data.code
+        if (outer != null && outer.toString() != "0") {
+            String oc = (outer.toString() ==~ /-?\d+/) ? outer.toString() : "non-numeric"
+            if (networkOutageKnown()) {
+                logDebug "HTTP ${st}, outer code ${oc} suppressed during known network outage (BP22)"
+                return false
+            }
+            logError "HTTP ${st}, outer code ${oc}"; recordError("HTTP ${st}, outer code ${oc}", [method:"httpOk"])
             return false
         }
         def inner = resp.data.result?.code

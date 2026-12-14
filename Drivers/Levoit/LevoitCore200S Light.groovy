@@ -115,9 +115,8 @@ def off() {
 
 // No C3 idempotency gate: this is a three-state enum setter ("on"/"off"/"dim"), not a
 // boolean on/off toggle. It is not classified as an on/off setter in the C3 gate scope.
-// Additionally, this driver uses parent.sendBypassRequest directly (not hubBypass) and
-// does not read back device.currentValue("switch") — C3 would require a different
-// attribute lookup that is not consistent with this driver's call pattern.
+// Additionally, this driver does not read back device.currentValue("switch") — C3 would
+// require a different attribute lookup that is not consistent with this driver's call pattern.
 def setNightLight(mode)
 {
     logDebug "setNightLight(${mode})"
@@ -135,26 +134,25 @@ def setNightLight(mode)
         return false
     }
 
-    def result = false
-
-    parent.sendBypassRequest(device, [
-                data: [ "night_light": m ],
-                "method": "setNightLight",
-                "source": "APP" ]) { resp ->
-			if (checkHttpResponse("setNightLight", resp))
-			{
-                sendLevelEvent(m)
-                // Emit the `mode` attribute on the command path too — the poll path (update(status))
-                // already sets state.mode + emits mode, but a setNightLight() command left mode stale
-                // until the next poll (unlike the level/switch mirrors emitted via sendLevelEvent).
-                state.mode = m
-                device.sendEvent(name: "mode", value: m)
-                logInfo "Night light: ${m}"
-				result = true
-			}
-		}
-    // B1: a FAILED write must not suppress an immediate identical retry — clear the dedup slot
-    // so the same value fires again (result is synchronously real here; the closure already ran).
+    // httpOk() checks VeSync's outer and inner result codes as well as the HTTP status: VeSync
+    // refuses a change with HTTP 200 + a non-zero code, which an HTTP-status-only check reported as
+    // applied. reportWriteFailure(): device-off => one WARN; any other failure => ERROR + record.
+    boolean result = false
+    def resp = hubBypass("setNightLight", [ "night_light": m ], "setNightLight(${m})")
+    if (httpOk(resp)) {
+        sendLevelEvent(m)
+        // Emit the `mode` attribute on the command path too — the poll path (update(status))
+        // already sets state.mode + emits mode, but a setNightLight() command left mode stale
+        // until the next poll (unlike the level/switch mirrors emitted via sendLevelEvent).
+        state.mode = m
+        device.sendEvent(name: "mode", value: m)
+        logInfo "Night light: ${m}"
+        result = true
+    } else {
+        reportWriteFailure("Night light write failed: ${m}", resp, [method:"setNightLight"])
+    }
+    // B1: a FAILED write must not suppress an immediate identical retry — clear the "nightLight"
+    // slot recorded by isDuplicateWrite above so the same value fires again.
     if (!result) clearDuplicateWrite("nightLight")
     return result
 }
@@ -233,18 +231,4 @@ def update(status) {
 // logDebug, logInfo, logDebugOff, ensureDebugWatchdog
 // are provided by #include level99.LevoitChildBase (LevoitChildBaseLib.groovy).
 // Note: logError is also provided by the lib (not previously defined locally in this driver).
-
-def checkHttpResponse(action, resp) {
-	if (resp.status == 200 || resp.status == 201 || resp.status == 204)
-		return true
-	else if (resp.status == 400 || resp.status == 401 || resp.status == 404 || resp.status == 409 || resp.status == 500)
-	{
-		logError "${action}: ${resp.status} - ${resp.getData()}"; recordError("${action}: HTTP ${resp.status}", [method:"checkHttpResponse"])
-		return false
-	}
-	else
-	{
-		logError "${action}: unexpected HTTP response: ${resp.status}"; recordError("${action}: unexpected HTTP ${resp.status}", [method:"checkHttpResponse"])
-		return false
-	}
-}
+// hubBypass / httpOk / reportWriteFailure are provided by the same lib.

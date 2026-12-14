@@ -219,58 +219,42 @@ def setAutoMode(mode, roomSize) {
     else {
         prefOk = handleAutoMode(m);
     }
+    // Each leg's helper decides success with httpOk (VeSync's result codes, not just the HTTP status)
+    // and reports its own failure via reportWriteError (ERROR + recordError): setAutoMode is SHOULD-ON
+    // (ensureSwitchOn above), so a device-off refusal on either leg is a genuine failure (BP29).
     if (prefOk) {
         state.auto_mode = m;
         state.room_size = sz;
         handleEvent("auto_mode", m)
-    } else {
-        reportWriteError("Auto preference write failed: ${m}", [method:"setAutoMode"])
     }
 
-    boolean modeOk = handleMode("auto");
+    boolean modeOk = handleMode("auto", "Auto mode write failed: ${m}", [method:"setAutoMode"]);
     if (modeOk) {
         state.mode = "auto";
         handleEvent("mode", "auto")
         handleEvent("speed",  "auto")
-    } else {
-        reportWriteError("Auto mode write failed: ${m}", [method:"setAutoMode"])
     }
 }
 
+// setAutoPreference writes: success needs httpOk() (HTTP status AND VeSync's result codes), same as
+// the CorePurifier write helpers. Only setAutoMode (SHOULD-ON) calls these, so a failure — device-off
+// included — is reported via reportWriteError.
 def handleAutoMode(mode) {
-
-    def result = false
-
-    parent.sendBypassRequest(device, [
-                data: [ "type": mode ],
-                "method": "setAutoPreference",
-                "source": "APP"
-            ]) { resp ->
-			if (checkHttpResponse("handleMode", resp))
-			{
-                logDebug "Set mode"
-				result = true
-			}
-		}
-    return result
+    return writeAutoPreference([ "type": mode ], mode)
 }
 
 def handleAutoMode(mode, size) {
+    return writeAutoPreference([ "type": mode, "room_size": size ], mode)
+}
 
-    def result = false
-
-    parent.sendBypassRequest(device, [
-                data: [ "type": mode, "room_size": size ],
-                "method": "setAutoPreference",
-                "source": "APP"
-            ]) { resp ->
-			if (checkHttpResponse("handleMode", resp))
-			{
-                logDebug "Set mode"
-				result = true
-			}
-		}
-    return result
+private boolean writeAutoPreference(Map data, mode) {
+    def resp = hubBypass("setAutoPreference", data, "handleAutoMode(${mode})")
+    if (httpOk(resp)) {
+        logDebug "Set auto preference"
+        return true
+    }
+    reportWriteError("Auto preference write failed: ${mode}", [method:"setAutoMode"])
+    return false
 }
 
 private void updateAQIandFilter(String val, filter) {

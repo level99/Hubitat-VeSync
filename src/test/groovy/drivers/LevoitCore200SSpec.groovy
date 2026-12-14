@@ -1176,4 +1176,58 @@ class LevoitCore200SSpec extends HubitatSpec {
             assert expected.method == "setAutoMode"
         }
     }
+
+    // -------------------------------------------------------------------------
+    // setMode decides success from VeSync's inner result code (data.result.code), not the HTTP
+    // status. A refusal arrives as HTTP 200 + non-zero inner code and must not be applied.
+    // The success shape is the reply captured live from a Core 200S setPurifierMode.
+    // -------------------------------------------------------------------------
+
+    def "Core 200S setMode('#mode') refused by VeSync (HTTP 200, inner -1) returns false and commits nothing"() {
+        given: "device on in #from mode"
+        testDevice.events.add([name: "switch", value: "on"])
+        state.mode = from
+        testParent.requestResponses = [[status: 200, data: [code: 0, msg: "request success",
+                                                            result: [code: -1, traceId: "t-inner"], traceId: "t-outer"]]]
+
+        when:
+        def ok = driver.setMode(mode)
+
+        then:
+        testParent.allRequests*.method == ["setPurifierMode"]
+        ok == false
+        state.mode == from
+        !testDevice.events.any { it.name == "mode" }
+        testLog.errors.any { it.contains("Mode write failed: ${mode}") }
+        ((state.errorHistory ?: [:]) as Map).values().flatten().any {
+            it.msg.contains("Mode write failed: ${mode}") && it.ctx?.method == "setMode"
+        }
+
+        where:
+        mode     | from
+        "manual" | "sleep"
+        "sleep"  | "manual"
+    }
+
+    def "Core 200S setMode('#mode') with the live success reply commits the mode"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        state.mode = from
+        testParent.requestResponses = [[status: 200, data: [traceId: "t-outer", msg: "request success",
+                                                            result: [traceId: "t-inner", code: 0], code: 0]]]
+
+        when:
+        def ok = driver.setMode(mode)
+
+        then:
+        ok == true
+        state.mode == mode
+        testDevice.events.any { it.name == "mode" && it.value == mode }
+        testLog.errors.isEmpty()
+
+        where:
+        mode     | from
+        "manual" | "sleep"
+        "sleep"  | "manual"
+    }
 }

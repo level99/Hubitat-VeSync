@@ -909,6 +909,33 @@ class LevoitChildBaseLibSpec extends HubitatSpec {
         (hist["test-device-001"] ?: []).isEmpty()
     }
 
+    // The outer bypassV2 code (data.code) is the transport-level verdict: a non-zero outer code is a
+    // refusal even when the inner code is absent, which a null-inner-means-success check reads as OK.
+    def "httpOk: HTTP 200 with a non-zero outer code and #label returns false"() {
+        expect:
+        driver.httpOk([status: 200, data: data]) == false
+
+        where:
+        label              | data
+        "a null result"    | [code: -11001000, msg: "token expired", result: null, traceId: "t"]
+        "no result key"    | [code: -1, msg: "request refused", traceId: "t"]
+        "an inner code 0"  | [code: -11000000, msg: "refused", result: [code: 0, traceId: "t"], traceId: "t"]
+        "a String outer"   | [code: "-1", result: null]
+    }
+
+    def "httpOk: the live Core 200S success reply (outer 0, inner 0) and an outer-0 null-inner reply return true"() {
+        expect:
+        driver.httpOk([status: 200, data: data]) == true
+
+        where:
+        data << [
+            [traceId: "t-outer", msg: "request success", result: [traceId: "t-inner", code: 0], code: 0],
+            [code: 0, result: null, traceId: "t"],
+            [code: "0", result: [code: 0]],
+            [result: [code: 0]],
+        ]
+    }
+
     def "httpOk: HTTP-status failure (non-2xx) logs ERROR + records (unchanged by BP29)"() {
         given:
         settings.descriptionTextEnable = true
