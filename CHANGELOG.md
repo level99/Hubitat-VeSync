@@ -43,6 +43,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Tower and Pedestal Fan level changes no longer move the level tile before the fan accepts them.** A level command showed the requested level at once, so a refused command left the tile at a level the fan never took. The tile now updates when the fan accepts the change, and shows the level the fan actually runs at.
 - **The Superior 6000S no longer reports a temperature of 0 °F (−17.8 °C) when its sensor sends no reading.** A raw reading of 0 is now skipped, as on the other humidifiers, and the last real temperature stays.
 
+### Known issues
+
+- **Tower Fan (LTF-F422S): Set Timer and Cancel Timer do not work.** VeSync rejects both commands, so no timer is set or cleared. This is not new in this release. Use a timer in the VeSync app, or a Rule Machine delay, until a fix ships.
+
 ## [2.10] - 2026-07-16
 
 ### Added

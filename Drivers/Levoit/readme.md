@@ -595,6 +595,8 @@ First fan device supported by this fork. Mode `sleep` maps to API literal `advan
 
 Commands: `setMode`, `setSpeed` (1-12), `setOscillation`, `setMute`, `setDisplay`, `setTimer` (seconds + on/off action), `cancelTimer`, `toggle`.
 
+**Known issue:** `setTimer` and `cancelTimer` do not work on the LTF-F422S: VeSync rejects them, so no timer is set or cleared. Use a timer in the VeSync app, or a Rule Machine delay, until a fix ships.
+
 ### Pedestal Fan (LPF-R432S)
 
 2-axis oscillation (horizontal + vertical, controlled separately). Mode `sleep` maps to `advancedSleep` like Tower Fan; mode `eco` is the Pedestal Fan's auto-equivalent (Tower Fan has `auto`; do not confuse). `childLock` became writable in v2.4 (live-hardware verified). Timer write commands are omitted (no community-confirmed write payload); the `timerRemain` attribute is now populated from status polls.
