@@ -36,8 +36,8 @@ library(
 //             (e.g. ["default","quiet","efficient"] for 300S/400S; add "eco" for 600S). setAutoMode
 //             consumes it to reject invalid input BEFORE waking an off device (BP24 invariant).
 //   PROVIDES: update() (0-arg self-fetch), update(status, nightLight) (2-arg poll dispatcher),
-//             setAutoMode(mode), setAutoMode(mode, roomSize), handleAutoMode(mode),
-//             handleAutoMode(mode, size), updateAQIandFilter(String, filter)
+//             setAutoMode(mode), setAutoMode(mode, roomSize), handleAutoMode(mode, size),
+//             updateAQIandFilter(String, filter)
 
 // Bucket A5 (#142 Phase 2b-amended): byte-identical 0-arg self-fetch across 300S/400S/600S.
 // Issues getPurifierStatus bypassV2 request, validates the response envelope, and
@@ -240,12 +240,7 @@ def setAutoMode(mode, roomSize) {
 // setAutoPreference writes: success needs httpOk() (HTTP status AND VeSync's result codes), same as
 // the CorePurifier write helpers. Only setAutoMode (SHOULD-ON) calls these, so a failure — device-off
 // included — is reported via reportWriteError.
-// Both forms send room_size (pyvesync set_auto_preference always does); the 1-arg form uses the
-// last known room size, else 800 (pyvesync's default).
-def handleAutoMode(mode) {
-    return handleAutoMode(mode, safeIntArg(state.room_size, 800))
-}
-
+// Always sends room_size (pyvesync set_auto_preference always does); setAutoMode resolves it.
 def handleAutoMode(mode, size) {
     return writeAutoPreference([ "type": mode, "room_size": size ], mode)
 }

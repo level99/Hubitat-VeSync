@@ -31,8 +31,10 @@ NAMED_EMIT_WRAPPERS / FIXED_EMIT_WRAPPERS. A WRITE HELPER is a ``set*`` / ``hand
 A ``case ...:`` label in front of a statement is ignored. Comments are stripped and string
 contents blanked for the structure; the attribute name is read from the unblanked text.
 
-Not covered: an emit separated from the write by unrelated statements, or a write whose result
-is checked through a variable assigned earlier than the preceding statement.
+Not covered: an emit separated from the write by unrelated statements; a write whose result
+is checked through a variable assigned earlier than the preceding statement; an emit written
+inline as the body of an `if` on the same line (`if (x) sendEvent(...)`); and a write result
+assigned to a typed local other than `def` / `boolean` / `Boolean` (e.g. `Object ok = setMode(...)`).
 """
 
 import re

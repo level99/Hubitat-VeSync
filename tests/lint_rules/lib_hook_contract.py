@@ -23,6 +23,11 @@ TWO HALVES, so the contract table can never drift from the libraries:
      platform methods in PLATFORM_CALLS — with the arity the library calls it with. A library that
      starts calling a new host method therefore FAILs here until the row names it, and the per-
      driver half then holds every includer to it.
+     By convention a library calls each hook with ONE argument count throughout, and the row
+     records that count. A library that calls a hook at two counts FAILs even when one of them
+     matches the row, and even though a host could accept both with an optional parameter
+     (``def applyStatus(status = null)``): the per-driver half checks only the row's count, so a
+     second count would go unchecked on every includer.
 
 Definitions are found on text with comments stripped AND string contents blanked, at brace depth
 0 only, so a hook name inside a (multiline) string, a commented-out ``def``, or a call statement is
@@ -395,13 +400,19 @@ def _check_library(path, raw_lines, raw_text, file_rel):
                 f"If '{hook}' is a host hook, add \"{hook}\": {min(counts)} to the row's hooks. If it "
                 f"is a Groovy/Hubitat platform method, add it to PLATFORM_CALLS. If it belongs to "
                 f"another library, add that library to requires_libs."))
-        elif declared[hook] not in counts:
+        elif set(counts) != {declared[hook]}:
+            # Every call must pass the declared count (hooks are single-arity by convention; see
+            # the module docstring): the per-driver check holds a host's definition to that one
+            # arity, so a call with any other count can fail to bind even when one call matches,
+            # and an optional parameter on the host does not exempt the library.
             findings.append(_finding(
                 file_rel, 1, raw_lines,
                 f"LIB_CONTRACTS['{name}'] declares hook '{hook}' with {declared[hook]} argument(s), "
                 f"but the library calls it with {sorted(counts)}",
                 "The per-driver arity check would accept a definition the library cannot call.",
-                f"Set the row's '{hook}' arity to what the library passes."))
+                f"By convention a library calls each hook with one argument count throughout: "
+                f"call '{hook}' with one count everywhere, and set the row's '{hook}' arity to it "
+                f"(an optional parameter on the host does not exempt the library)."))
     for hook in sorted(set(declared) - set(derived)):
         findings.append(_finding(
             file_rel, 1, raw_lines,

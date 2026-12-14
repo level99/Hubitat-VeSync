@@ -173,26 +173,40 @@ boolean isDuplicateWrite(String slot, value) {
     if (state[valField] == (value as String) && (nowMs - lastAt) < DUP_WRITE_WINDOW_MS) {
         return true
     }
-    state[valField] = (value as String)
-    state[atField] = nowMs
+    recordDuplicateWrite(slot, value)
     return false
+}
+
+// BP30 Layer 3: record `value` as the slot's most recent write, starting a new dedup window. For a
+// setter whose own slot a nested write cleared before its write was sent (Core setSpeed from sleep:
+// its setMode("manual") aligns the "speed" slot to the old speed); it re-records the slot after its
+// write succeeds, so an identical repeat within the window is still dropped.
+void recordDuplicateWrite(String slot, value) {
+    String valField = "dupWriteVal_${slot}"
+    String atField  = "dupWriteAt_${slot}"
+    state[valField] = (value as String)
+    state[atField] = now()
 }
 
 // BP30 Layer 3 (A1) storm-dedup GATE — the shared predicate the set* command methods use so the
 // identical guard is written once, not copy-pasted ~19 times. Returns true (and logs the standard
 // skip line) when THIS write is a burst-duplicate to suppress; false (and records the write via
 // isDuplicateWrite) otherwise. The turningOn/powerOnPending guard keeps an in-flight power-on's
-// establishment write from being suppressed. Callers keep their own `return` after a true result —
-// the value diverges by design (public setters return false = did-nothing; FanLib.sendLevel returns
-// true = already-at-target, a private helper whose callers discard the value). A THIRD shape exists:
-// Superior 6000S.setMode is a PUBLIC setter whose dedup-suppress return value IS consumed by a
-// caller (setMistLevel's sleep-exit gates on it) — there it returns TRUE on dedup-suppress, because
-// an identical mode write within the window means the mode is already achieved, so the sleep-exit
-// should proceed rather than abort. Core setSpeed and setMode (LevoitCorePurifier) and V2-Air setMode
-// (LevoitV2Air) have the same shape: they return TRUE on dedup-suppress because a caller gates a
-// follow-on emit on that value (Core setLevel's level, V2-Air setSpeed's sleep/auto speed). A
-// refused write still returns false (it also clears the slot, so it is never a "duplicate"). methodName +
-// slot only shape the debug line, matching each prior inline message byte-for-byte.
+// establishment write from being suppressed. Callers keep their own `return` after a true result,
+// and the value differs by setter:
+//   - return TRUE on a skipped repeat (an identical write was sent within the window, and has
+//     succeeded or is still in flight; a failed one clears the slot, so it is never a duplicate):
+//     Core setSpeed / setMode (LevoitCorePurifier), Vital setSpeed / setMode (LevoitVitalPurifier),
+//     V2-Air setMode / setFanSpeed (LevoitV2Air), Superior 6000S setMode, Tower / Pedestal Fan
+//     setMode, and FanLib sendLevel. A caller gates a follow-on write or emit on these (Core
+//     setLevel's level, Vital / V2-Air setSpeed's sleep speed, Superior setMistLevel's sleep exit,
+//     V2-Air setMode("manual") on setFanSpeed), so a skipped repeat must not read as a refusal.
+//   - return FALSE on a skipped repeat (nothing consumes the value as success): the humidifier
+//     setMode on Classic 200S / 300S, Dual 200S, LV600S, LV600S Hub Connect, OasisMist 1000S /
+//     450S and Sprout Humidifier, and the Core 200S Light setNightLight (which calls
+//     isDuplicateWrite directly).
+// A refused write returns false in every setter. methodName + slot only shape the debug line,
+// matching each prior inline message byte-for-byte.
 boolean stormDuplicate(String slot, value, String methodName) {
     if (!state.turningOn && !state.powerOnPending && isDuplicateWrite(slot, value)) {
         logDebug "${methodName}: identical ${slot} write within dedup window (storm duplicate); skipping"
@@ -596,8 +610,9 @@ private hubBypass(method, Map data=[:], tag=null, cb=null) {
         // 502/504 with a raw HTML body) resp.data is a non-null String. The ?. operator
         // guards null but NOT wrong-type, so a bare resp?.data?.result?.code would do a
         // property access on a String and throw MissingPropertyException inside this
-        // async callback. inner is null on a non-Map body (no inner code to report).
-        def inner = (resp?.data instanceof Map) ? resp.data.result?.code : null
+        // async callback. The same holds one level down: a JSON body whose result is a String.
+        // inner is null on a non-Map body or result (no inner code to report).
+        def inner = (resp?.data instanceof Map && resp.data.result instanceof Map) ? resp.data.result.code : null
         if (tag) logDebug "${tag} -> HTTP ${resp?.status}, inner ${inner}"
         if (cb) cb(resp)
     }
@@ -610,7 +625,10 @@ private hubBypass(method, Map data=[:], tag=null, cb=null) {
 // its own predicate. kind is one of:
 //   "none"  - no reply object at all
 //   "http"  - HTTP status other than 200/201/204
-//   "body"  - a 2xx reply whose body is not a JSON object (CDN/gateway HTML page)
+//   "body"  - a 2xx reply whose body is not a JSON object (CDN/gateway HTML page), or whose
+//             result is present but not a JSON object (e.g. a String), with no outer refusal.
+//             No known success reply carries a non-object result (checked 2026-12-14 against
+//             tests/fixtures, tests/pyvesync-fixtures and the virtual parent's canned replies).
 //   "outer" - refused at the request level: the top-level bypassV2 code is present and non-zero
 //             (it can arrive as {code:<non-zero>, result:null}, where a null inner code alone
 //             would read as success)
@@ -629,6 +647,7 @@ private Map bypassVerdict(resp) {
     if (!(st in [200,201,204]))                      kind = "http"
     else if (!(body instanceof Map))                 kind = "body"
     else if (outer != null && outer.toString() != "0") kind = "outer"
+    else if (body.result != null && !(body.result instanceof Map)) kind = "body"
     else if (inner == null || inner == 0)            kind = "ok"
     else                                             kind = "inner"
     return [kind: kind, status: st, outer: outer, inner: inner]
@@ -641,8 +660,10 @@ private boolean httpOk(resp) {
     def st = v.status
     if (v.kind == "body") {
         // A non-JSON body (a CDN/gateway HTTP 200 with an HTML interstitial, or a proxy error
-        // page) is not a valid success.
-        logDebug "HTTP ${st} with non-Map body (${resp.data instanceof String ? 'String' : 'non-Map'}); treating as failure"
+        // page), or a JSON body whose result is not an object, is not a valid success.
+        String where = (resp.data instanceof Map) ? "result" : "body"
+        def bad = (resp.data instanceof Map) ? resp.data.result : resp.data
+        logDebug "HTTP ${st} with non-Map ${where} (${bad instanceof String ? 'String' : 'non-Map'}); treating as failure"
         return false
     }
     if (v.kind == "outer") {

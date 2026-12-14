@@ -252,9 +252,9 @@ private boolean sendLevel(Integer level) {
     // out-of-window re-request always fires, so a drifted cloud state stays correctable from
     // Hubitat (see isDuplicateWrite). The turningOn/powerOnPending guard keeps an in-flight
     // power-on's establishment write from being suppressed. Layers 1+2 are the primary storm fix.
-    // dedup-suppress: write handled (already at target). Private helper whose callers discard
-    // the return — so it deliberately returns true ("at target"), NOT the public-setter
-    // false=did-nothing convention the other dedup-skips use.
+    // A skipped repeat returns true: an identical write was sent within the window (it succeeded,
+    // or is still in flight; a failed one clears the slot). Same as the mode setters (see
+    // stormDuplicate in LevoitChildBase).
     if (stormDuplicate("fanLevel", level, "sendLevel")) return true
     def resp = hubBypass("setLevel", [levelIdx: 0, levelType: "wind", manualSpeedLevel: level], "setLevel{levelIdx,levelType,manualSpeedLevel=${level}}")
     if (httpOk(resp)) {

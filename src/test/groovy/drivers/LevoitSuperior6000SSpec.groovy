@@ -1461,7 +1461,10 @@ class LevoitSuperior6000SSpec extends HubitatSpec {
         settings.descriptionTextEnable = true
         applyDrying(1, 1, 7200)
         testParent.allRequests.clear()
-        testParent.requestResponses = [TestParent.innerErrorResponse()]
+        // stopDrying reads the status first; a reply with no device data leaves the decision to the
+        // last poll (running), so the refusal reaches the stop write itself.
+        testParent.requestResponses = (command == "stopDrying") ?
+            [TestParent.successResponse([:]), TestParent.innerErrorResponse()] : [TestParent.innerErrorResponse()]
 
         when:
         def ok = command == "startDrying" ? driver.startDrying("2 hours") : driver.stopDrying()
@@ -1718,9 +1721,9 @@ class LevoitSuperior6000SSpec extends HubitatSpec {
         when:
         def ok = driver.stopDrying()
 
-        then: "no request at all: a stop now would turn the unit off"
+        then: "only the status read: a stop now would turn the unit off"
         ok == true
-        testParent.allRequests.isEmpty()
+        testParent.allRequests*.method == ["getHumidifierStatus"]
 
         and: "the switch is left as reported and the no-op is explained"
         lastEventValue("switch") == "on"
@@ -1779,9 +1782,97 @@ class LevoitSuperior6000SSpec extends HubitatSpec {
         when:
         driver.stopDrying()
 
-        then: "nothing is sent"
-        testParent.allRequests.isEmpty()
+        then: "nothing is sent after the status read"
+        testParent.allRequests*.method == ["getHumidifierStatus"]
         testLog.infos.any { it.contains("the drying cycle is not running") }
+    }
+
+    // stopDrying reads the current status first (the poll's getHumidifierStatus) and decides on it:
+    // a stop sent with no cycle running turns the unit off (live-verified), and the last poll can be
+    // out of date (a cycle ended or paused in the VeSync app since).
+    private Map dryingStatusReply(int dState) {
+        [status: 200, data: humidifierStatusEnvelope(offStatus([powerSwitch: dState == 1 ? 1 : 0,
+            dryingMode: [dryingState: dState, autoDryingSwitch: 1, dryingLevel: 1, dryingRemain: 3600]]))]
+    }
+
+    def "stopDrying(): last poll says drying, the current status says paused -> no stop is sent"() {
+        given:
+        settings.descriptionTextEnable = true
+        applyDrying(1, 1, 7200)
+        testParent.allRequests.clear()
+        testParent.requestResponses = [dryingStatusReply(2)]
+
+        when:
+        def ok = driver.stopDrying()
+
+        then: "the status read, then nothing"
+        ok == true
+        testParent.allRequests*.method == ["getHumidifierStatus"]
+        lastEventValue("dryingMode") == "paused"
+        testLog.infos.any { it.contains("the drying cycle is not running") }
+    }
+
+    def "stopDrying(): last poll says paused, the current status says drying -> the stop is sent"() {
+        given:
+        applyDrying(2, 1, 7200)
+        testParent.allRequests.clear()
+        testParent.requestResponses = [dryingStatusReply(1)]
+
+        when:
+        def ok = driver.stopDrying()
+
+        then: "the status read, then the stop"
+        ok == true
+        testParent.allRequests*.method == ["getHumidifierStatus", "setDryingMode"]
+        testParent.allRequests[1].data == [dryingLevel: 0, exitDryState: 1]
+    }
+
+    def "stopDrying(): the current status still says done right after an accepted start -> the stop is sent"() {
+        given:
+        applyDrying(0, 1)
+        driver.startDrying("2 hours")
+        testParent.allRequests.clear()
+        testParent.requestResponses = [dryingStatusReply(0)]
+
+        when:
+        driver.stopDrying()
+
+        then:
+        testParent.allRequests*.method == ["getHumidifierStatus", "setDryingMode"]
+        testParent.allRequests[1].data == [dryingLevel: 0, exitDryState: 1]
+    }
+
+    def "stopDrying(): the status read fails and the last poll says drying -> the stop is sent"() {
+        given:
+        settings.debugOutput = true
+        applyDrying(1, 1, 7200)
+        testParent.allRequests.clear()
+        testParent.requestResponses = [TestParent.httpErrorResponse(500)]
+
+        when:
+        driver.stopDrying()
+
+        then: "the status read, then the stop"
+        testParent.allRequests*.method == ["getHumidifierStatus", "setDryingMode"]
+        testParent.allRequests[1].data == [dryingLevel: 0, exitDryState: 1]
+        testLog.debugs.any { it.contains("deciding on the last known state") }
+
+        and: "no error beyond the failed read's own HTTP line"
+        testLog.errors.every { it.contains("HTTP 500") }
+    }
+
+    def "stopDrying(): the status read fails and the last poll says paused -> nothing is sent"() {
+        given:
+        applyDrying(2, 1, 7200)
+        testParent.allRequests.clear()
+        testParent.requestResponses = [TestParent.httpErrorResponse(500)]
+
+        when:
+        def ok = driver.stopDrying()
+
+        then:
+        ok == true
+        testParent.allRequests*.method == ["getHumidifierStatus"]
     }
 
     def "a start accepted 179 s ago still counts as running"() {
@@ -1950,16 +2041,48 @@ class LevoitSuperior6000SSpec extends HubitatSpec {
         refused == false
     }
 
-    def "Save Preferences keeps no driver state (preservedStateKeys is empty)"() {
+    def "Save Preferences keeps only the drying-cycle state stopDrying() gates on"() {
         given:
         state.dryingLevel = 2
         state.lastDryingMode = "active"
+        state.dryingStartPendingAt = 12345L
 
         when:
         driver.updated()
 
         then:
         state.dryingLevel == null
-        state.lastDryingMode == null
+        state.lastDryingMode == "active"
+        state.dryingStartPendingAt == 12345L
+    }
+
+    def "stopDrying() after startDrying() and Save Preferences (no poll yet) is sent"() {
+        given: "the last poll reported no cycle; a start was then accepted; then the user saved preferences"
+        applyDrying(0, 1)
+        driver.startDrying("2 hours")
+        driver.updated()
+        testParent.allRequests.clear()
+
+        when:
+        def ok = driver.stopDrying()
+
+        then:
+        ok == true
+        dryingWrites()*.data == [[dryingLevel: 0, exitDryState: 1]]
+    }
+
+    def "stopDrying() on a running cycle after Save Preferences (no poll yet) is sent"() {
+        given: "the last poll reported the cycle running; then the user saved preferences"
+        applyDrying(1, 1)
+        assert state.lastDryingMode == "active"
+        driver.updated()
+        testParent.allRequests.clear()
+
+        when:
+        def ok = driver.stopDrying()
+
+        then:
+        ok == true
+        dryingWrites()*.data == [[dryingLevel: 0, exitDryState: 1]]
     }
 }

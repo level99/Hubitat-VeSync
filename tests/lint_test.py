@@ -4984,6 +4984,39 @@ class TestRule58LibHookContract:
         titles = self._hook_titles(run_rule(TestRule58LibHookContract._rule, stale, "LevoitV2AirLib"))
         assert any("getValidModes" in t and "no longer calls" in t for t in titles), titles
 
+    # MUST-CATCH (half 2): the library calls a hook with the declared arity AND another one. One
+    # matching call must not pass the row: the host's definition binds only the declared count.
+    # MUST-NOT-CATCH: every call at the declared arity (the real library), and a second call site at
+    # that same arity.
+    def test_library_calls_hook_with_mixed_arities_fails(self):
+        lib = (REPO_ROOT / "Drivers" / "Levoit" / "LevoitV2AirLib.groovy").read_text(encoding="utf-8")
+        mixed = lib + "\ndef extraCaller() { return getValidModes(1) }\n"
+        titles = self._hook_titles(run_rule(TestRule58LibHookContract._rule, mixed, "LevoitV2AirLib"))
+        assert any("getValidModes" in t and "[0, 1]" in t for t in titles), titles
+        same = lib + "\ndef extraCaller() { return getValidModes() }\n"
+        assert self._hook_titles(run_rule(TestRule58LibHookContract._rule, same, "LevoitV2AirLib")) == []
+        assert self._hook_titles(run_rule(TestRule58LibHookContract._rule, lib, "LevoitV2AirLib")) == []
+
+    # DOCUMENTED DECISION: hooks are single-arity by convention. A library calling applyStatus at
+    # 1 and 0 args still FAILs (half 2), although a host could take both with an optional
+    # parameter; on the driver side (half 1) such an optional parameter is accepted for the row's
+    # single count (MUST-NOT-CATCH).
+    def test_optional_host_parameter_does_not_exempt_mixed_library_calls(self):
+        lib = (REPO_ROOT / "Drivers" / "Levoit" / "LevoitV2AirLib.groovy").read_text(encoding="utf-8")
+        mixed = lib + "\ndef extraCaller() { applyStatus() }\n"
+        titles = self._hook_titles(run_rule(TestRule58LibHookContract._rule, mixed, "LevoitV2AirLib"))
+        assert any("applyStatus" in t and "[0, 1]" in t for t in titles), titles
+        driver = textwrap.dedent("""\
+            #include level99.LevoitDiagnostics
+            #include level99.LevoitChildBase
+            #include level99.LevoitV2Air
+            metadata { definition(name: "Levoit Test Air", namespace: "NiklasGustafsson") {} }
+            def on() { }
+            def getValidModes() { [] }
+            def applyStatus(status = null) { }
+        """)
+        assert self._hook_titles(run_rule(TestRule58LibHookContract._rule, driver, "LevoitTestAir")) == []
+
     def test_real_drivers_pass(self):
         from lint_rules.groovy_lite import clean_source
         from lint_rules.lib_hook_contract import check_rule58_lib_hook_contract

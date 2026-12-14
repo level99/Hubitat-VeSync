@@ -808,22 +808,6 @@ class LevoitCorePurifierLibSpec extends HubitatSpec {
         "default" | null | null   | 800
     }
 
-    def "handleAutoMode(mode) 1-arg form also sends room_size (last known, else 800)"() {
-        given:
-        state.room_size = stored
-
-        when:
-        driver.handleAutoMode("quiet")
-
-        then:
-        testParent.allRequests.find { it.method == "setAutoPreference" }?.data == [type: "quiet", room_size: expected]
-
-        where:
-        stored | expected
-        420    | 420
-        null   | 800
-    }
-
     def "Phase 2b-cleanup: setAutoMode has no 200S typeName guard (relocated to AQ-only lib; 200S can't reach it)"() {
         // setAutoMode now lives in LevoitCoreAQPurifier, which only the AQ trio
         // (300S/400S/600S) #includes. Core 200S has no path to this method at all,
@@ -1823,6 +1807,28 @@ class LevoitCorePurifierLibSpec extends HubitatSpec {
         state.speed == "high"
         testDevice.events.any { it.name == "speed" && it.value == "high" }
         testLog.errors.isEmpty()
+    }
+
+    // BP30: the sleep -> manual transition inside setSpeed must not leave the "speed" slot cleared.
+    // setMode("manual") aligns the slot to the old manual speed ("low"), clearing the "high" this
+    // call recorded; setSpeed records it again after its write, so the repeat is dropped.
+    def "setSpeed from sleep then the same setSpeed within the window sends one speed write"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        state.mode = "sleep"
+        state.speed = "low"
+        testParent.requestResponses = [liveSuccess(), liveSuccess(), liveSuccess()]
+
+        when:
+        def first = driver.setSpeed("high")
+        def second = driver.setSpeed("high")
+
+        then: "one mode write and one speed write; the repeat is a storm duplicate"
+        first == true
+        second == true
+        testParent.allRequests*.method == ["setPurifierMode", "setLevel"]
+        testParent.allRequests.count { it.method == "setLevel" } == 1
+        state.speed == "high"
     }
 
     def "setLevel from sleep: a refused sleep->manual write is one mode write, one ERROR, one record, no level/speed event"() {

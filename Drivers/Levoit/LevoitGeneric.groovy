@@ -114,8 +114,9 @@ def on(){
     // shouldFallback is checked BEFORE httpOk: the V2 attempt is a probe, so a refusal that sends
     // us to V1 is logged at DEBUG only; httpOk (which reports) sees only a non-fallback reply.
     def resp = hubBypass("setSwitch", [powerSwitch: 1, switchIdx: 0], "setSwitch(power=1)")
-    if (shouldFallback(resp)) {
-        logDebug "setSwitch refused (${probeCodes(resp)}) — device rejected V2 method; trying V1 setPower fallback"
+    Map verdict = bypassVerdict(resp)
+    if (shouldFallback(verdict)) {
+        if (settings?.debugOutput) logDebug "setSwitch refused (${probeCodes(verdict)}) — device rejected V2 method; trying V1 setPower fallback"
         def resp2 = hubBypass("setPower", [powerSwitch: 1], "setPower(power=1)")
         if (httpOk(resp2)) {
             logInfo "Power on (V1 fallback)"
@@ -139,8 +140,9 @@ def off(){
     clearPowerOnWindow()
     // shouldFallback before httpOk, as in on(): the V2 attempt is a probe (DEBUG only on fallback).
     def resp = hubBypass("setSwitch", [powerSwitch: 0, switchIdx: 0], "setSwitch(power=0)")
-    if (shouldFallback(resp)) {
-        logDebug "setSwitch refused (${probeCodes(resp)}) — device rejected V2 method; trying V1 setPower fallback"
+    Map verdict = bypassVerdict(resp)
+    if (shouldFallback(verdict)) {
+        if (settings?.debugOutput) logDebug "setSwitch refused (${probeCodes(verdict)}) — device rejected V2 method; trying V1 setPower fallback"
         def resp2 = hubBypass("setPower", [powerSwitch: 0], "setPower(power=0)")
         if (httpOk(resp2)) {
             logInfo "Power off (V1 fallback)"
@@ -200,11 +202,12 @@ def update(){
     // is checked quietly (bypassVerdict, DEBUG only). The humidifier read is the last attempt and
     // goes through httpOk, which reports a failure.
     def resp = hubBypass("getPurifierStatus", [:], "getPurifierStatus")
-    if (bypassVerdict(resp).kind == "ok" && hasDeviceFields(resp?.data)) {
+    Map verdict = bypassVerdict(resp)
+    if (verdict.kind == "ok" && hasDeviceFields(resp?.data)) {
         applyStatus(resp?.data)
         return
     }
-    logDebug "getPurifierStatus probe gave no device data (${probeCodes(resp)}); trying getHumidifierStatus"
+    if (settings?.debugOutput) logDebug "getPurifierStatus probe gave no device data (${probeCodes(verdict)}); trying getHumidifierStatus"
     // Try humidifier status as fallback
     def resp2 = hubBypass("getHumidifierStatus", [:], "getHumidifierStatus")
     if (httpOk(resp2) && hasDeviceFields(resp2?.data)) {
@@ -508,8 +511,8 @@ private void recordError(String msg, Map ctx = [:], String overrideDni = null) {
  */
 @groovy.transform.Field static final List NO_FALLBACK_CODES = [
     "-11003000", "-16906000", "-11001000", "-11201000", "-11202000", "-11300000", "-11300027", "-11302000"]
-private boolean shouldFallback(resp){
-    Map v = bypassVerdict(resp)
+// Takes the reply's bypassVerdict, which the caller also passes to probeCodes.
+private boolean shouldFallback(Map v){
     if (v.kind == "inner") return v.inner.toString() == "-1"
     if (v.kind == "outer") return !isNoFallbackCode(v.outer)
     return false
@@ -521,16 +524,17 @@ private boolean shouldFallback(resp){
 private boolean isNoFallbackCode(code){
     String s = code.toString()
     if (s in NO_FALLBACK_CODES) return true
-    if (!(s ==~ /-?\d+/)) return false
+    // At most 18 digits, so toLong() cannot overflow (a longer code is not one of these).
+    if (!(s ==~ /-?\d{1,18}/)) return false
     Long n = s.toLong()
     Long base = Math.abs(n).intdiv(1000L) * 1000L
     if (n < 0) base = -base
     return (base.toString() in NO_FALLBACK_CODES)
 }
 
-// One-line summary of a reply's status and codes for a DEBUG probe line (no payload data).
-private String probeCodes(resp){
-    Map v = bypassVerdict(resp)
+// One-line summary of a reply's status and codes for a DEBUG probe line (no payload data). Takes
+// the verdict the caller already computed; callers build the line only when debug logging is on.
+private String probeCodes(Map v){
     return "HTTP ${v.status}, outer code ${v.outer}, inner code ${v.inner}"
 }
 

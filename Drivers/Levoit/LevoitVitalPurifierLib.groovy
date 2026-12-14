@@ -251,7 +251,8 @@ def setLevel(val) {
         state.speed = mapIntegerToSpeed(lvl)
         state.mode = "manual"
         // BP30 cross-slot: the speed write also set manual mode, so an earlier non-manual mode write
-        // is no longer in effect, and the speed slot now holds this speed.
+        // is no longer in effect, and a speed slot holding another speed is cleared. Neither call
+        // records a slot (setLevel bypasses setSpeed's dedup), so a matching slot is only kept.
         clearDuplicateWriteUnless("mode", "manual")
         clearDuplicateWriteUnless("speed", state.speed)
         // Emit the BANDED level (speedToLevel(lvl)) — NOT the raw requested pct — so the command and
@@ -293,12 +294,14 @@ def setSpeed(spd) {
     // window would falsely suppress the 3rd write (slot stale at "low"). The turningOn/powerOnPending
     // guard keeps an in-flight power-on's establishment write from being suppressed. (Matches the
     // setMode reference, which dedups before its manual branch.)
-    // Returns true: an identical speed write succeeded within the window (a failed one clears the slot).
+    // Returns true: an identical speed write was sent within the window (succeeded, or is still in
+    // flight; a failed one clears the slot).
     if (stormDuplicate("speed", s, "setSpeed")) return true
 
     // A1-delegation: the "speed" slot is already recorded; if the delegated setMode("sleep") FAILS,
     // clear it so a same-value setSpeed("sleep") retry is not falsely suppressed.
-    // B1 fail-safe: the delegated setter's false can mean a genuine failure OR its own dedup-suppress; clearing the outer slot on either is harmless (inner write stays deduped -> no extra cloud write).
+    // B1: the delegated setMode returns false only for rejected input or a failed write (its own
+    // storm-duplicate skip returns true), so the outer slot is cleared only when the write failed.
     // BP29: write-gate the optimistic speed emit on setMode's success. A failed sleep write must not
     // report speed:"on" for a device that never entered sleep (matches the manual branch below, the
     // Core setSpeed fix, and the V2-Air lib). setMode also emits speed:"on" itself on success, so the
@@ -365,8 +368,8 @@ def setMode(mode) {
     // out-of-window re-request always fires, so a drifted cloud state stays correctable from
     // Hubitat (see isDuplicateWrite). The turningOn/powerOnPending guard keeps an in-flight
     // power-on's establishment write from being suppressed. Layers 1+2 are the primary storm fix.
-    // Returns true: an identical mode write succeeded within the window (a failed one clears the
-    // slot), so the mode is in place; setSpeed("sleep") gates its speed emit on this.
+    // Returns true: an identical mode write was sent within the window (succeeded, or is still in
+    // flight; a failed one clears the slot); setSpeed("sleep") gates its speed emit on this.
     if (stormDuplicate("mode", m, "setMode")) return true
 
     boolean ok = false

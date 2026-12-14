@@ -488,6 +488,9 @@ class LevoitGenericSpec extends HubitatSpec {
         "on"    | "top-level code"        | [code: -11004000, msg: "Method not found", result: null]
         "off"   | "top-level code"        | [code: -11004000, msg: "Method not found", result: null]
         "on"    | "inner code -1"         | [code: 0, result: [code: -1]]
+        // A code too long for a Long is not one of the no-fallback codes; matching it by base
+        // must not throw (NumberFormatException) and abort on().
+        "on"    | "over-long top-level code" | [code: "-1234567890123456789012", msg: "refused", result: null]
     }
 
     @Unroll

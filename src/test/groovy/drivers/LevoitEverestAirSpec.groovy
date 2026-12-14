@@ -1836,8 +1836,9 @@ class LevoitEverestAirSpec extends HubitatSpec {
         v2AirWrites() == ["mode:auto", "speed:1"]
     }
 
-    // A storm duplicate counts as success for setSpeed's sleep/auto emit (the identical write
-    // succeeded within the window; a failed one clears the slot), as Core setSpeed does.
+    // A storm duplicate counts as success for setSpeed's sleep/auto emit (the identical write was
+    // sent within the window: succeeded, or is still in flight; a failed one clears the slot), as
+    // Core setSpeed does.
     def "setMode('#m') then setSpeed('#m') emits speed '#m' although the mode write is a storm duplicate"() {
         given:
         testDevice.events.add([name: "switch", value: "on"])

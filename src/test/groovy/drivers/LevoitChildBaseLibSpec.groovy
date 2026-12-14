@@ -888,6 +888,37 @@ class LevoitChildBaseLibSpec extends HubitatSpec {
         resp.data == "<html><body>502 Bad Gateway</body></html>"
     }
 
+    // One level down: a JSON body whose `result` is a String. `resp.data.result?.code` reads a
+    // property on the String and throws inside the callback; the callback must type-guard result too.
+    def "hubBypass: a JSON body whose result is a String does NOT throw in the callback"() {
+        given:
+        settings.debugOutput = true
+        testParent.cannedResponse = [status: 200, data: [code: 0, result: "maintenance"]]
+
+        when:
+        def resp = driver.hubBypass("setDisplay", [screenSwitch: 1], "setDisplay")
+
+        then:
+        notThrown(Exception)
+        resp.status == 200
+        resp.data == [code: 0, result: "maintenance"]
+    }
+
+    // A 2xx reply with outer code 0 but a non-object result carries no device verdict; it is not a
+    // success. (bypassVerdict classified it "ok" before, so a write reported success.)
+    def "httpOk: HTTP 200, outer code 0, String result is a failure"() {
+        given:
+        settings.debugOutput = true
+
+        when:
+        boolean ok = driver.httpOk([status: 200, data: [code: 0, result: "maintenance"]])
+
+        then:
+        notThrown(Exception)
+        ok == false
+        testLog.debugs.any { it.contains("non-Map result") }
+    }
+
     def "httpOk: device-off (11005000) returns false but does NOT itself log WARN/ERROR or record (BP29 — reporting is the caller's job)"() {
         given:
         settings.descriptionTextEnable = true
@@ -1370,7 +1401,9 @@ class LevoitChildBaseLibSpec extends HubitatSpec {
         "inner refusal"             | [status: 200, data: [code: 0, result: [code: 11017000]]]      | "inner" | 0         | 11017000
         "success"                   | [status: 200, data: [code: 0, result: [code: 0]]]             | "ok"    | 0         | 0
         "no codes"                  | [status: 200, data: [result: [:]]]                            | "ok"    | null      | null
-        "non-Map result"            | [status: 200, data: [code: 0, result: "text"]]                | "ok"    | 0         | null
+        "non-Map result"            | [status: 200, data: [code: 0, result: "text"]]                | "body"  | 0         | null
+        "non-Map result, no code"   | [status: 200, data: [result: 42]]                             | "body"  | null      | null
+        "non-Map result, outer refusal" | [status: 200, data: [code: -11000000, result: "text"]]    | "outer" | -11000000 | null
     }
 
     def "bypassVerdict never logs"() {
@@ -1403,6 +1436,18 @@ class LevoitChildBaseLibSpec extends HubitatSpec {
         "high" | true
         "auto" | false
         null   | false
+    }
+
+    def "recordDuplicateWrite makes the next identical write within the window a duplicate"() {
+        given: "an empty slot"
+        driver.clearDuplicateWrite("speed")
+
+        when:
+        driver.recordDuplicateWrite("speed", "high")
+
+        then:
+        driver.isDuplicateWrite("speed", "high") == true
+        driver.isDuplicateWrite("speed", "low") == false
     }
 
     def "clearStatePreserving keeps only the listed keys that hold a value"() {

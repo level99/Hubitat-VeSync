@@ -141,7 +141,9 @@ metadata {
 // V2-family switch payload: {powerSwitch: 0|1, switchIdx: 0}
 Map powerPayload(boolean on){ [powerSwitch: on ? 1 : 0, switchIdx: 0] }
 // LevoitHumidifier hook: state keys kept across Save Preferences (updated() clears the rest).
-List preservedStateKeys(){ [] }
+// The drying state stopDrying() gates on: without it a Stop Drying after a save and before the
+// next poll would send nothing while a cycle runs.
+List preservedStateKeys(){ ["lastDryingMode", "dryingStartPendingAt"] }
 // LevoitHumidifier hook after a successful power write. A power-off pauses a running drying cycle
 // (the unit reports dryingState 2, remain frozen; live-verified), so report it paused now rather
 // than at the next poll. A power-on during a cycle changes nothing (drying continues).
@@ -168,9 +170,9 @@ def setMode(mode){
     // out-of-window re-request always fires, so a drifted cloud state stays correctable from
     // Hubitat (see isDuplicateWrite). The turningOn/powerOnPending guard keeps an in-flight
     // power-on's establishment write from being suppressed. Layers 1+2 are the primary storm fix.
-    // A dedup-suppress means an identical mode write just fired within the window, so the device
-    // is already (heading to) mode m — return true so a sleep-exit caller proceeds rather than
-    // aborting on a redundant-but-correct request.
+    // A dedup-suppress means an identical mode write was sent within the window (succeeded, or is
+    // still in flight; a failed one clears the slot) — return true so a sleep-exit caller proceeds
+    // rather than aborting on a redundant-but-correct request.
     if (stormDuplicate("mode", m, "setMode")) return true
     // autoPro is the canonical API value for "auto" on Superior 6000S
     String apiMode = (m == "auto") ? "autoPro" : m
@@ -377,13 +379,27 @@ def startDrying(cycle = null){
 
 // BP24: NO-ON — stopping a cycle never powers the unit on; it always ends OFF (even if it was
 // humidifying before the cycle started).
-// Sent ONLY while a cycle is running (the last poll reported dryingState 1, or a start was
-// accepted within DRYING_START_PENDING_MS). With no cycle running the same stop is accepted and turns the unit OFF while leaving
-// the drying state as it was (live-verified), so it is not sent: the requested end state, "not
-// drying", already holds. This gate reads the driver's drying state, not the dryingMode attribute.
+// Sent ONLY while a cycle is running. With no cycle running the same stop is accepted and turns
+// the unit OFF while leaving the drying state as it was (live-verified), so it is not sent: the
+// requested end state, "not drying", already holds. The last poll can be out of date (the cycle
+// may have ended, or been paused in the VeSync app or by a rule, since), so stopDrying first reads
+// the unit's current status (the same read a poll makes, applied as a poll would be):
+//   - it reports dryingState 1 (drying): the stop is sent;
+//   - it reports 0 or 2 (done / paused): the stop is sent only if a start was accepted less than
+//     DRYING_START_PENDING_MS ago (a reply right after a start can still report the old state);
+//   - the read failed or carried no drying state: the last known state decides (dryingCycleActive).
+// This gate reads the driver's drying state, not the dryingMode attribute.
 def stopDrying(){
     logDebug "stopDrying()"
-    if (!dryingCycleActive()) {
+    Integer fresh = readDryingState()
+    boolean running
+    if (fresh == null) {
+        logDebug "stopDrying: no current drying state from the status read; deciding on the last known state"
+        running = dryingCycleActive()
+    } else {
+        running = (fresh == 1) || dryingStartPending()
+    }
+    if (!running) {
         logInfo "Stop drying: the drying cycle is not running (paused or done); nothing sent (a stop sent now would turn the humidifier off)"
         return true
     }
@@ -412,8 +428,33 @@ def stopDrying(){
 // than DRYING_START_PENDING_MS ago and no poll has reported the cycle running since.
 private boolean dryingCycleActive(){
     if (state.lastDryingMode == "active") return true
+    return dryingStartPending()
+}
+
+// A start was accepted less than DRYING_START_PENDING_MS ago and no reply has reported the cycle
+// running since.
+private boolean dryingStartPending(){
     Long startedAt = state.dryingStartPendingAt as Long
     return startedAt != null && (now() - startedAt) < DRYING_START_PENDING_MS
+}
+
+// stopDrying's status read: the request the poll makes (getHumidifierStatus), applied through
+// applyStatus as a poll would be. Returns the reply's dryingState (0, 1 or 2), or null when the
+// read failed (httpOk already reported it) or the reply carries no drying state; nothing else is
+// logged, since the caller then falls back to the last known state.
+private Integer readDryingState(){
+    def resp = hubBypass("getHumidifierStatus", [:], "stopDrying status read")
+    if (!httpOk(resp)) return null
+    def status = resp.data
+    if (!(status instanceof Map) || !status.result) return null
+    Map r = peelEnvelope(status as Map)
+    // A reply with no device fields is not applied: applyStatus would report its defaults (e.g.
+    // the switch off) for a device it has no data about.
+    if (r.isEmpty()) return null
+    applyStatus(status)
+    if (!(r.dryingMode instanceof Map)) return null
+    Integer dState = parseLevelOrNull(r.dryingMode.dryingState)
+    return (dState in [0, 1, 2]) ? dState : null
 }
 
 // Report a running cycle as paused (dryingState 2), as a power-off, a mode write and a stop all do.

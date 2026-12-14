@@ -742,10 +742,11 @@ def probeNightLight(){
     // (log.info directly) — no credential exposure risk since child drivers don't carry auth.
     // The inner code is the key signal -- 0 = device accepted, non-zero = device rejected.
     // bypassVerdict reads it without throwing on a non-JSON body (null -> INCONCLUSIVE branch).
-    // A request VeSync refused at the top level never reached the device, so it is inconclusive
-    // whatever inner code it carries.
+    // Only a reply VeSync accepted at the request level carries the device's answer: a top-level
+    // refusal, an HTTP error status or a non-JSON reply is inconclusive whatever inner code it
+    // carries (an HTTP 5xx with a result code 0 is not a SUCCESS).
     Map verdict = bypassVerdict(resp)
-    def innerCode = (verdict.kind == "outer") ? null : verdict.inner
+    def innerCode = (verdict.kind in ["ok", "inner"]) ? verdict.inner : null
     if (innerCode == null) {
         // Null inner code: response was malformed or device is offline.
         logAlways "[OasisMist 450S] Nightlight probe INCONCLUSIVE -- no inner code in response " +

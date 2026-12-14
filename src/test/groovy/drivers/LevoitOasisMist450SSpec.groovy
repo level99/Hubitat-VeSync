@@ -2761,6 +2761,21 @@ class LevoitOasisMist450SSpec extends HubitatSpec {
         !testLog.infos.any { it.contains("Nightlight probe SUCCESS") }
     }
 
+    def "probeNightLight: an HTTP #status reply carrying result code 0 is INCONCLUSIVE, not SUCCESS"() {
+        given:
+        testParent.requestResponses = [[status: status, data: [code: 0, result: [code: 0]]]]
+
+        when:
+        driver.probeNightLight()
+
+        then:
+        testLog.infos.any { it.contains("Nightlight probe INCONCLUSIVE") }
+        !testLog.infos.any { it.contains("Nightlight probe SUCCESS") }
+
+        where:
+        status << [500, 503]
+    }
+
     // -------------------------------------------------------------------------
     // RGB nightlight (WEU): stored color survives Save Preferences; an off-light poll keeps the
     // stored color; the animation speed and slider position are resent on a switch-only write.

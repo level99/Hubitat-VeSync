@@ -160,8 +160,8 @@ def toggle(){
 //   manual path's later setFanSpeed call also calls ensureSwitchOn, but by then the device is
 //   already on so that inner call is a no-op — it is not what powers the device on.
 // Returns a reliable success boolean (true on a confirmed cloud write / delegated success, or on a
-// storm duplicate of a write that succeeded within the dedup window, since a failed write clears
-// the slot) so setSpeed's sleep/auto branches can gate their optimistic speed emit on it (BP29
+// storm duplicate of a write sent within the dedup window that succeeded or is still in flight,
+// since a failed write clears the slot) so setSpeed's sleep/auto branches can gate their optimistic speed emit on it (BP29
 // write-gated). Invalid input and a refused write return false.
 // The "mode" and "fanSpeed" dedup slots are kept consistent: a fan-speed write also sets manual
 // mode, so a successful fan-speed write clears the "mode" slot unless it holds "manual", and a
@@ -224,8 +224,8 @@ def setFanSpeed(speed){
     // out-of-window re-request always fires, so a drifted cloud state stays correctable from
     // Hubitat (see isDuplicateWrite). The turningOn/powerOnPending guard keeps an in-flight
     // power-on's establishment write from being suppressed. Layers 1+2 are the primary storm fix.
-    // Returns true: an identical fan-speed write succeeded within the window (a failed one clears
-    // the slot), so the speed and manual mode are in place; setMode("manual") relies on this.
+    // Returns true: an identical fan-speed write was sent within the window (succeeded, or is still
+    // in flight; a failed one clears the slot); setMode("manual") relies on this.
     if (stormDuplicate("fanSpeed", spd, "setFanSpeed")) return true
     def resp = hubBypass("setLevel", [levelIdx: 0, manualSpeedLevel: spd, levelType: "wind"], "setLevel(wind,${spd})")
     boolean ok = httpOk(resp)

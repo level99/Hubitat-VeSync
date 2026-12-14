@@ -316,7 +316,7 @@ def handleMode(mode, String failTag = null, Map ctx = null) {
 // SHOULD-ON: setSpeed turns the device on (SwitchLevel/FanControl convention) via
 // ensureSwitchOn() after the "off" short-circuit.
 // Returns true when the requested speed is in place (its write succeeded, or an identical write
-// already went out within the storm dedup window — a failed one would have cleared the slot; for
+// was sent within the storm dedup window and succeeded or is still in flight — a failed one would have cleared the slot; for
 // "off", off() succeeded), false when the input was rejected or a write failed. setLevel consumes it
 // to gate its level event.
 def setSpeed(speed) {
@@ -349,7 +349,8 @@ def setSpeed(speed) {
     // out-of-window re-request always fires, so a drifted cloud state stays correctable from
     // Hubitat (see isDuplicateWrite). The turningOn/powerOnPending guard keeps an in-flight
     // power-on's establishment write from being suppressed. Layers 1+2 are the primary storm fix.
-    // Returns true: the identical write already went out (a failed one clears the slot).
+    // Returns true: the identical write was sent (succeeded, or is still in flight; a failed one
+    // clears the slot).
     if (stormDuplicate("speed", s, "setSpeed")) return true
     if (supportsAutoMode() && s == "auto") {
         // A1-delegation: this branch delegated to setMode after recording the "speed" slot; if the
@@ -395,6 +396,12 @@ def setSpeed(speed) {
         if (setMode("manual")) {
             if (handleSpeed(s)) {
                 state.speed = s
+                // BP30: setMode("manual") above aligned the "speed" slot to the speed manual mode
+                // ran at before this write, which cleared the slot this call recorded. Record it
+                // again now that the write succeeded, so an identical setSpeed within the window is
+                // dropped. (Setting state.speed before setMode instead would make setMode emit the
+                // new speed before this write is sent, and leave it set if the write fails.)
+                recordDuplicateWrite("speed", s)
                 handleEvent("speed", s)
                 logInfo "Speed: ${s}"
                 return true
@@ -455,8 +462,8 @@ def setMode(mode) {
     // out-of-window re-request always fires, so a drifted cloud state stays correctable from
     // Hubitat (see isDuplicateWrite). The turningOn/powerOnPending guard keeps an in-flight
     // power-on's establishment write from being suppressed. Layers 1+2 are the primary storm fix.
-    // Returns true: an identical mode write succeeded within the window (a failed one clears the
-    // slot), so the mode is in place. setLevel and setSpeed gate their follow-on writes on this.
+    // Returns true: an identical mode write was sent within the window (succeeded, or is still in
+    // flight; a failed one clears the slot). setLevel and setSpeed gate their follow-on writes on this.
     if (stormDuplicate("mode", m, "setMode")) return true
 
     // Only commit state + emit events when the cloud accepted the mode change. Previously
@@ -544,7 +551,7 @@ def setLevel(value)
     ensureSwitchOn()
     // Always assert manual mode. A refused mode write stops here: setSpeed would otherwise retry the
     // same refused sleep->manual write. A storm duplicate returns true (an identical manual write
-    // succeeded within the window), so the speed write still goes ahead. state.mode is not read:
+    // was sent within the window: succeeded, or is still in flight), so the speed write still goes ahead. state.mode is not read:
     // a poll inside the window can overwrite it with the device's previous mode.
     if (!setMode("manual")) return
 
