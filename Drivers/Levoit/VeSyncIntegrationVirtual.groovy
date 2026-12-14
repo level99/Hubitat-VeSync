@@ -415,7 +415,7 @@ import groovy.transform.Field
         [methodName: "setSwitch",            dataKeys: ["powerSwitch", "switchIdx"] as Set],
         [methodName: "setAutoStopSwitch",    dataKeys: ["autoStopSwitch"] as Set],
         [methodName: "setDisplay",           dataKeys: ["screenSwitch"] as Set],
-        [methodName: "setDryingMode",        dataKeys: ["autoDryingSwitch"] as Set],
+        [methodName: "setDryingMode",        dataKeyVariants: [["autoDryingSwitch"] as Set, ["dryingLevel"] as Set, ["dryingLevel", "exitDryState"] as Set]],
         [methodName: "getHumidifierStatus",  dataKeys: [] as Set]
     ],
     "LPF-R423S": [
@@ -618,6 +618,20 @@ import groovy.transform.Field
             if (data?.containsKey("autoDryingSwitch")) {
                 snap.dryingMode = snap.dryingMode ?: [:]
                 snap.dryingMode.autoDryingSwitch = data.autoDryingSwitch
+            }
+            // LEH-S601S drying cycle (live-verified 2026-12-13): {dryingLevel:1|2} starts a cycle and
+            // the unit powers itself on; {dryingLevel:0, exitDryState:1} pauses it and the unit ends off.
+            if (data?.containsKey("dryingLevel")) {
+                snap.dryingMode = snap.dryingMode ?: [:]
+                if (data.exitDryState == 1 || data.dryingLevel == 0) {
+                    snap.dryingMode.dryingState = 2   // paused; dryingRemain stays frozen
+                    snap.powerSwitch = 0
+                } else {
+                    snap.dryingMode.dryingState = 1
+                    snap.dryingMode.dryingLevel = data.dryingLevel
+                    snap.dryingMode.dryingRemain = (data.dryingLevel == 1) ? 7200 : 1800
+                    snap.powerSwitch = 1
+                }
             }
         },
         // LEH-B381S (Sprout) nightlight: {brightness, colorTemperature, nightLightSwitch}

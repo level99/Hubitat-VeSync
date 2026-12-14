@@ -161,6 +161,11 @@ class DriverFixtureConformanceSpec extends HubitatSpec {
             turn_on_automatic_stop:  [call: { d -> d.setAutoStop("on") }],
             turn_off_automatic_stop: [call: { d -> d.setAutoStop("off") }],
             turn_off_drying_mode:    [call: { d -> d.setDryingMode("off") }],
+            // Driver-only operations (no pyvesync fixture), live-verified 2026-12-13.
+            set_humidity_mode:       [call: { d -> d.setMode("humidity") }],
+            start_drying_2_hours:    [off: true, call: { d -> d.startDrying("2 hours") }],
+            start_drying_30_minutes: [off: true, call: { d -> d.startDrying("30 minutes") }],
+            stop_drying:             [call: { d -> d.stopDrying() }],
             update:                  [call: { d -> d.update() }],
         ]],
         "LEH-B381S-WUS.yaml": [driver: "LevoitSproutHumidifier.groovy", ops: [

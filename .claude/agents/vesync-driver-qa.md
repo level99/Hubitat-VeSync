@@ -62,7 +62,7 @@ Exception: if a spec is FAILING (tester reports the failure) and you're reviewin
    }
    ```
 5. **Reverse-mappings for user-facing values.** Superior 6000S returns `workMode: "autoPro"` but the user-facing attribute should be `"auto"`. V201S returns `fanSpeedLevel: 255` for "off" — driver should report `speed: "off"` only when `powerSwitch == 0`, not based on fanSpeedLevel alone.
-6. **Drying state on Superior 6000S**: `dryingMode.dryingState` enum is `0=off, 1=active, 2=complete`. Boolean treatment is wrong.
+6. **Drying state on Superior 6000S**: `dryingMode.dryingState` enum is `0=done, 1=drying, 2=paused` (BP8; 2 is a cycle stopped before it finished, not a finished one). Boolean treatment is wrong.
 
 ### B. Children's three `update()` signatures
 

@@ -27,6 +27,12 @@
  *  Project:    https://github.com/level99/Hubitat-VeSync
  *
  *  History:
+ *    2026-12-13: v2.11 Added startDrying (optional cycle: "2 hours" = dryingLevel 1, "30 minutes" =
+ *                      dryingLevel 2) and stopDrying ({dryingLevel:0, exitDryState:1}; the unit ends
+ *                      off), both live-verified on an LEH-S601S-WUS. Added "humidity" to setMode.
+ *                      dryingState 2 now maps to "paused" (it is PAUSE per the VeSync app and pyvesync
+ *                      const.py, not "complete"); "Wick drying cycle complete" logs only on 1 -> 0.
+ *                      setDryingMode's label now says it sets Dry Mode: Power Off.
  *    2026-05-03: v2.5  BREAKING — attribute renames for cross-line consistency:
  *                       display → displayOn, autoStopConfig → autoStopEnabled,
  *                       autoStopActive → autoStopReached. Existing dashboards/RM
@@ -63,7 +69,7 @@ metadata {
         name: "Levoit Superior 6000S Humidifier",
         namespace: "NiklasGustafsson",
         author: "Dan Cox (community fork)",
-        description: "Levoit Superior 6000S (LEH-S601S) evaporative humidifier — mist 1-9, target humidity, modes, drying mode, auto-stop, water pump cleaning, ambient temp; canonical pyvesync payloads",
+        description: "Levoit Superior 6000S (LEH-S601S) evaporative humidifier — mist 1-9, target humidity, modes, wick drying (start/stop cycle, dry after power-off), auto-stop, water pump cleaning, ambient temp; canonical pyvesync payloads",
         version: "2.10",
         documentationLink: "https://github.com/level99/Hubitat-VeSync")
     {
@@ -78,7 +84,7 @@ metadata {
         capability "Actuator"
         capability "Refresh"
 
-        attribute "mode", "string"               // auto | manual | sleep (reverse-mapped from autoPro)
+        attribute "mode", "string"               // auto | manual | sleep | humidity (auto reverse-mapped from autoPro)
         attribute "mistLevel", "number"          // 1-9, actual reported
         attribute "virtualLevel", "number"       // 1-9, set level
         attribute "targetHumidity", "number"     // %, target
@@ -87,7 +93,9 @@ metadata {
         attribute "childLock", "string"          // on | off
         attribute "autoStopEnabled", "string"    // on | off
         attribute "autoStopReached", "string"    // yes | no
-        attribute "dryingMode", "string"         // active | complete | idle | off (auto-drying state)
+        // active (cycle running) | paused (cycle stopped before it finished) | idle (no cycle;
+        // Dry Mode: Power Off enabled) | off (no cycle; Dry Mode: Power Off disabled)
+        attribute "dryingMode", "string"
         attribute "dryingTimeRemain", "number"   // seconds remaining in drying cycle
         attribute "wickFilterLife", "number"     // 0-100 %
         attribute "timerRemain", "number"        // seconds
@@ -98,13 +106,18 @@ metadata {
         // "true" | "false" — parent marks "false" after 3 self-heal attempts fail; flips back to "true" on first successful poll (BP21)
         attribute "online", "string"
 
-        command "setMode",            [[name:"Mode*",            type:"ENUM",   constraints:["auto","manual","sleep"]]]
+        command "setMode",            [[name:"Mode*",            type:"ENUM",   constraints:["auto","manual","sleep","humidity"]]]
         command "setMistLevel",       [[name:"Level*",           type:"NUMBER", description:"1-9"]]
         command "setTargetHumidity",  [[name:"Percent*",         type:"NUMBER", description:"30-80"]]
         command "setDisplay",         [[name:"On/Off*",          type:"ENUM",   constraints:["on","off"]]]
         command "setChildLock",       [[name:"On/Off*",          type:"ENUM",   constraints:["on","off"]]]
         command "setAutoStop",        [[name:"On/Off*",          type:"ENUM",   constraints:["on","off"]]]
-        command "setDryingMode",      [[name:"On/Off*",          type:"ENUM",   constraints:["on","off"]]]
+        command "setDryingMode",      [[name:"Dry Mode: Power Off*", type:"ENUM", constraints:["on","off"],
+                                        description:"Automatic wick drying after power-off. Does not start a drying cycle (use Start Drying)."]]
+        command "startDrying",        [[name:"Cycle",            type:"ENUM",   constraints:["2 hours","30 minutes"],
+                                        description:"Starts a wick drying cycle; the humidifier turns itself on to dry. Blank = the unit's last cycle length (2 hours if unknown)."]]
+        // stopDrying: pauses the drying cycle and leaves the humidifier OFF (the unit always ends off).
+        command "stopDrying"
         command "toggle"
         command "captureDiagnostics"
     }
@@ -136,7 +149,9 @@ def setMode(mode){
     logDebug "setMode(${mode})"
     if (!requireNonEmptyEnum(mode, "setMode")) return false
     String m = (mode as String).trim().toLowerCase()
-    if (!(m in ["auto","manual","sleep"])) { logError "Invalid mode: ${m}"; recordError("Invalid mode: ${m}", [method:"setHumidityMode"]); return false }
+    // "humidity" is a work mode of its own (pyvesync device_map lists autoPro/sleep/humidity/manual
+    // for LEH-S601S); it is sent and reported verbatim.
+    if (!(m in ["auto","manual","sleep","humidity"])) { logError "Invalid mode: ${m}"; recordError("Invalid mode: ${m}", [method:"setHumidityMode"]); return false }
     ensureSwitchOn()
     // BP30 Layer 3: drop an identical mode write issued within the storm dedup window. An
     // out-of-window re-request always fires, so a drifted cloud state stays correctable from
@@ -282,18 +297,76 @@ def setChildLock(onOff){
 }
 
 // BP24: NO-ON — configures a device preference; powering on is not implied.
+// Sets the app's "Dry Mode: Power Off" option (automatic wick drying after power-off). It does NOT
+// start a drying cycle — startDrying does that.
 def setDryingMode(onOff){
     logDebug "setDryingMode(${onOff})"
     if (!requireNonEmptyEnum(onOff, "setDryingMode")) return false
     // No C3 idempotency gate: the dryingMode attribute reflects the hardware's current drying
-    // state (active/complete/idle/off), not the autoDryingSwitch user preference that this
+    // state (active/paused/idle/off), not the autoDryingSwitch user preference that this
     // method writes. Comparing against dryingMode would incorrectly suppress the write when
     // the device is mid-cycle (state="active", user-pref="on").
     String canon = canonOnOff(onOff)
     Integer v = (canon == "on") ? 1 : 0
     def resp = hubBypass("setDryingMode", [autoDryingSwitch: v], "setDryingMode(${canon})")
-    if (httpOk(resp)) logInfo "Drying mode auto-switch set: ${canon}"
+    if (httpOk(resp)) logInfo "Dry Mode: Power Off set: ${canon}"
     else { reportWriteFailure("Drying mode write failed", resp, [method:"setDryingMode"]) }
+}
+
+// ---------- Wick drying cycle ----------
+// Both commands use bypassV2 setDryingMode with a dryingLevel payload (live-verified on an
+// LEH-S601S-WUS, 2026-12-13; pyvesync has no fixture for it). Level 1 runs ~7200 s, level 2
+// ~1800 s. Level 3 is accepted but the unit runs it as level 2, so it is not offered.
+@groovy.transform.Field static final Map DRYING_CYCLES = ["2 hours": 1, "30 minutes": 2]
+// Reported dryingLevel -> level a blank-cycle startDrying sends (anything else sends 1).
+@groovy.transform.Field static final Map STORED_DRYING_LEVEL_TO_SEND = [1: 1, 2: 2, 3: 2]
+
+// BP24: NO-ON — the driver never calls on() first. The unit powers itself on to dry (it reports
+// powerSwitch 1 while drying, workMode unchanged) whether it was off or on; on() would start
+// humidifying instead, which is not what was asked.
+// No C3 idempotency gate: this is an action, not an on/off preference. Gating on dryingMode would
+// block a restart with a different cycle length and a correction when the cached state has drifted.
+def startDrying(cycle = null){
+    logDebug "startDrying(${cycle})"
+    Integer level
+    // BP18: a blank Rule Machine slot (null / "") is the documented "use the last cycle length" case.
+    if (cycle == null || (cycle as String).trim().isEmpty()) {
+        // 1 and 2 are reused; 3 is what the unit runs as 2; unknown or 0 falls back to 1.
+        level = (STORED_DRYING_LEVEL_TO_SEND[state.dryingLevel as Integer] ?: 1) as Integer
+    } else {
+        String c = (cycle as String).trim().toLowerCase().replaceAll(/\s+/, " ")
+        level = DRYING_CYCLES[c] as Integer
+        if (level == null) {
+            logError "Invalid drying cycle: ${cycle} (expected one of ${DRYING_CYCLES.keySet()})"
+            recordError("Invalid drying cycle", [method:"startDrying"])
+            return false
+        }
+    }
+    String label = DRYING_CYCLES.find { it.value == level }?.key
+    def resp = hubBypass("setDryingMode", [dryingLevel: level], "startDrying(${level})")
+    if (httpOk(resp)) {
+        // A blank call before the next poll reuses the cycle just started.
+        state.dryingLevel = level
+        logInfo "Wick drying start requested: ${label}"
+        return true
+    }
+    reportWriteFailure("Start drying write failed: ${label}", resp, [method:"startDrying"])
+    return false
+}
+
+// BP24: NO-ON — stopping a cycle never powers the unit on; it always ends OFF (even if it was
+// humidifying before the cycle started).
+// No C3 idempotency gate: an action, not an on/off preference; a drifted cached dryingMode must
+// not be able to block a stop.
+def stopDrying(){
+    logDebug "stopDrying()"
+    def resp = hubBypass("setDryingMode", [dryingLevel: 0, exitDryState: 1], "stopDrying")
+    if (httpOk(resp)) {
+        logInfo "Wick drying stop requested (the cycle pauses and the humidifier ends off)"
+        return true
+    }
+    reportWriteFailure("Stop drying write failed", resp, [method:"stopDrying"])
+    return false
 }
 
 // refresh, update (0/1/2-arg): provided by #include level99.LevoitHumidifier
@@ -331,10 +404,19 @@ def applyStatus(status){
     state.mode = reportedMode
     device.sendEvent(name:"mode", value: reportedMode)
 
+    // Wick drying cycle running? While drying the unit reports powerSwitch 1 but does not mist, so
+    // the ACTIVE mist readouts (mistLevel, info tile) are clamped as if it were off.
+    Map dryMap = (r.dryingMode instanceof Map) ? (r.dryingMode as Map) : null
+    Integer dState = (dryMap != null) ? (dryMap.dryingState as Integer) : null
+    // Effective drying state: this reply's dryingState when present; otherwise the last known one
+    // (a reply without dryingState leaves dryingMode unchanged, so the clamp must follow it).
+    boolean drying = (dState != null) ? (dState == 1) : (state.lastDryingMode == "active")
+    boolean misting = powerOn && !drying
+
     // Mist levels: mistLevel = actual reported, virtualLevel = requested set level
-    // BP#6: clamp the actual mist level to 0 when off (mistLevel retains last-set value while off).
+    // BP#6: clamp the actual mist level to 0 when off or drying (mistLevel retains last-set value while off).
     if (r.mistLevel != null) {
-        device.sendEvent(name:"mistLevel", value: clampOffLevel(r.mistLevel as Integer, powerOn))
+        device.sendEvent(name:"mistLevel", value: clampOffLevel(r.mistLevel as Integer, misting))
     }
     if (r.virtualLevel != null) {
         Integer vl = r.virtualLevel as Integer
@@ -367,24 +449,39 @@ def applyStatus(status){
     device.sendEvent(name:"autoStopEnabled", value: asBool(r.autoStopSwitch) ? "on" : "off")
     device.sendEvent(name:"autoStopReached", value: asBool(r.autoStopState) ? "yes" : "no")
 
-    // Drying mode — nested map. dryingState enum (per pyvesync DryingModes): 0=OFF, 1=DRYING, 2=COMPLETE
-    if (r.dryingMode instanceof Map) {
-        Integer dState  = r.dryingMode.dryingState as Integer
-        Integer dAuto   = r.dryingMode.autoDryingSwitch as Integer
-        Integer dRemain = r.dryingMode.dryingRemain as Integer
-        String dryingStr
-        switch (dState) {
-            case 1:  dryingStr = "active";    break  // currently drying wick
-            case 2:  dryingStr = "complete";  break  // just finished a drying cycle
-            default: dryingStr = (dAuto == 1) ? "idle" : "off"  // 0 or null
+    // Drying mode — nested map {dryingLevel, autoDryingSwitch, dryingRemain, dryingState}.
+    // dryingState enum (VeSync app DryingState and pyvesync const.py agree): 0=DONE, 1=DOING, 2=PAUSE.
+    // 2 is a cycle stopped before it finished (remain frozen; the unit ends off), NOT a finished one.
+    if (dryMap != null) {
+        Integer dAuto   = dryMap.autoDryingSwitch as Integer
+        Integer dRemain = dryMap.dryingRemain as Integer
+        // Remember the unit's cycle length so startDrying() with a blank cycle can reuse it. Only a
+        // real cycle length (1-3) is kept; anything else leaves the last known one.
+        Integer dLevel = dryMap.dryingLevel as Integer
+        if (dLevel != null && dLevel >= 1 && dLevel <= 3) state.dryingLevel = dLevel
+        if (dState == null) {
+            // No dryingState in this reply: leave dryingMode, its history and the logs as they are
+            // rather than guessing idle/off (which could also log a false "complete").
+            if (dRemain != null) device.sendEvent(name:"dryingTimeRemain", value: dRemain)
+        } else {
+            String dryingStr
+            switch (dState) {
+                case 1:  dryingStr = "active";  break  // drying the wick now
+                case 2:  dryingStr = "paused";  break  // cycle stopped before it finished
+                default: dryingStr = (dAuto == 1) ? "idle" : "off"  // 0: done / no cycle
+            }
+            String prevDrying = state.lastDryingMode as String
+            // No log on the first poll (no previous state): that is not a transition.
+            if (prevDrying != null && prevDrying != dryingStr) {
+                if (dryingStr == "active") logInfo "Wick drying cycle started"
+                if (dryingStr == "paused") logInfo "Wick drying paused"
+                // Complete only when a running cycle ran out (1 -> 0), not on a pause.
+                if (prevDrying == "active" && (dryingStr == "idle" || dryingStr == "off")) logInfo "Wick drying cycle complete"
+            }
+            state.lastDryingMode = dryingStr
+            device.sendEvent(name:"dryingMode",       value: dryingStr)
+            device.sendEvent(name:"dryingTimeRemain", value: dRemain ?: 0)
         }
-        if (state.lastDryingMode != dryingStr) {
-            if (dryingStr == "active")   logInfo "Wick drying cycle started"
-            if (dryingStr == "complete") logInfo "Wick drying cycle complete"
-        }
-        state.lastDryingMode = dryingStr
-        device.sendEvent(name:"dryingMode",       value: dryingStr)
-        device.sendEvent(name:"dryingTimeRemain", value: dRemain ?: 0)
     }
 
     // Water pump cleaning cycle status (Superior 6000S exclusive — undocumented in pyvesync)
@@ -418,12 +515,12 @@ def applyStatus(status){
     if (r.humidity != null)          parts << "Humidity: ${r.humidity as Integer}%"
     if (r.targetHumidity != null)    parts << "Target: ${r.targetHumidity as Integer}%"
     // BP#6: the info tile shows the SET mist level (virtualLevel setpoint), clamped to "off"
-    // when the device is powered off so the tile doesn't claim a running level on an off device.
+    // when the device is powered off or drying, so the tile doesn't claim a running mist level.
     // The virtualLevel/level ATTRIBUTES above keep the raw setpoint (dimmer convention) — only
     // this human-readable label is clamped for display.
     if (r.virtualLevel != null) {
-        Integer mistDisplay = clampOffLevel(r.virtualLevel as Integer, powerOn)
-        parts << "Mist: ${mistDisplay > 0 ? 'L'+mistDisplay+' (1-9)' : 'off'}"
+        Integer mistDisplay = clampOffLevel(r.virtualLevel as Integer, misting)
+        parts << "Mist: ${mistDisplay > 0 ? 'L'+mistDisplay+' (1-9)' : (drying ? 'off (drying wick)' : 'off')}"
     }
     parts << "Mode: ${reportedMode}"
     parts << "Water: ${water}"

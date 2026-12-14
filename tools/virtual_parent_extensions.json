@@ -32,6 +32,13 @@
     ]
   },
 
+  "LEH-S601S": {
+    "_comment": "pyvesync vendored LEH-S601S.yaml has setDryingMode only with autoDryingSwitch (Dry Mode: Power Off). The drying-cycle start {dryingLevel} and stop {dryingLevel, exitDryState} payloads were live-verified on an LEH-S601S-WUS on 2026-12-13 (every request replied code 0); this entry keeps all three key-sets valid.",
+    "method_extensions": [
+      {"method": "setDryingMode", "dataKeyVariants": [["autoDryingSwitch"], ["dryingLevel"], ["dryingLevel", "exitDryState"]]}
+    ]
+  },
+
   "LPF-R423S": {
     "_comment": "pyvesync vendored LPF-R423S.yaml omits setFanMode and setDisplay — only setLevel, setSwitch, setOscillationStatus, getFanStatus are present. Mode-set and display commands are driver-side additions.",
     "method_extensions": [

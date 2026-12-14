@@ -237,7 +237,7 @@ Commands: `setSpeed`, `setMode`, `setPetMode`, `setAutoPreference`, `setRoomSize
 | event | Values | Description |
 | --- | --- | --- |
 | switch | on, off | Power |
-| mode | manual, auto, sleep | Current mode (auto is "autoPro" internally) |
+| mode | manual, auto, sleep, humidity | Current mode (auto is "autoPro" internally) |
 | humidity | % | Current ambient humidity |
 | targetHumidity | 30-80 | Auto-mode target humidity |
 | temperature | °F or °C | Ambient temp from onboard sensor |
@@ -249,15 +249,21 @@ Commands: `setSpeed`, `setMode`, `setPetMode`, `setAutoPreference`, `setRoomSize
 | childLock | on, off | Child-lock state |
 | autoStopEnabled | on, off | Auto-stop-when-target-reached config |
 | autoStopReached | yes, no | Whether auto-stop is currently active |
-| dryingMode | active, complete, idle, off | Wick auto-drying state |
-| dryingTimeRemain | seconds | Time remaining in drying cycle |
+| dryingMode | active, paused, idle, off | Wick drying: `active` = drying now; `paused` = a cycle was stopped before it finished; `idle` = no cycle, Dry Mode: Power Off on; `off` = no cycle, Dry Mode: Power Off off |
+| dryingTimeRemain | seconds | Time remaining in drying cycle (frozen while paused) |
 | pumpCleanStatus | cleaning, idle | Water pump self-clean cycle |
 | pumpCleanRemain | seconds | Time remaining in clean cycle |
 | wickFilterLife | 0-100 | Wick filter life (%) |
 | timerRemain | seconds | Auto-off timer remaining |
 | info | HTML | Tile summary |
 
-Commands: `setMode`, `setMistLevel`, `setTargetHumidity`, `setDisplay`, `setChildLock`, `setAutoStop`, `setDryingMode`, `toggle`.
+Commands: `setMode` (auto/manual/sleep/humidity), `setMistLevel`, `setTargetHumidity`, `setDisplay`, `setChildLock`, `setAutoStop`, `setDryingMode`, `startDrying`, `stopDrying`, `toggle`.
+
+Wick drying:
+- `startDrying` starts a drying cycle. Its optional Cycle is "2 hours" or "30 minutes"; left blank, it uses the unit's last cycle length (2 hours if none is known). The humidifier turns itself on to dry, whether it was off or on.
+- `stopDrying` pauses the cycle (`dryingMode` becomes `paused`) and leaves the humidifier **off**, even if it was humidifying before the cycle started.
+- `setDryingMode` (on/off) sets the app's "Dry Mode: Power Off" option: automatic drying after the humidifier is turned off. It does not start a cycle.
+- While a cycle runs, VeSync reports the humidifier as powered on, so `switch` reads `on`. To tell drying from humidifying in a rule, check `dryingMode` is `active`. While drying, `mistLevel` reads 0 and the info tile shows the mist as off; `virtualLevel` and `level` keep the mist setpoint, as they do while the humidifier is off.
 
 ### Classic 300S Humidifier (LUH-A601S) *— v2.1 preview*
 

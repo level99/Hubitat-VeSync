@@ -186,19 +186,20 @@ def html = "<br>Air Quality: ${aq}"  // local var, no race
 
 ## BP8 — Drying state mapped as boolean
 
-**Symptom:** Superior 6000S `dryingMode` attribute shows `"idle"` when wick is actually finishing a drying cycle.
+**Symptom:** Superior 6000S `dryingMode` misreports the drying cycle. Before the driver first shipped in v2.0, it treated the state as a boolean, so any state other than 1 showed `"idle"`, including a cycle stopped part-way (state 2). From v2.0 to v2.10, state 2 was shown as `"complete"` (logging "Wick drying cycle complete") although it means the cycle was paused before it finished.
 
-**Root cause:** Driver mapped `dryingMode.dryingState == 1 ? "active" : "idle"` — treating it as boolean. Actual enum is `0=off, 1=active, 2=complete`.
+**Root cause:** Driver mapped `dryingMode.dryingState == 1 ? "active" : "idle"` — treating it as boolean. Actual enum is `0=DONE, 1=DOING, 2=PAUSE` (VeSync app `DryingState` and pyvesync `const.py` agree). 2 is a cycle stopped before it finished, not a finished one: the v2.0–v2.10 mapping of 2 to `"complete"` was wrong and was corrected in v2.11 (live-verified on an LEH-S601S-WUS, 2026-12-13).
 
 **Fix:**
 ```groovy
 String dryingStr
 switch (dState) {
     case 1: dryingStr = "active"; break
-    case 2: dryingStr = "complete"; break
+    case 2: dryingStr = "paused"; break
     default: dryingStr = (dAuto == 1) ? "idle" : "off"
 }
 ```
+"Wick drying cycle complete" is logged only on a transition from `active` to `idle`/`off` (1 → 0), never on a pause.
 
 Reverse-mapping companion: Superior 6000S returns `workMode: "autoPro"` but the user-facing attribute should be `"auto"`.
 
@@ -752,7 +753,7 @@ def on() {
 - **MUST-ON** — SwitchLevel `setLevel(N>0)` (already covered by BP23). The capability spec mandates auto-on.
 - **SHOULD-ON** — `cycleSpeed`, `setSpeed(numeric)`, `setMistLevel`, `setWarmMistLevel`, `setMode` (including Vital/EverestAir/SproutAir line `setMode` — reclassified SHOULD-ON in v2.9), `setFanSpeed`. Auto-on matches user intent for ≥95% of automation invocations.
 - **SKIP-OK** — (none currently). Reserved for edge cases that fit neither classification.
-- **NO-ON** — `setChildLock`, `setDisplay`, `setTimer`, `cancelTimer`, `resetFilter`, `setHumidity` (target threshold), `setAutoMode`/`setAutoPreference` (preference config), `setSmartCleaningReminder`, `setMute`, `setOscillation`, `setDryingMode`. These configure settings that take effect on next power-on; silently powering on would be surprising to the user.
+- **NO-ON** — `setChildLock`, `setDisplay`, `setTimer`, `cancelTimer`, `resetFilter`, `setHumidity` (target threshold), `setAutoMode`/`setAutoPreference` (preference config), `setSmartCleaningReminder`, `setMute`, `setOscillation`, `setDryingMode`. These configure settings that take effect on next power-on; silently powering on would be surprising to the user. Also NO-ON, for a different reason: the Superior 6000S `startDrying` / `stopDrying` actions. The device powers itself on to dry (and always ends off after a stop), so the driver must not call `on()` first — that would start humidifying instead.
 
 **Detection:**
 - Grep `state\.switch\s*[=!]=` anywhere in driver code → BP24-A indicator (`state.switch` is never written; any read is a dead branch)
@@ -782,7 +783,7 @@ Vital 100S/200S `cycleSpeed` already has the correct guard (community-fork-era c
 
 **BP24 classification taxonomy** — every on/off setter is classified at the source site with a one-line comment:
 - `// BP24: SHOULD-ON — SwitchLevel/FanControl convention; turn device on if currently off.` — command-type setters where powering on IS implied (speed/level commands). These MUST call `ensureSwitchOn()` before the API call.
-- `// BP24: NO-ON — configures a device preference; powering on is not implied.` — preference-type setters where powering on is NOT implied (display, child lock, auto-stop, drying mode, nightlight, oscillation, etc.). These MUST NOT call `ensureSwitchOn()`.
+- `// BP24: NO-ON — configures a device preference; powering on is not implied.` — preference-type setters where powering on is NOT implied (display, child lock, auto-stop, drying mode, nightlight, oscillation, etc.), plus device-powered actions such as the Superior 6000S `startDrying` / `stopDrying` (the device powers itself on for them; `on()` would start humidifying). These MUST NOT call `ensureSwitchOn()`.
 - `// BP24: SKIP-OK — non-MUST command; auto-on behavior is device-specific and caller-controlled.` — reserved for edge cases that don't fit either classification.
 
 A site lacking any BP24 comment is flagged by `tests/check_bp24_classification.py` (exits nonzero on any NO-ON site missing the comment). The comment is the classification marker that lets a future maintainer distinguish deliberate-NO-ON from an accidental missing `ensureSwitchOn()` call.

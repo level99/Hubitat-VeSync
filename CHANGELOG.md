@@ -7,12 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **The Superior 6000S can now start and stop a wick drying cycle.** New **Start Drying** command, with an optional cycle of "2 hours" or "30 minutes" (left blank, it reuses the unit's last cycle length, or 2 hours if none is known). The humidifier turns itself on to dry, whether it was off or on. New **Stop Drying** command pauses the cycle and leaves the humidifier off, even if it was humidifying before the cycle started. While a cycle runs, VeSync reports the humidifier as on, so its switch reads on; a rule that needs to tell drying from humidifying should check that `dryingMode` is `active`. While drying, the mist level and the status tile show the mist as off.
+- **The Superior 6000S mode control now offers "humidity" mode.** Like the other modes, choosing it turns the humidifier on first if it was off.
+
 ### Changed
 
+- **The Superior 6000S Set Drying Mode command is now labeled for what it does: the app's "Dry Mode: Power Off" setting** (automatic wick drying after the humidifier is turned off). It does not start a drying cycle; use Start Drying for that. The command name and its on/off values are unchanged, so existing rules keep working.
 - **When device discovery gets an incomplete answer from VeSync, the error log now includes VeSync's own error code and message.** Previously the log only said the response was missing data, which made a refused or malformed discovery reply hard to diagnose. The same detail now also appears in the parent device's `captureDiagnostics` output. Discovery still stops safely in that case and removes no devices.
 
 ### Fixed
 
+- **BREAKING (Superior 6000S): a paused drying cycle is no longer reported as complete.** When a drying cycle was stopped before it finished, `dryingMode` showed `complete` and the log said "Wick drying cycle complete". It now shows `paused` and logs "Wick drying paused"; "Wick drying cycle complete" is logged only when a running cycle runs out. `complete` is no longer a value of `dryingMode`: a rule that checks for `complete` should check for `paused` to catch a stopped cycle, or for `idle` / `off` to catch a finished one.
 - **The Sprout Humidifier nightlight now remembers its brightness when switched off and back on.** Turning the nightlight off used to reset its brightness to 0, so turning it back on without choosing a brightness always came back at full brightness. It now stays at the level it was last set to (full brightness only if no level is known yet). Turning it on with an explicit brightness works as before. The `nightlightBrightness` attribute now keeps that level while the light is off, so a rule that checks whether the nightlight is on should use `nightlightOn`.
 
 - **Setting the mist level on the OasisMist 1000S now works.** Setting a mist level (1–9) on this humidifier, from the device page or a Rule Machine action, previously failed every time, because the driver sent a command name the VeSync cloud rejects. It now sends the command the cloud accepts; the level values themselves are unchanged. Power, mode, target humidity, display, auto-stop, and nightlight were never affected.

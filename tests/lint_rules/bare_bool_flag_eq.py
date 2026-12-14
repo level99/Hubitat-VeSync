@@ -19,7 +19,7 @@ Authoritative predicate (the CLASS, not an example list):
     A `<recv>[?.]<field> == [01]` comparison where `<field>` is a KNOWN VeSync boolean flag
     (the BOOL_FLAGS allowlist below). The allowlist — not a name-suffix heuristic — is what
     keeps this false-positive-free: a suffix rule (`*State == 1`) would wrongly flag ENUM
-    fields like `dryingState` (0=off/1=active/2=complete) whose `== 1` is a legitimate enum
+    fields like `dryingState` (0=done/1=drying/2=paused) whose `== 1` is a legitimate enum
     test, and NUMERIC fields like `fanSpeedLevel == 1` (a real level check).
 
 Detection scope: `.groovy` files under Drivers/Levoit/. Comments/strings blanked first.

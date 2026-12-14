@@ -111,11 +111,12 @@ def merge_extensions(
     visual ordering hint in the generated output (pyvesync first, extensions
     after).
 
-    Extension entries in virtual_parent_extensions.json use a single `dataKeys`
-    list (no extension method currently has caller-varying key-sets). We
-    normalize that to the internal one-variant `dataKeyVariants` shape so the
-    renderer sees a uniform structure. If an extension ever needs multiple
-    variants, it may supply `dataKeyVariants` (list of key lists) directly.
+    Extension entries in virtual_parent_extensions.json usually give a single
+    `dataKeys` list, which we normalize to the internal one-variant
+    `dataKeyVariants` shape so the renderer sees a uniform structure. An
+    extension whose key-set varies by caller supplies `dataKeyVariants` (a list
+    of key lists) directly, e.g. LEH-S601S setDryingMode: [autoDryingSwitch],
+    [dryingLevel] and [dryingLevel, exitDryState].
     """
     def to_variants(ext: dict) -> list[list[str]]:
         if "dataKeyVariants" in ext:
@@ -158,8 +159,9 @@ def render_groovy_block(fixture_to_methods: dict[str, list[dict]]) -> str:
 
     A method with a single legitimate key-set emits the established
     `dataKeys: [...] as Set` shape (the validator does an exact-match against
-    it). A method whose key-set legitimately varies by caller (currently only
-    setOscillationStatus on LPF-R423S) emits a `dataKeyVariants` list of Sets;
+    it). A method whose key-set legitimately varies by caller (currently
+    setOscillationStatus on LPF-R423S, from pyvesync, and setDryingMode on
+    LEH-S601S, from the extensions JSON) emits a `dataKeyVariants` list of Sets;
     the validator passes if the caller's keys match ANY listed variant.
     """
     def keys_set_literal(keys: list[str]) -> str:

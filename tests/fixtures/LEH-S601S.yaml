@@ -101,6 +101,39 @@ requests:
       method: setDryingMode
       source: APP
 
+  # Not in pyvesync (PyvesyncCoverageSpec skips driver-only operations). Live-verified on an
+  # LEH-S601S-WUS on 2026-12-13: every request below replied code 0.
+  set_humidity_mode:
+    payload:
+      data:
+        workMode: humidity
+      method: setHumidityMode
+      source: APP
+
+  # Drying cycle start: dryingLevel 1 runs ~7200 s, 2 ~1800 s (3 is accepted but runs as 2).
+  start_drying_2_hours:
+    payload:
+      data:
+        dryingLevel: 1
+      method: setDryingMode
+      source: APP
+
+  start_drying_30_minutes:
+    payload:
+      data:
+        dryingLevel: 2
+      method: setDryingMode
+      source: APP
+
+  # Drying cycle stop: dryingState becomes 2 (paused, remain frozen) and the unit ends off.
+  stop_drying:
+    payload:
+      data:
+        dryingLevel: 0
+        exitDryState: 1
+      method: setDryingMode
+      source: APP
+
   update:
     payload:
       data: {}
@@ -261,8 +294,10 @@ responses:
       remainTime: 0
       totalTime: 3600
 
+  # Live-verified shape (2026-12-13): while drying the unit reports powerSwitch 1, dryingState 1,
+  # a counting-down dryingRemain, and its workMode unchanged.
   device_drying_active:
-    powerSwitch: 0
+    powerSwitch: 1
     workMode: manual
     humidity: 50
     targetHumidity: 55
@@ -289,7 +324,9 @@ responses:
       remainTime: 0
       totalTime: 3600
 
-  device_drying_complete:
+  # dryingState 2 = PAUSE (VeSync app and pyvesync const.py): a cycle stopped before it finished.
+  # Live-verified after a stop (2026-12-13): powerSwitch 0, dryingRemain frozen.
+  device_drying_paused:
     powerSwitch: 0
     workMode: manual
     humidity: 50
@@ -311,7 +348,7 @@ responses:
       dryingState: 2
       autoDryingSwitch: 1
       dryingLevel: 1
-      dryingRemain: 0
+      dryingRemain: 5400
     waterPump:
       cleanStatus: 0
       remainTime: 0

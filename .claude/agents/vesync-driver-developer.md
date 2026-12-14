@@ -119,15 +119,17 @@ V201S response fields (top-level): `powerSwitch, workMode, fanSpeedLevel (255 wh
 | Operation | method | data |
 |---|---|---|
 | Status query | `getHumidifierStatus` | `{}` |
-| Set mode | `setHumidityMode` | `{workMode: "autoPro"\|"manual"\|"sleep"}` (note: "autoPro", not "auto") |
+| Set mode | `setHumidityMode` | `{workMode: "autoPro"\|"manual"\|"sleep"\|"humidity"}` (note: "autoPro", not "auto") |
 | Set mist level | `setVirtualLevel` | `{levelIdx:0, virtualLevel:1-9, levelType:"mist"}` |
 | Set target humidity | `setTargetHumidity` | `{targetHumidity:30-80}` |
 | Display | `setDisplay` | `{screenSwitch: 0\|1}` |
 | Child lock | `setChildLock` | `{childLockSwitch: 0\|1}` |
 | Auto-stop toggle | `setAutoStopSwitch` | `{autoStopSwitch: 0\|1}` |
-| Drying mode toggle | `setDryingMode` | `{autoDryingSwitch: 0\|1}` |
+| Dry Mode: Power Off (auto-dry after power-off) | `setDryingMode` | `{autoDryingSwitch: 0\|1}` |
+| Start drying cycle | `setDryingMode` | `{dryingLevel: 1\|2}` (1 ≈ 2 h, 2 ≈ 30 min; the unit powers itself on; live-verified, not in pyvesync) |
+| Stop drying cycle | `setDryingMode` | `{dryingLevel: 0, exitDryState: 1}` (pauses; the unit ends off; live-verified) |
 
-LEH-S601S response fields: `powerSwitch, workMode, humidity, targetHumidity, mistLevel, virtualLevel, waterLacksState, waterTankLifted, autoStopSwitch, autoStopState, screenState, screenSwitch, autoPreference, filterLifePercent, childLockSwitch, temperature (F×10), timerRemain, dryingMode {dryingState (0=off, 1=active, 2=complete), autoDryingSwitch, dryingLevel, dryingRemain}, waterPump {cleanStatus, remainTime, totalTime}`.
+LEH-S601S response fields: `powerSwitch, workMode, humidity, targetHumidity, mistLevel, virtualLevel, waterLacksState, waterTankLifted, autoStopSwitch, autoStopState, screenState, screenSwitch, autoPreference, filterLifePercent, childLockSwitch, temperature (F×10), timerRemain, dryingMode {dryingState (0=done, 1=drying, 2=paused — BP8), autoDryingSwitch, dryingLevel, dryingRemain}, waterPump {cleanStatus, remainTime, totalTime}`.
 
 #### Core line (200S/300S/400S/600S)
 

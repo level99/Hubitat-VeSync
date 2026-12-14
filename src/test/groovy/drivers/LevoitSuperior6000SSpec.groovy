@@ -10,7 +10,9 @@ import support.TestParent
  * Covers:
  *   Bug Pattern #1  — 2-arg update(status, nightLight) signature exists and is callable
  *   Bug Pattern #3  — double-wrap envelope peel (humidifier shape, two result layers)
- *   Bug Pattern #8  — dryingMode enum: 0=off/idle, 1=active, 2=complete (NOT boolean)
+ *   Bug Pattern #8  — dryingMode enum: 0=off/idle, 1=active, 2=paused (NOT boolean)
+ *   Drying cycle     — startDrying / stopDrying payloads, blank-cycle fallback, refusals
+ *   Humidity mode    — setMode("humidity") payload and from-off, status parse
  *   Bug Pattern #12 — pref-seed fires when descriptionTextEnable is null
  *   Happy path      — full applyStatus from LEH-S601S.yaml emits expected events
  *   State-change gating — lastWater null fires INFO; unchanged water does not
@@ -140,7 +142,7 @@ class LevoitSuperior6000SSpec extends HubitatSpec {
     }
 
     // -------------------------------------------------------------------------
-    // Bug Pattern #8: dryingMode enum 0/1/2 → off/active/complete (NOT boolean)
+    // Bug Pattern #8: dryingMode enum 0/1/2 → idle-or-off/active/paused (NOT boolean)
     // -------------------------------------------------------------------------
 
     def "dryingMode=0 with autoDryingSwitch=1 reports 'idle' (Bug Pattern #8)"() {
@@ -189,18 +191,19 @@ class LevoitSuperior6000SSpec extends HubitatSpec {
         lastEventValue("dryingMode") == "active"
     }
 
-    def "dryingMode=2 reports 'complete' (Bug Pattern #8)"() {
-        given: "drying cycle just finished (dryingState=2)"
+    def "dryingMode=2 reports 'paused', not 'complete' (Bug Pattern #8; 2 is PAUSE)"() {
+        given: "a drying cycle stopped before it finished (dryingState=2, remain frozen)"
         def fixture = loadYamlFixture("LEH-S601S.yaml")
-        def deviceData = fixture.responses.device_drying_complete as Map
+        def deviceData = fixture.responses.device_drying_paused as Map
         assert (deviceData.dryingMode as Map).dryingState == 2
         def status = humidifierStatusEnvelope(deviceData)
 
         when:
         driver.applyStatus(status)
 
-        then: "dryingMode is 'complete'"
-        lastEventValue("dryingMode") == "complete"
+        then: "dryingMode is 'paused' and the frozen remain is reported"
+        lastEventValue("dryingMode") == "paused"
+        lastEventValue("dryingTimeRemain") == 5400
     }
 
     def "dryingMode is NOT a boolean — value is a String enum (Bug Pattern #8)"() {
@@ -215,7 +218,7 @@ class LevoitSuperior6000SSpec extends HubitatSpec {
         then: "dryingMode attribute is a String, not a boolean"
         def val = lastEventValue("dryingMode")
         val instanceof String
-        val in ["off", "idle", "active", "complete"]
+        val in ["off", "idle", "active", "paused"]
     }
 
     // -------------------------------------------------------------------------
@@ -437,8 +440,10 @@ class LevoitSuperior6000SSpec extends HubitatSpec {
 
         where:
         inputMode | wireMode
-        "auto"    | "autoPro"   // reverse-mapped: 'auto' -> 'autoPro'
-        "manual"  | "manual"    // passes through (not reverse-mapped)
+        "auto"     | "autoPro"   // reverse-mapped: 'auto' -> 'autoPro'
+        "manual"   | "manual"    // passes through (not reverse-mapped)
+        "humidity" | "humidity"  // its own work mode, sent verbatim
+        "Humidity" | "humidity"  // case-tolerant like the other modes
     }
 
     // -------------------------------------------------------------------------
@@ -1247,5 +1252,392 @@ class LevoitSuperior6000SSpec extends HubitatSpec {
 
         and: "no exception thrown"
         noExceptionThrown()
+    }
+
+    // -------------------------------------------------------------------------
+    // Humidity work mode
+    // -------------------------------------------------------------------------
+
+    private Map offStatus(Map overrides = [:]) {
+        [
+            powerSwitch: 0, humidity: 45, targetHumidity: 55,
+            mistLevel: 0, virtualLevel: 3, workMode: "manual",
+            waterLacksState: 0, waterTankLifted: 0, autoStopSwitch: 0, autoStopState: 0,
+            screenState: 0, screenSwitch: 0, filterLifePercent: 80, childLockSwitch: 0,
+            temperature: 700, timerRemain: 0,
+            dryingMode: [dryingState: 0, autoDryingSwitch: 0, dryingLevel: 1, dryingRemain: 0],
+            waterPump: [cleanStatus: 0, remainTime: 0, totalTime: 3600]
+        ] + overrides
+    }
+
+    def "setMode('humidity') from off-state powers on, then sends workMode 'humidity' and reports it (BP24 SHOULD-ON)"() {
+        given: "device is off"
+        settings.descriptionTextEnable = false
+        state.remove("turningOn")
+        driver.applyStatus(humidifierStatusEnvelope(offStatus()))
+        testParent.allRequests.clear()
+
+        when:
+        def ok = driver.setMode("humidity")
+
+        then: "auto-on fired first, then the mode write"
+        ok == true
+        def onIdx = testParent.allRequests.findIndexOf { it.method == "setSwitch" && it.data.powerSwitch == 1 }
+        def modeIdx = testParent.allRequests.findIndexOf { it.method == "setHumidityMode" }
+        onIdx >= 0
+        modeIdx > onIdx
+        testParent.allRequests[modeIdx].data == [workMode: "humidity"]
+
+        and: "the mode attribute reads humidity"
+        lastEventValue("mode") == "humidity"
+    }
+
+    def "status workMode 'humidity' is reported as mode 'humidity'"() {
+        when:
+        driver.applyStatus(humidifierStatusEnvelope(offStatus([powerSwitch: 1, workMode: "humidity"])))
+
+        then:
+        lastEventValue("mode") == "humidity"
+        state.mode == "humidity"
+    }
+
+    // -------------------------------------------------------------------------
+    // Drying cycle: startDrying / stopDrying (live-verified payloads, 2026-12-13)
+    // -------------------------------------------------------------------------
+
+    private List<Map> dryingWrites() {
+        testParent.allRequests.findAll { it.method == "setDryingMode" }
+    }
+
+    @Unroll
+    def "startDrying('#cycle') sends setDryingMode {dryingLevel: #level} and does not call on() first"() {
+        given: "device is off"
+        settings.descriptionTextEnable = true
+        driver.applyStatus(humidifierStatusEnvelope(offStatus()))
+        testParent.allRequests.clear()
+
+        when:
+        def ok = driver.startDrying(cycle)
+
+        then: "exactly one drying write with only dryingLevel"
+        ok == true
+        dryingWrites().size() == 1
+        dryingWrites()[0].data == [dryingLevel: level]
+
+        and: "the driver did not power the unit on itself (the unit does that to dry)"
+        testParent.allRequests.findAll { it.method == "setSwitch" }.isEmpty()
+
+        and: "the request is logged"
+        testLog.infos.any { it.contains("Wick drying start requested") }
+
+        where:
+        cycle          | level
+        "2 hours"      | 1
+        "30 minutes"   | 2
+        " 2 HOURS "    | 1   // tolerant parsing: trim + case
+        "30  Minutes"  | 2   // tolerant parsing: inner whitespace
+    }
+
+    @Unroll
+    def "startDrying(#blank) reuses the unit's last reported cycle length (#storedLevel -> #sent)"() {
+        given: "a status reported dryingLevel #storedLevel"
+        settings.descriptionTextEnable = false
+        driver.applyStatus(humidifierStatusEnvelope(offStatus([dryingMode: [dryingState: 0, autoDryingSwitch: 1, dryingLevel: storedLevel, dryingRemain: 0]])))
+        assert state.dryingLevel == storedLevel
+        testParent.allRequests.clear()
+
+        when:
+        driver.startDrying(blank)
+
+        then:
+        dryingWrites().size() == 1
+        dryingWrites()[0].data == [dryingLevel: sent]
+
+        where:
+        blank | storedLevel | sent
+        null  | 2           | 2
+        ""    | 2           | 2
+        "  "  | 1           | 1
+        null  | 3           | 2   // the unit runs 3 as 2; 3 is not offered
+    }
+
+    def "a reported dryingLevel outside 1-3 is not stored; blank then falls back to 1 (unknown or 0)"() {
+        given: "a status reports dryingLevel 0"
+        driver.applyStatus(humidifierStatusEnvelope(offStatus([dryingMode: [dryingState: 0, autoDryingSwitch: 1, dryingLevel: 0, dryingRemain: 0]])))
+        assert state.dryingLevel == null
+        testParent.allRequests.clear()
+
+        when:
+        driver.startDrying(null)
+
+        then:
+        dryingWrites()[0].data == [dryingLevel: 1]
+    }
+
+    def "a reported dryingLevel outside 1-3 does not overwrite the last real one"() {
+        given: "level 2 was reported, then a reply with level 0"
+        driver.applyStatus(humidifierStatusEnvelope(offStatus([dryingMode: [dryingState: 0, autoDryingSwitch: 1, dryingLevel: 2, dryingRemain: 0]])))
+        driver.applyStatus(humidifierStatusEnvelope(offStatus([dryingMode: [dryingState: 0, autoDryingSwitch: 1, dryingLevel: 0, dryingRemain: 0]])))
+
+        expect:
+        state.dryingLevel == 2
+    }
+
+    def "startDrying('30 minutes') then a blank startDrying before any poll reuses 30 minutes"() {
+        given: "the last status reported level 1"
+        driver.applyStatus(humidifierStatusEnvelope(offStatus([dryingMode: [dryingState: 0, autoDryingSwitch: 1, dryingLevel: 1, dryingRemain: 0]])))
+        testParent.allRequests.clear()
+
+        when:
+        driver.startDrying("30 minutes")
+        driver.startDrying("")
+
+        then:
+        dryingWrites()*.data == [[dryingLevel: 2], [dryingLevel: 2]]
+    }
+
+    def "a refused startDrying does not change the remembered cycle length"() {
+        given:
+        driver.applyStatus(humidifierStatusEnvelope(offStatus([dryingMode: [dryingState: 0, autoDryingSwitch: 1, dryingLevel: 1, dryingRemain: 0]])))
+        testParent.requestResponses = [TestParent.innerErrorResponse()]
+
+        when:
+        driver.startDrying("30 minutes")
+
+        then:
+        state.dryingLevel == 1
+    }
+
+    def "startDrying() with no argument and no status yet falls back to dryingLevel 1"() {
+        given: "no status has been received"
+        assert state.dryingLevel == null
+
+        when:
+        driver.startDrying()
+
+        then:
+        dryingWrites().size() == 1
+        dryingWrites()[0].data == [dryingLevel: 1]
+    }
+
+    @Unroll
+    def "startDrying('#bad') is rejected without sending anything"() {
+        when:
+        def ok = driver.startDrying(bad)
+
+        then:
+        noExceptionThrown()
+        ok == false
+        testParent.allRequests.isEmpty()
+        testLog.errors.any { it.contains("Invalid drying cycle") }
+
+        where:
+        bad << ["1 hour", "3", "on", "2hours"]
+    }
+
+    def "stopDrying() sends setDryingMode {dryingLevel: 0, exitDryState: 1} and never calls on()"() {
+        given:
+        settings.descriptionTextEnable = true
+
+        when:
+        def ok = driver.stopDrying()
+
+        then:
+        ok == true
+        dryingWrites().size() == 1
+        dryingWrites()[0].data == [dryingLevel: 0, exitDryState: 1]
+        testParent.allRequests.findAll { it.method == "setSwitch" }.isEmpty()
+        testLog.infos.any { it.contains("Wick drying stop requested") }
+    }
+
+    @Unroll
+    def "#command refused by VeSync (inner code -1) reports a failure and claims no success (BP29)"() {
+        given: "the cloud refuses the write at the device level"
+        settings.descriptionTextEnable = true
+        testParent.requestResponses = [TestParent.innerErrorResponse()]
+
+        when:
+        def ok = command == "startDrying" ? driver.startDrying("2 hours") : driver.stopDrying()
+
+        then: "the write was attempted"
+        dryingWrites().size() == 1
+
+        and: "it returned false, logged an error and recorded it"
+        ok == false
+        testLog.errors.any { it.contains(errorTag) }
+        ((state.errorHistory ?: [:]) as Map).values().flatten().any { (it as Map).msg?.toString()?.contains(errorTag) }
+
+        and: "no success line was logged"
+        !testLog.infos.any { it.contains("requested") }
+
+        where:
+        command       | errorTag
+        "startDrying" | "Start drying write failed"
+        "stopDrying"  | "Stop drying write failed"
+    }
+
+    // -------------------------------------------------------------------------
+    // Drying status transitions and their INFO logs
+    // -------------------------------------------------------------------------
+
+    private void applyDrying(int dState, int auto = 1, int remain = 0) {
+        driver.applyStatus(humidifierStatusEnvelope(offStatus([
+            powerSwitch: dState == 1 ? 1 : 0,
+            dryingMode: [dryingState: dState, autoDryingSwitch: auto, dryingLevel: 1, dryingRemain: remain]])))
+    }
+
+    def "drying 0 -> 1 -> 0 logs started then complete"() {
+        given:
+        settings.descriptionTextEnable = true
+        applyDrying(0)
+
+        when: "a cycle starts"
+        applyDrying(1, 1, 7200)
+
+        then:
+        lastEventValue("dryingMode") == "active"
+        testLog.infos.count { it.contains("Wick drying cycle started") } == 1
+
+        when: "it runs out"
+        applyDrying(0, 1)
+
+        then:
+        lastEventValue("dryingMode") == "idle"
+        testLog.infos.count { it.contains("Wick drying cycle complete") } == 1
+    }
+
+    def "drying 1 -> 2 logs paused and NOT complete; 2 -> 0 does not log complete"() {
+        given:
+        settings.descriptionTextEnable = true
+        applyDrying(1, 1, 7200)
+
+        when: "the cycle is stopped"
+        applyDrying(2, 1, 5400)
+
+        then:
+        lastEventValue("dryingMode") == "paused"
+        testLog.infos.count { it.contains("Wick drying paused") } == 1
+        !testLog.infos.any { it.contains("Wick drying cycle complete") }
+
+        when: "the paused cycle later clears"
+        applyDrying(0, 0)
+
+        then: "off, and still no complete line (it never ran out)"
+        lastEventValue("dryingMode") == "off"
+        !testLog.infos.any { it.contains("Wick drying cycle complete") }
+    }
+
+    def "an unchanged drying state logs nothing on the next poll"() {
+        given:
+        settings.descriptionTextEnable = true
+        applyDrying(1, 1, 7200)
+        int before = testLog.infos.count { it.contains("Wick drying") }
+
+        when:
+        applyDrying(1, 1, 7000)
+
+        then:
+        testLog.infos.count { it.contains("Wick drying") } == before
+    }
+
+    def "switch reports on while drying (VeSync reports powerSwitch 1)"() {
+        when:
+        driver.applyStatus(humidifierStatusEnvelope(loadYamlFixture("LEH-S601S.yaml").responses.device_drying_active as Map))
+
+        then:
+        lastEventValue("switch") == "on"
+        lastEventValue("dryingMode") == "active"
+    }
+
+    @Unroll
+    def "first poll sets dryingMode without logging started or paused (#dState)"() {
+        given: "no previous drying state"
+        settings.descriptionTextEnable = true
+        assert state.lastDryingMode == null
+
+        when:
+        applyDrying(dState, 1, 3000)
+
+        then:
+        lastEventValue("dryingMode") == expected
+        !testLog.infos.any { it.contains("Wick drying") }
+
+        where:
+        dState | expected
+        1      | "active"
+        2      | "paused"
+    }
+
+    def "a dryingMode map without dryingState leaves dryingMode, its history and the logs unchanged"() {
+        given: "a cycle is running"
+        settings.descriptionTextEnable = true
+        applyDrying(1, 1, 7200)
+        int eventsBefore = testDevice.events.count { it.name == "dryingMode" }
+
+        when: "a reply carries dryingMode without dryingState"
+        driver.applyStatus(humidifierStatusEnvelope(offStatus([powerSwitch: 1,
+            dryingMode: [autoDryingSwitch: 1, dryingLevel: 1, dryingRemain: 7000]])))
+
+        then: "no new dryingMode event, history kept, no false complete"
+        testDevice.events.count { it.name == "dryingMode" } == eventsBefore
+        lastEventValue("dryingMode") == "active"
+        state.lastDryingMode == "active"
+        !testLog.infos.any { it.contains("Wick drying cycle complete") }
+
+        and: "the remain it did carry is still reported"
+        lastEventValue("dryingTimeRemain") == 7000
+    }
+
+    def "while drying, mistLevel and the info tile read off; switch stays on and the level setpoint is kept (BP6)"() {
+        when: "the unit is drying: powerSwitch 1, a retained mistLevel 3 and virtualLevel 3 reported"
+        driver.applyStatus(humidifierStatusEnvelope(offStatus([powerSwitch: 1, mistLevel: 3, virtualLevel: 3,
+            dryingMode: [dryingState: 1, autoDryingSwitch: 1, dryingLevel: 1, dryingRemain: 7000]])))
+
+        then: "switch on, no active mist shown"
+        lastEventValue("switch") == "on"
+        lastEventValue("mistLevel") == 0
+        (lastEventValue("info") as String).contains("Mist: off (drying wick)")
+        !(lastEventValue("info") as String).contains("Mist: L3")
+
+        and: "virtualLevel / level stay the setpoint, as they do while off (BP6 setpoint attributes)"
+        lastEventValue("virtualLevel") == 3
+        lastEventValue("level") == driver.percentFromLevel(3)
+    }
+
+    def "a reply without dryingState during an active cycle keeps the mist clamped (effective drying state)"() {
+        given: "an active cycle is known"
+        applyDrying(1, 1, 7200)
+        assert state.lastDryingMode == "active"
+
+        when: "a reply has no dryingState, powerSwitch 1 and a retained mistLevel 3"
+        driver.applyStatus(humidifierStatusEnvelope(offStatus([powerSwitch: 1, mistLevel: 3, virtualLevel: 3,
+            dryingMode: [autoDryingSwitch: 1, dryingLevel: 1, dryingRemain: 7000]])))
+
+        then: "dryingMode stays active and the mist readouts stay off"
+        lastEventValue("dryingMode") == "active"
+        lastEventValue("mistLevel") == 0
+        (lastEventValue("info") as String).contains("Mist: off (drying wick)")
+    }
+
+    def "a reply without dryingState and no active cycle shows the usual mist readouts"() {
+        given: "the last known drying state is idle"
+        applyDrying(0, 1)
+
+        when:
+        driver.applyStatus(humidifierStatusEnvelope(offStatus([powerSwitch: 1, mistLevel: 3, virtualLevel: 3,
+            dryingMode: [autoDryingSwitch: 1, dryingLevel: 1, dryingRemain: 0]])))
+
+        then:
+        lastEventValue("mistLevel") == 3
+        (lastEventValue("info") as String).contains("Mist: L3")
+    }
+
+    def "a humidifying unit (no drying cycle) keeps the usual mist readouts"() {
+        when: "humidifying, no cycle"
+        driver.applyStatus(humidifierStatusEnvelope(offStatus([powerSwitch: 1, mistLevel: 3, virtualLevel: 3])))
+
+        then:
+        lastEventValue("mistLevel") == 3
+        (lastEventValue("info") as String).contains("Mist: L3")
     }
 }
