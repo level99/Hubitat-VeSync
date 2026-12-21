@@ -38,6 +38,10 @@
  *                      off() and setMode report a running cycle paused (live-verified). A refused
  *                      start/stop logs VeSync's code and message. setDisplay in sleep returns
  *                      false; a 0 temperature reading is skipped.
+ *    2026-12-20: v2.11 Added the "Dry Mode: Water Shortage" setting (dry the wick when the tank
+ *                      runs out): waterShortageDrying attribute (status waterShortageDryingSwitch)
+ *                      and setWaterShortageDrying command (bypassV2 setWaterShortageDrying,
+ *                      boolean body). Separate from setDryingMode (Dry Mode: Power Off).
  *    2026-05-03: v2.5  BREAKING — attribute renames for cross-line consistency:
  *                       display → displayOn, autoStopConfig → autoStopEnabled,
  *                       autoStopActive → autoStopReached. Existing dashboards/RM
@@ -74,7 +78,7 @@ metadata {
         name: "Levoit Superior 6000S Humidifier",
         namespace: "NiklasGustafsson",
         author: "Dan Cox (community fork)",
-        description: "Levoit Superior 6000S (LEH-S601S) evaporative humidifier — mist 1-9, target humidity, modes, wick drying (start/stop cycle, dry after power-off), auto-stop, water pump cleaning, ambient temp; canonical pyvesync payloads",
+        description: "Levoit Superior 6000S (LEH-S601S) evaporative humidifier — mist 1-9, target humidity, modes, wick drying (start/stop cycle, dry after power-off, dry on water shortage), auto-stop, water pump cleaning, ambient temp; canonical pyvesync payloads",
         version: "2.10",
         documentationLink: "https://github.com/level99/Hubitat-VeSync")
     {
@@ -102,6 +106,9 @@ metadata {
         // Dry Mode: Power Off enabled) | off (no cycle; Dry Mode: Power Off disabled)
         attribute "dryingMode", "string"
         attribute "dryingTimeRemain", "number"   // seconds remaining in drying cycle
+        // on | off — Dry Mode: Water Shortage (dry the wick when the tank runs out). Not reported
+        // by firmware that lacks the setting; then the attribute stays unset.
+        attribute "waterShortageDrying", "string"
         attribute "wickFilterLife", "number"     // 0-100 %
         attribute "timerRemain", "number"        // seconds
         attribute "pumpCleanStatus", "string"    // cleaning | idle (water pump self-clean cycle)
@@ -118,7 +125,9 @@ metadata {
         command "setChildLock",       [[name:"On/Off*",          type:"ENUM",   constraints:["on","off"]]]
         command "setAutoStop",        [[name:"On/Off*",          type:"ENUM",   constraints:["on","off"]]]
         command "setDryingMode",      [[name:"Dry Mode: Power Off*", type:"ENUM", constraints:["on","off"],
-                                        description:"Automatic wick drying after power-off. Does not start a drying cycle (use Start Drying)."]]
+                                        description:"Dries the wick automatically after the humidifier is switched off. Does not start a drying cycle (use Start Drying). Separate from Dry Mode: Water Shortage."]]
+        command "setWaterShortageDrying", [[name:"Dry Mode: Water Shortage*", type:"ENUM", constraints:["on","off"],
+                                        description:"Dries the wick automatically when the water tank runs out. Separate from Dry Mode: Power Off."]]
         command "startDrying",        [[name:"Cycle",            type:"ENUM",   constraints:["2 hours","30 minutes"],
                                         description:"Starts a wick drying cycle; the humidifier turns itself on to dry. Blank = the unit's last cycle length (2 hours if unknown)."]]
         // stopDrying: pauses the drying cycle and leaves the humidifier OFF (the unit always ends off).
@@ -328,6 +337,32 @@ def setDryingMode(onOff){
     def resp = hubBypass("setDryingMode", [autoDryingSwitch: v], "setDryingMode(${canon})")
     if (httpOk(resp)) logInfo "Dry Mode: Power Off set: ${canon}"
     else { reportWriteFailure("Drying mode write failed", resp, [method:"setDryingMode"]) }
+}
+
+// BP24: NO-ON — configures a device preference; powering on is not implied.
+// Sets the app's "Dry Mode: Water Shortage" option: the unit dries the wick when the water tank
+// runs out. It is a separate setting from setDryingMode (Dry Mode: Power Off) and reported as its
+// own top-level status field, so the waterShortageDrying attribute is the preference itself and
+// the C3 gate below compares against it. The request body is a boolean, as the VeSync app sends
+// it (the other switches on this unit take 0/1).
+// Returns true when the setting already matches or the write succeeded; false otherwise.
+def setWaterShortageDrying(onOff){
+    logDebug "setWaterShortageDrying(${onOff})"
+    if (!requireNonEmptyEnum(onOff, "setWaterShortageDrying")) return false
+    // BP25: derive canonical on/off for sendEvent, the C3 gate and the payload.
+    String val = (onOff as String).trim().toLowerCase()
+    String canon = canonOnOff(val)
+    if (device.currentValue("waterShortageDrying") == canon) return true
+    Boolean v = (canon == "on")
+    def resp = hubBypass("setWaterShortageDrying", [waterShortageDryingSwitch: v], "setWaterShortageDrying(${canon})")
+    Boolean ok = httpOk(resp)
+    if (ok) {
+        device.sendEvent(name:"waterShortageDrying", value: canon)
+        logInfo "Dry Mode: Water Shortage set: ${canon}"
+    } else {
+        reportWriteFailure("Water shortage drying write failed${vesyncRefusalDetail(resp)}", resp, [method:"setWaterShortageDrying"])
+    }
+    return ok
 }
 
 // ---------- Wick drying cycle ----------
@@ -598,6 +633,12 @@ def applyStatus(status){
             device.sendEvent(name:"dryingMode",       value: dryingStr)
             device.sendEvent(name:"dryingTimeRemain", value: dRemain ?: 0)
         }
+    }
+
+    // Dry Mode: Water Shortage — a top-level 0/1 switch (a sibling of waterLacksState, not part of
+    // the dryingMode map). Absent on firmware without the setting: emit nothing then.
+    if (r.waterShortageDryingSwitch != null) {
+        device.sendEvent(name:"waterShortageDrying", value: asBool(r.waterShortageDryingSwitch) ? "on" : "off")
     }
 
     // Water pump cleaning cycle status (Superior 6000S exclusive — undocumented in pyvesync)

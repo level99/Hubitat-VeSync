@@ -6,7 +6,7 @@ This is a **community fork** of [NiklasGustafsson/Hubitat](https://github.com/Ni
 
 - **Levoit Vital 200S Air Purifier** (LAP-V201S) — full controls, AQ/PM2.5 sensors, timer
 - **Levoit Vital 100S Air Purifier** (LAP-V102S) — same V2 platform as Vital 200S, no light-detection feature *(v2.1)*
-- **Levoit Superior 6000S Humidifier** (LEH-S601S) — mist control, drying mode, auto-stop, water-pump cleaning, ambient temp sensor
+- **Levoit Superior 6000S Humidifier** (LEH-S601S) — mist control, wick drying (start/stop, after power-off, on water shortage), auto-stop, water-pump cleaning, ambient temp sensor
 - **Levoit Classic 300S Humidifier** (LUH-A601S) — mist 1-9, target humidity, 3-step night light *(v2.1)*
 - **Levoit OasisMist 450S Smart Humidifier** (LUH-O451S, LUH-O601S) — mist 1-9 + warm mist 0-3, auto-stop *(v2.1)*. EU variant `LUH-O451S-WEU` adds RGB color nightlight via standard Hubitat ColorControl *(v2.2)*
 - **Levoit LV600S Humidifier** (LUH-A602S, all 6 regional variants) — mist 1-9, warm mist 0-3, target humidity 30-80, auto-stop *(v2.2)*
@@ -251,20 +251,24 @@ Commands: `setSpeed`, `setMode`, `setPetMode`, `setAutoPreference`, `setRoomSize
 | autoStopReached | yes, no | Whether auto-stop is currently active |
 | dryingMode | active, paused, idle, off | Wick drying: `active` = drying now; `paused` = a cycle was stopped before it finished; `idle` = no cycle, Dry Mode: Power Off on; `off` = no cycle, Dry Mode: Power Off off |
 | dryingTimeRemain | seconds | Time remaining in drying cycle (frozen while paused) |
+| waterShortageDrying | on, off | Dry Mode: Water Shortage: dry the wick automatically when the water tank runs out (separate from Dry Mode: Power Off). Unset if the humidifier does not report it |
 | pumpCleanStatus | cleaning, idle | Water pump self-clean cycle |
 | pumpCleanRemain | seconds | Time remaining in clean cycle |
 | wickFilterLife | 0-100 | Wick filter life (%) |
 | timerRemain | seconds | Auto-off timer remaining |
 | info | HTML | Tile summary |
 
-Commands: `setMode` (auto/manual/sleep/humidity), `setMistLevel`, `setTargetHumidity`, `setDisplay`, `setChildLock`, `setAutoStop`, `setDryingMode`, `startDrying`, `stopDrying`, `toggle`.
+Commands: `setMode` (auto/manual/sleep/humidity), `setMistLevel`, `setTargetHumidity`, `setDisplay`, `setChildLock`, `setAutoStop`, `setDryingMode`, `setWaterShortageDrying`, `startDrying`, `stopDrying`, `toggle`.
 
 Wick drying:
 - `startDrying` starts a drying cycle. Its optional Cycle is "2 hours" or "30 minutes"; left blank, it uses the unit's last cycle length (2 hours if none is known). The humidifier turns itself on to dry, whether it was off or on.
 - `stopDrying` pauses a running cycle (`dryingMode` becomes `paused`) and leaves the humidifier **off**, even if it was humidifying before the cycle started; `switch` reads `off` right away. `stopDrying` checks the humidifier's current state before sending anything (if that check gets no answer, it goes by the last state it knows). When no cycle is running (paused or done, including one ended or paused in the VeSync app), it sends nothing and logs why: VeSync accepts the same stop with no cycle running and turns the humidifier off. Within 3 minutes of a `startDrying` the stop is sent anyway, because the humidifier can take a moment to report the new cycle.
 - Turning the humidifier off, or changing its mode, during a cycle pauses the cycle (`dryingMode` becomes `paused`; after a mode change the humidifier stays on). Turning it on or changing the mist level during a cycle leaves the cycle running, unless the humidifier is in sleep mode: a mist level change first switches it to manual mode, which pauses the cycle.
 - If VeSync refuses a new cycle, `startDrying` reports it as a failure carrying VeSync's own code and message, and changes nothing.
-- `setDryingMode` (on/off) sets the app's "Dry Mode: Power Off" option: automatic drying after the humidifier is turned off. It does not start a cycle.
+- The app has two automatic drying options, each with its own command:
+  - `setDryingMode` (on/off) sets "Dry Mode: Power Off": dry the wick **after the humidifier is turned off**. Its state shows in `dryingMode` (`idle` when on, `off` when off, while no cycle runs).
+  - `setWaterShortageDrying` (on/off) sets "Dry Mode: Water Shortage": dry the wick **when the water tank runs out**. Its state shows in `waterShortageDrying`.
+  - Neither starts a cycle by itself; `startDrying` does that.
 - While a cycle runs, VeSync reports the humidifier as powered on, so `switch` reads `on`. To tell drying from humidifying in a rule, check `dryingMode` is `active`. While drying, `mistLevel` reads 0 and the info tile shows the mist as off; `virtualLevel` and `level` keep the mist setpoint, as they do while the humidifier is off.
 
 ### Classic 300S Humidifier (LUH-A601S) *— v2.1 preview*

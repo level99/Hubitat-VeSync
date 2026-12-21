@@ -7208,6 +7208,41 @@ class TestIsBehavioralOnoffSetter:
             f"got: {result}"
         )
 
+    # canonOnOff emit form with a payload that is not `? 1 : 0` (a boolean body):
+    # must-catch, or the setter is never checked for its BP24 comment.
+    def test_canononoff_setter_with_boolean_payload_classified_setter(self):
+        body = (
+            'def setWaterShortageDrying(onOff) {\n'
+            '    if (!requireNonEmptyEnum(onOff, "setWaterShortageDrying")) return false\n'
+            '    String val = (onOff as String).trim().toLowerCase()\n'
+            '    String canon = canonOnOff(val)\n'
+            '    if (device.currentValue("waterShortageDrying") == canon) return true\n'
+            '    Boolean v = (canon == "on")\n'
+            '    def resp = hubBypass("setWaterShortageDrying", [waterShortageDryingSwitch: v], "t")\n'
+            '    if (httpOk(resp)) device.sendEvent(name:"waterShortageDrying", value: canon)\n'
+            '}\n'
+        )
+        result = self._is_setter('setWaterShortageDrying', body)
+        assert result is True, (
+            "a canonOnOff setter with a boolean payload must be classified True, "
+            f"got: {result}"
+        )
+
+    # Must-not-catch: a mode setter whose emitted var comes from another helper.
+    def test_mode_setter_emitting_other_helper_value_not_setter(self):
+        body = (
+            'def setMode(mode) {\n'
+            '    String m = (mode as String).trim().toLowerCase()\n'
+            '    String api = canonMode(m)\n'
+            '    def resp = hubBypass("setHumidityMode", [workMode: api], "t")\n'
+            '    if (httpOk(resp)) device.sendEvent(name:"mode", value: api)\n'
+            '}\n'
+        )
+        result = self._is_setter('setMode', body)
+        assert result is False, (
+            f"a mode setter must not be classified as an on/off setter, got: {result}"
+        )
+
 
 # ---------------------------------------------------------------------------
 # Verifier internals — find_safeintarg_command_methods (bp26)
@@ -7358,6 +7393,61 @@ class TestIsOnoffEmitting:
             '}\n'
         )
         assert self._emit(body) is False
+
+    # Shape (d): X = canonOnOff(...). Must-catch: before it, every setter written in the
+    # blessed BP25 helper form was outside the C3 check's scope.
+    def test_identifier_via_canononoff_emitting(self):
+        """sendEvent emits var assigned from canonOnOff() → emitting."""
+        body = (
+            'def setWaterShortageDrying(onOff) {\n'
+            '    String val = (onOff as String).trim().toLowerCase()\n'
+            '    String canon = canonOnOff(val)\n'
+            '    Boolean v = (canon == "on")\n'
+            '    def resp = hubBypass("setWaterShortageDrying", [waterShortageDryingSwitch: v], "t")\n'
+            '    if (httpOk(resp)) device.sendEvent(name:"waterShortageDrying", value: canon)\n'
+            '}\n'
+        )
+        assert self._emit(body) is True
+
+    def test_identifier_via_other_helper_not_emitting(self):
+        """Must-not-catch: a var assigned from a different helper (a mode mapper) → not emitting."""
+        body = (
+            'def setMode(mode) {\n'
+            '    String m = canonMode(mode)\n'
+            '    device.sendEvent(name:"mode", value: m)\n'
+            '}\n'
+        )
+        assert self._emit(body) is False
+
+    def test_canononoff_on_a_different_var_not_emitting(self):
+        """Must-not-catch: canonOnOff assigns one var, sendEvent emits another (a mode string)."""
+        body = (
+            'def setMode(mode, onOff) {\n'
+            '    String canon = canonOnOff(onOff)\n'
+            '    String m = mode as String\n'
+            '    device.sendEvent(name:"mode", value: m)\n'
+            '}\n'
+        )
+        assert self._emit(body) is False
+
+    def test_ungated_canononoff_setter_classified_neither(self):
+        """
+        Must-catch end to end: a canonOnOff setter with no C3 gate and no rationale is in
+        scope and classified NEITHER (the check's failing verdict).
+        """
+        from check_c3_gate_coverage import is_behavioral_onoff_setter, classify
+        src = (
+            'def setWaterShortageDrying(onOff) {\n'
+            '    if (!requireNonEmptyEnum(onOff, "setWaterShortageDrying")) return false\n'
+            '    String val = (onOff as String).trim().toLowerCase()\n'
+            '    String canon = canonOnOff(val)\n'
+            '    Boolean v = (canon == "on")\n'
+            '    def resp = hubBypass("setWaterShortageDrying", [waterShortageDryingSwitch: v], "t")\n'
+            '    if (httpOk(resp)) device.sendEvent(name:"waterShortageDrying", value: canon)\n'
+            '}\n'
+        )
+        assert is_behavioral_onoff_setter('setWaterShortageDrying', src, src) is True
+        assert classify(src, 0, src) == "NEITHER"
 
     def test_resolve_delegate_callee_body_same_file(self):
         """_resolve_delegate_callee_body resolves a doSet* callee in the same source."""

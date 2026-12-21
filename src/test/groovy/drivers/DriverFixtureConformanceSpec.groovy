@@ -169,6 +169,9 @@ class DriverFixtureConformanceSpec extends HubitatSpec {
             start_drying_30_minutes: [off: true, call: { d -> d.startDrying("30 minutes") }],
             // stopDrying is sent only while a cycle runs (with none, it would turn the unit off).
             stop_drying:             [state: [lastDryingMode: "active"], call: { d -> d.stopDrying() }],
+            // exact: the body is a boolean, not the 0/1 the other switches send.
+            turn_on_water_shortage_drying:  [exact: true, call: { d -> d.setWaterShortageDrying("on") }],
+            turn_off_water_shortage_drying: [exact: true, call: { d -> d.setWaterShortageDrying("off") }],
             update:                  [call: { d -> d.update() }],
         ]],
         "LEH-B381S-WUS.yaml": [driver: "LevoitSproutHumidifier.groovy", ops: [

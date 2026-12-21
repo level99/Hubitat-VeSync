@@ -2085,4 +2085,221 @@ class LevoitSuperior6000SSpec extends HubitatSpec {
         ok == true
         dryingWrites()*.data == [[dryingLevel: 0, exitDryState: 1]]
     }
+
+    // -------------------------------------------------------------------------
+    // Dry Mode: Water Shortage (waterShortageDryingSwitch / setWaterShortageDrying)
+    // A setting of its own, separate from Dry Mode: Power Off (dryingMode.autoDryingSwitch).
+    // -------------------------------------------------------------------------
+
+    private List<Map> waterShortageWrites() {
+        testParent.allRequests.findAll { it.method == "setWaterShortageDrying" }
+    }
+
+    @Unroll
+    def "status waterShortageDryingSwitch #raw reports waterShortageDrying '#expected'"() {
+        when:
+        driver.applyStatus(humidifierStatusEnvelope(offStatus([waterShortageDryingSwitch: raw])))
+
+        then:
+        lastEventValue("waterShortageDrying") == expected
+
+        where:
+        raw   | expected
+        0     | "off"
+        1     | "on"
+        true  | "on"
+        false | "off"
+    }
+
+    def "a status without waterShortageDryingSwitch emits no waterShortageDrying event"() {
+        when:
+        driver.applyStatus(humidifierStatusEnvelope(offStatus()))
+
+        then:
+        testDevice.allEvents("waterShortageDrying").isEmpty()
+    }
+
+    def "live capture: Water Shortage off reads 'off' even though Dry Mode: Power Off is on"() {
+        given: "the live status: waterShortageDryingSwitch 0, dryingMode.autoDryingSwitch 1, a paused cycle"
+        def deviceData = loadYamlFixture("LEH-S601S.yaml").responses.device_off_live_2026_12_20 as Map
+
+        when:
+        driver.applyStatus(humidifierStatusEnvelope(deviceData))
+
+        then: "the two drying settings are read from their own fields"
+        lastEventValue("waterShortageDrying") == "off"
+        lastEventValue("dryingMode") == "paused"
+
+        and: "the rest of the capture still parses"
+        lastEventValue("switch") == "off"
+        lastEventValue("water") == "empty"
+        lastEventValue("humidity") == 30
+    }
+
+    @Unroll
+    def "setWaterShortageDrying('#input') sends {waterShortageDryingSwitch: #expected} (boolean), emits '#canon', never calls on()"() {
+        given: "the device is off and the setting is not yet known"
+        settings.descriptionTextEnable = true
+        testDevice.events.add([name: "switch", value: "off"])
+        state.remove("turningOn")
+        testParent.allRequests.clear()
+
+        when:
+        def ok = driver.setWaterShortageDrying(input)
+
+        then: "exactly one write, with a boolean body"
+        ok == true
+        waterShortageWrites().size() == 1
+        waterShortageWrites()[0].data == [waterShortageDryingSwitch: expected]
+        waterShortageWrites()[0].data.waterShortageDryingSwitch instanceof Boolean
+
+        and: "the attribute carries the canonical value"
+        lastEventValue("waterShortageDrying") == canon
+        testLog.infos.any { it.contains("Dry Mode: Water Shortage set: ${canon}") }
+
+        and: "BP24 NO-ON: the device was not powered on"
+        testParent.allRequests.findAll { it.method == "setSwitch" }.isEmpty()
+
+        where:
+        input    | expected | canon
+        "on"     | true     | "on"
+        "ON"     | true     | "on"
+        " true " | true     | "on"
+        "1"      | true     | "on"
+        "yes"    | true     | "on"
+        "off"    | false    | "off"
+        "OFF"    | false    | "off"
+        "false"  | false    | "off"
+        "0"      | false    | "off"
+        "no"     | false    | "off"
+    }
+
+    def "setWaterShortageDrying(null) logs a WARN, sends nothing and returns false (BP18)"() {
+        given:
+        testParent.allRequests.clear()
+
+        when:
+        def ok = driver.setWaterShortageDrying(null)
+
+        then:
+        ok == false
+        waterShortageWrites().isEmpty()
+        testLog.warns.any { it.contains("setWaterShortageDrying") && it.contains("null") }
+        testDevice.allEvents("waterShortageDrying").isEmpty()
+    }
+
+    @Unroll
+    def "setWaterShortageDrying('#blank') is a silent no-op (blank Rule Machine slot)"() {
+        given:
+        settings.descriptionTextEnable = true
+        testParent.allRequests.clear()
+        int infosBefore = testLog.infos.size()
+
+        when:
+        def ok = driver.setWaterShortageDrying(blank)
+
+        then:
+        ok == false
+        waterShortageWrites().isEmpty()
+        testLog.infos.size() == infosBefore
+        testDevice.allEvents("waterShortageDrying").isEmpty()
+
+        where:
+        blank << ["", "   "]
+    }
+
+    @Unroll
+    def "setWaterShortageDrying('#input') is suppressed when waterShortageDrying already reads '#current' (C3)"() {
+        given:
+        testDevice.events.add([name: "waterShortageDrying", value: current])
+        testParent.allRequests.clear()
+
+        when:
+        def ok = driver.setWaterShortageDrying(input)
+
+        then:
+        ok == true
+        waterShortageWrites().isEmpty()
+
+        where:
+        current | input
+        "on"    | "on"
+        "on"    | "true"
+        "off"   | "OFF"
+        "off"   | "0"
+    }
+
+    def "setWaterShortageDrying('on') when it reads 'off' is sent (C3 passes a real change)"() {
+        given:
+        testDevice.events.add([name: "waterShortageDrying", value: "off"])
+        testParent.allRequests.clear()
+
+        when:
+        driver.setWaterShortageDrying("on")
+
+        then:
+        waterShortageWrites()*.data == [[waterShortageDryingSwitch: true]]
+        lastEventValue("waterShortageDrying") == "on"
+    }
+
+    @Unroll
+    def "a failed setWaterShortageDrying (#why) returns false, leaves the attribute unchanged and records the error"() {
+        given: "the setting reads off"
+        settings.descriptionTextEnable = true
+        testDevice.events.add([name: "waterShortageDrying", value: "off"])
+        testParent.requestResponses = [reply]
+        testParent.allRequests.clear()
+        int eventsBefore = testDevice.allEvents("waterShortageDrying").size()
+
+        when:
+        def ok = driver.setWaterShortageDrying("on")
+
+        then: "the write was attempted"
+        waterShortageWrites().size() == 1
+
+        and: "it failed without flipping the attribute"
+        ok == false
+        testDevice.allEvents("waterShortageDrying").size() == eventsBefore
+        lastEventValue("waterShortageDrying") == "off"
+        !testLog.infos.any { it.contains("Dry Mode: Water Shortage set") }
+
+        and: "exactly these errors were logged: httpOk's cause (when it reports one), then the failure line with VeSync's refusal detail only when VeSync replied"
+        testLog.errors == expectedErrors
+
+        and: "the failure line was recorded"
+        ((state.errorHistory ?: [:]) as Map).values().flatten().any { (it as Map).msg?.toString() == expectedErrors.last() }
+
+        where:
+        why                     | reply                                                                                      | expectedErrors
+        // httpOk logs an inner refusal at DEBUG only, so the failure line is the only error.
+        "VeSync result code -1" | TestParent.innerErrorResponse()                                                            | ["Water shortage drying write failed (VeSync result code -1)"]
+        "top-level refusal"     | [status: 200, data: [code: 11000000, msg: "request refused", result: null, traceId: "t"]]  | ["HTTP 200, outer code 11000000",
+                                                                                                                                  "Water shortage drying write failed (VeSync top-level code 11000000, msg: request refused)"]
+        // No VeSync reply: nothing is appended to the failure line.
+        "HTTP 500"              | TestParent.httpErrorResponse(500)                                                          | ["HTTP 500", "Water shortage drying write failed"]
+    }
+
+    def "setWaterShortageDrying refused because the device is off (BP29) logs one WARN, no ERROR, records nothing"() {
+        given: "the setting reads off; VeSync replies BYPASS_DEVICE_IS_OFF (inner 11005000)"
+        settings.descriptionTextEnable = true
+        testDevice.events.add([name: "waterShortageDrying", value: "off"])
+        testParent.requestResponses = [[status: 200, data: [code: 0, msg: "request success",
+                                                            result: [code: 11005000, traceId: "t"], traceId: "t"]]]
+        testParent.allRequests.clear()
+
+        when:
+        def ok = driver.setWaterShortageDrying("on")
+
+        then: "the write was attempted and failed"
+        waterShortageWrites().size() == 1
+        ok == false
+
+        and: "one WARN, no ERROR, nothing recorded"
+        testLog.warns.findAll { it.contains("Water shortage drying write failed") && it.contains("device is off") }.size() == 1
+        testLog.errors.isEmpty()
+        ((state.errorHistory ?: [:]) as Map).values().flatten().isEmpty()
+
+        and: "the attribute is unchanged"
+        lastEventValue("waterShortageDrying") == "off"
+    }
 }

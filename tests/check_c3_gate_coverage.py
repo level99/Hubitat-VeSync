@@ -82,13 +82,14 @@ Scope: a method is an in-scope boolean on/off setter under ONE of two shapes:
     risk is bounded by that established convention.
 
 Bounded residual — raw-truthy-superset emit shape:
-    _is_onoff_emitting() recognizes three shapes: (a) literal "on"/"off" in
+    _is_onoff_emitting() recognizes four shapes: (a) literal "on"/"off" in
     sendEvent, (b) identifier assigned via .toLowerCase() + binary on/off
-    comparison, (c) identifier assigned via ? "on" : "off" ternary.  A fourth
-    hypothetical shape — a binary on/off setter that validates via a truthy-
-    superset list (e.g., `val in ["on","true","1","yes"]`) but emits the raw
-    normalized var without a canon ternary — is not recognized by any of the
-    three shapes and would not be enumerated by this verifier.  Zero real
+    comparison, (c) identifier assigned via ? "on" : "off" ternary, (d)
+    identifier assigned from canonOnOff(...).  A further hypothetical shape —
+    a binary on/off setter that validates via a truthy-superset list (e.g.,
+    `val in ["on","true","1","yes"]`) but emits the raw normalized var without
+    a canon ternary or canonOnOff — is not recognized by any of the four
+    shapes and would not be enumerated by this verifier.  Zero real
     instances of this shape exist in the codebase as of v2.6 post-sweep (RULE33b
     in bp25_case_sensitivity.py enforces the canon-ternary requirement on all
     set*/doSet* methods, which closes the production gap).  This residual is
@@ -227,7 +228,7 @@ def _is_onoff_emitting(body: str) -> bool:
     Return True when the method body emits an on/off-valued attribute via sendEvent,
     determined behaviorally without enumerating variable names.
 
-    Three recognized shapes:
+    Four recognized shapes:
 
     (a) sendEvent value is the string literal "on" or "off" directly.
 
@@ -248,6 +249,12 @@ def _is_onoff_emitting(body: str) -> bool:
         This shape is the re-blessed BP25 canonical pattern; the assignment
         RHS does not contain .toLowerCase() but the ternary guarantees the
         emitted value is always a canonical on/off string.
+
+    (d) sendEvent value is an identifier X assigned from the canonOnOff()
+        helper (LevoitChildBase), which returns only "on" or "off":
+            String X = canonOnOff(val)
+        This is the BP25 canonical form since the helper was extracted; without
+        it every setter written that way was invisible to this check.
     """
     val = _extract_sendEvent_value(body)
     if val is None:
@@ -277,6 +284,9 @@ def _is_onoff_emitting(body: str) -> bool:
                     return True
             # (c) Assignment via ternary producing "on"/"off" — canonical truthy pattern.
             if re.search(r'\?\s*"on"\s*:\s*"off"', rhs):
+                return True
+            # (d) Assignment from canonOnOff(), which returns only "on" or "off".
+            if re.match(r'canonOnOff\s*\(', rhs):
                 return True
 
     return False

@@ -409,14 +409,16 @@ import groovy.transform.Field
         [methodName: "getHumidifierStatus",  dataKeys: [] as Set]
     ],
     "LEH-S601S": [
-        [methodName: "setHumidityMode",      dataKeys: ["workMode"] as Set],
-        [methodName: "setTargetHumidity",    dataKeys: ["targetHumidity"] as Set],
-        [methodName: "setVirtualLevel",      dataKeys: ["levelIdx", "levelType", "virtualLevel"] as Set],
-        [methodName: "setSwitch",            dataKeys: ["powerSwitch", "switchIdx"] as Set],
-        [methodName: "setAutoStopSwitch",    dataKeys: ["autoStopSwitch"] as Set],
-        [methodName: "setDisplay",           dataKeys: ["screenSwitch"] as Set],
-        [methodName: "setDryingMode",        dataKeyVariants: [["autoDryingSwitch"] as Set, ["dryingLevel"] as Set, ["dryingLevel", "exitDryState"] as Set]],
-        [methodName: "getHumidifierStatus",  dataKeys: [] as Set]
+        [methodName: "setHumidityMode",         dataKeys: ["workMode"] as Set],
+        [methodName: "setTargetHumidity",       dataKeys: ["targetHumidity"] as Set],
+        [methodName: "setVirtualLevel",         dataKeys: ["levelIdx", "levelType", "virtualLevel"] as Set],
+        [methodName: "setSwitch",               dataKeys: ["powerSwitch", "switchIdx"] as Set],
+        [methodName: "setAutoStopSwitch",       dataKeys: ["autoStopSwitch"] as Set],
+        [methodName: "setDisplay",              dataKeys: ["screenSwitch"] as Set],
+        [methodName: "setDryingMode",           dataKeyVariants: [["autoDryingSwitch"] as Set, ["dryingLevel"] as Set, ["dryingLevel", "exitDryState"] as Set]],
+        [methodName: "getHumidifierStatus",     dataKeys: [] as Set],
+        // pyvesync vendored LEH-S601S.yaml has setDryingMode only with autoDryingSwitch (Dry Mode: Power Off). The drying-cycle start {dryingLevel} and stop {dryingLevel, exitDryState} payloads were live-verified on an LEH-S601S-WUS on 2026-12-13 (every request replied code 0); this entry keeps all three key-sets valid. setWaterShortageDrying {waterShortageDryingSwitch: bool} (Dry Mode: Water Shortage) follows the VeSync app's request and is not in pyvesync.
+        [methodName: "setWaterShortageDrying",  dataKeys: ["waterShortageDryingSwitch"] as Set]
     ],
     "LPF-R423S": [
         [methodName: "setLevel",              dataKeys: ["levelIdx", "levelType", "manualSpeedLevel"] as Set],
@@ -644,6 +646,14 @@ import groovy.transform.Field
                     snap.dryingMode.dryingRemain = (data.dryingLevel == 1) ? 7200 : 1800
                     snap.powerSwitch = 1
                 }
+            }
+        },
+        // LEH-S601S Dry Mode: Water Shortage: the request carries a boolean; the status reports a
+        // top-level 0/1 waterShortageDryingSwitch.
+        "setWaterShortageDrying": { Map snap, Map data ->
+            if (data?.containsKey("waterShortageDryingSwitch")) {
+                def w = data.waterShortageDryingSwitch
+                snap.waterShortageDryingSwitch = (w == true || w == 1) ? 1 : 0
             }
         },
         // LEH-B381S (Sprout) nightlight: {brightness, colorTemperature, nightLightSwitch}

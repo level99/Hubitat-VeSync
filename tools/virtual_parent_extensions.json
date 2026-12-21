@@ -33,9 +33,10 @@
   },
 
   "LEH-S601S": {
-    "_comment": "pyvesync vendored LEH-S601S.yaml has setDryingMode only with autoDryingSwitch (Dry Mode: Power Off). The drying-cycle start {dryingLevel} and stop {dryingLevel, exitDryState} payloads were live-verified on an LEH-S601S-WUS on 2026-12-13 (every request replied code 0); this entry keeps all three key-sets valid.",
+    "_comment": "pyvesync vendored LEH-S601S.yaml has setDryingMode only with autoDryingSwitch (Dry Mode: Power Off). The drying-cycle start {dryingLevel} and stop {dryingLevel, exitDryState} payloads were live-verified on an LEH-S601S-WUS on 2026-12-13 (every request replied code 0); this entry keeps all three key-sets valid. setWaterShortageDrying {waterShortageDryingSwitch: bool} (Dry Mode: Water Shortage) follows the VeSync app's request and is not in pyvesync.",
     "method_extensions": [
-      {"method": "setDryingMode", "dataKeyVariants": [["autoDryingSwitch"], ["dryingLevel"], ["dryingLevel", "exitDryState"]]}
+      {"method": "setDryingMode", "dataKeyVariants": [["autoDryingSwitch"], ["dryingLevel"], ["dryingLevel", "exitDryState"]]},
+      {"method": "setWaterShortageDrying", "dataKeys": ["waterShortageDryingSwitch"]}
     ]
   },
 

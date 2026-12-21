@@ -136,6 +136,24 @@ requests:
       method: setDryingMode
       source: APP
 
+  # Dry Mode: Water Shortage (dry the wick when the tank runs out). Not in pyvesync; follows the
+  # VeSync app's request shape (a BOOLEAN body, unlike the 0/1 of the other switches).
+  # Live-verified 2026-12-20 on an LEH-S601S-WUS (unit off, tank empty): on and off both returned
+  # code 0, and the next status read back waterShortageDryingSwitch 1, then 0.
+  turn_on_water_shortage_drying:
+    payload:
+      data:
+        waterShortageDryingSwitch: true
+      method: setWaterShortageDrying
+      source: APP
+
+  turn_off_water_shortage_drying:
+    payload:
+      data:
+        waterShortageDryingSwitch: false
+      method: setWaterShortageDrying
+      source: APP
+
   update:
     payload:
       data: {}
@@ -355,6 +373,49 @@ responses:
       cleanStatus: 0
       remainTime: 0
       totalTime: 3600
+
+  # Live capture from an LEH-S601S-WUS (2026-12-20, unit off, app showing Dry Mode: Water Shortage
+  # off). Carries the full current field set, including fields the driver does not read.
+  # waterShortageDryingSwitch is top-level (a sibling of waterLacksState), not inside dryingMode.
+  device_off_live_2026_12_20:
+    screenState: 0
+    autoStopState: 0
+    workMode: manual
+    totalWorkTime: 27118020
+    autoStopSwitch: 1
+    autoPreference: 1
+    errorCode: 0
+    sensorContent:
+      sensorStatus: noDevices
+    scheduleCount: 4
+    maxLevelNotify: 0
+    virtualLevel: 6
+    filterLifePercent: 94
+    dryingMode:
+      dryingLevel: 1
+      autoDryingSwitch: 1
+      dryingRemain: 7200
+      dryingState: 2
+    waterTankLifted: 0
+    waterLacksState: 1
+    screenSwitch: 1
+    supportCalibrationSensors: [humidity]
+    temperature: 707
+    humidity: 30
+    childLockSwitch: 1
+    targetHumidity: 30
+    timerRemain: 0
+    waterPump:
+      cleanStatus: 0
+      totalTime: 65
+      remainTime: 0
+    humidityPreference: 1
+    powerSwitch: 0
+    afterDryLastHumidityTime: 1797332705
+    lastDryingCompletedTime: 1797330606
+    waterShortageDryingSwitch: 0
+    isSupportSensor: 1
+    mistLevel: 2
 
 # Full bypassV2 replies (before the envelope peel) for refusal shapes the driver must treat as a
 # failed command, not a success.
