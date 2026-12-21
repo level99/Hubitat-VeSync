@@ -24,6 +24,7 @@ Items for the next release because they're internally actionable (no external bl
 
 ### Troubleshooting
 
+- **Keep VeSync's own reason when a command fails, on every driver.** A failed command logs an error and records it for diagnostics, but for most commands the record holds only the driver's own label (for example "Mode write failed: manual"), not the code and message VeSync replied with, so the cause (device offline, tank removed, refused in sleep mode) is lost. The Superior 6000S drying commands already attach it. Plan: attach VeSync's reply to every failure record, with a lint rule so new commands can't leave it out.
 - **A per-device "send raw request" command for diagnosing untested models.** Lets an owner send one request to their own device and post the logged reply, so a new model or a renamed VeSync field can be checked without a test driver. Refuses unless a "developer commands" preference is on (off by default), because Hubitat shows every declared command on the device page and to Rule Machine, Maker API and dashboards. Sends only to that device, through the existing child request path, with replies logged through the usual redaction; no parent-level version, because that could reach account endpoints.
 
 ---
