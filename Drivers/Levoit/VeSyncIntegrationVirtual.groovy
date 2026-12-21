@@ -1243,6 +1243,8 @@ private Map canonicalDefaultState(String fixtureName) {
             copy = new HashMap(V2_HUMIDIFIER_DEFAULT_STATE)
             // Deep-copy dryingMode sub-map (present in LEH-S601S seed)
             copy.dryingMode = new HashMap(V2_HUMIDIFIER_DEFAULT_STATE.dryingMode ?: [:])
+            // Dry Mode: Water Shortage is a Superior 6000S setting; no other model reports it.
+            if (fixtureName != "LEH-S601S") copy.remove("waterShortageDryingSwitch")
             // LEH-B381S override: Sprout Humidifier (mist 1-2; nightlight; dual filter)
             if (fixtureName == "LEH-B381S") {
                 copy.mistLevel = 2

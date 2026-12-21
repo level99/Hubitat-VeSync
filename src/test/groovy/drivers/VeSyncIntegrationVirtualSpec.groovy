@@ -955,6 +955,24 @@ class VeSyncIntegrationVirtualSpec extends HubitatSpec {
     }
 
     @Unroll
+    def "a freshly spawned #fixture has no waterShortageDryingSwitch (Superior 6000S only)"() {
+        given:
+        state.realParentDetected = false
+
+        when:
+        driver.spawnFromFixture(fixture, "NoWater")
+        String dni = "VirtualVeSync-${fixture}-NoWater"
+
+        then:
+        state.fixtureSnapshots[dni] != null
+        !state.fixtureSnapshots[dni].containsKey("waterShortageDryingSwitch")
+        !driver.synthesizeStatusResponse(dni, fixture).result.result.containsKey("waterShortageDryingSwitch")
+
+        where:
+        fixture << ["LEH-B381S", "LUH-A603S-WUS", "LUH-M101S-WUS"]
+    }
+
+    @Unroll
     def "setWaterShortageDrying {waterShortageDryingSwitch: #sent} sets status #expected and validates"() {
         given:
         state.realParentDetected = false
