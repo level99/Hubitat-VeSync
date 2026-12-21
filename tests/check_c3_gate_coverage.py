@@ -264,7 +264,7 @@ def _is_onoff_emitting(body: str) -> bool:
     if val in ('"on"', '"off"', "'on'", "'off'"):
         return True
 
-    # (b) and (c): Identifier — trace assignment shape.
+    # (b), (c) and (d): Identifier — trace assignment shape.
     # Match bare identifiers (Groovy variable names) only.
     if re.match(r'^[a-zA-Z_]\w*$', val):
         assign_re = re.compile(

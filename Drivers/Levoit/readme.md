@@ -251,7 +251,7 @@ Commands: `setSpeed`, `setMode`, `setPetMode`, `setAutoPreference`, `setRoomSize
 | autoStopReached | yes, no | Whether auto-stop is currently active |
 | dryingMode | active, paused, idle, off | Wick drying: `active` = drying now; `paused` = a cycle was stopped before it finished; `idle` = no cycle, Dry Mode: Power Off on; `off` = no cycle, Dry Mode: Power Off off |
 | dryingTimeRemain | seconds | Time remaining in drying cycle (frozen while paused) |
-| waterShortageDrying | on, off | Dry Mode: Water Shortage: dry the wick automatically when the water tank runs out (separate from Dry Mode: Power Off). Unset if the humidifier does not report it |
+| waterShortageDrying | on, off | Dry Mode: Water Shortage: dry the wick automatically when the water tank runs out (separate from Dry Mode: Power Off). Stays unset until the humidifier reports it or you use Set Water Shortage Drying |
 | pumpCleanStatus | cleaning, idle | Water pump self-clean cycle |
 | pumpCleanRemain | seconds | Time remaining in clean cycle |
 | wickFilterLife | 0-100 | Wick filter life (%) |

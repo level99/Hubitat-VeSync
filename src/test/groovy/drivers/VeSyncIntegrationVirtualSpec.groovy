@@ -939,6 +939,66 @@ class VeSyncIntegrationVirtualSpec extends HubitatSpec {
         state.injectInnerCode == null
     }
 
+    // LEH-S601S Dry Mode: Water Shortage. The request body is a boolean (live-verified
+    // 2026-12-20); the status reports a top-level 0/1 waterShortageDryingSwitch.
+    def "a freshly spawned LEH-S601S reports waterShortageDryingSwitch 0 in its first status"() {
+        given:
+        state.realParentDetected = false
+
+        when:
+        driver.spawnFromFixture("LEH-S601S", "WaterSeed")
+        String dni = "VirtualVeSync-LEH-S601S-WaterSeed"
+
+        then:
+        state.fixtureSnapshots[dni].waterShortageDryingSwitch == 0
+        driver.synthesizeStatusResponse(dni, "LEH-S601S").result.result.waterShortageDryingSwitch == 0
+    }
+
+    @Unroll
+    def "setWaterShortageDrying {waterShortageDryingSwitch: #sent} sets status #expected and validates"() {
+        given:
+        state.realParentDetected = false
+        driver.spawnFromFixture("LEH-S601S", "Water-${sent}")
+        String dni = "VirtualVeSync-LEH-S601S-Water-${sent}"
+        def child = childRegistry[dni]
+        // start from the opposite value so the write is observable
+        Map snap = new HashMap(state.fixtureSnapshots[dni])
+        snap.waterShortageDryingSwitch = expected == 1 ? 0 : 1
+        state.fixtureSnapshots = new HashMap(state.fixtureSnapshots) + [(dni): snap]
+        testLog.reset()
+
+        when:
+        driver.sendBypassRequest(child, [method: "setWaterShortageDrying", source: "APP",
+                                         data: [waterShortageDryingSwitch: sent]], { r -> })
+
+        then: "the snapshot and the next status carry the 0/1 value"
+        state.fixtureSnapshots[dni].waterShortageDryingSwitch == expected
+        driver.synthesizeStatusResponse(dni, "LEH-S601S").result.result.waterShortageDryingSwitch == expected
+
+        and: "the {waterShortageDryingSwitch} key-set validates: no mismatch ERROR"
+        testLog.errors.isEmpty()
+
+        where:
+        sent  | expected
+        true  | 1
+        false | 0
+    }
+
+    def "setWaterShortageDrying with a wrong key-set logs a mismatch ERROR"() {
+        given:
+        state.realParentDetected = false
+        driver.spawnFromFixture("LEH-S601S", "WaterBadKeys")
+        def child = childRegistry["VirtualVeSync-LEH-S601S-WaterBadKeys"]
+        testLog.reset()
+
+        when: "the 0|1 switch-style key used by other Superior settings is sent instead"
+        driver.sendBypassRequest(child, [method: "setWaterShortageDrying", source: "APP",
+                                         data: [autoDryingSwitch: 1]], { r -> })
+
+        then:
+        testLog.errors.any { it.contains("mismatch") && it.contains("setWaterShortageDrying") }
+    }
+
     // -------------------------------------------------------------------------
     // Test 11: fan — LTF-F422S (Tower Fan)
     // -------------------------------------------------------------------------

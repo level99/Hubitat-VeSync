@@ -128,8 +128,9 @@ V201S response fields (top-level): `powerSwitch, workMode, fanSpeedLevel (255 wh
 | Dry Mode: Power Off (auto-dry after power-off) | `setDryingMode` | `{autoDryingSwitch: 0\|1}` |
 | Start drying cycle | `setDryingMode` | `{dryingLevel: 1\|2}` (1 ≈ 2 h, 2 ≈ 30 min; the unit powers itself on; live-verified, not in pyvesync) |
 | Stop drying cycle | `setDryingMode` | `{dryingLevel: 0, exitDryState: 1}` (pauses; the unit ends off; live-verified) |
+| Dry Mode: Water Shortage (auto-dry when the tank runs out) | `setWaterShortageDrying` | `{waterShortageDryingSwitch: true\|false}` (a BOOLEAN body, unlike the 0\|1 switches above; the status reports 0/1; live-verified 2026-12-20, not in pyvesync) |
 
-LEH-S601S response fields: `powerSwitch, workMode, humidity, targetHumidity, mistLevel, virtualLevel, waterLacksState, waterTankLifted, autoStopSwitch, autoStopState, screenState, screenSwitch, autoPreference, filterLifePercent, childLockSwitch, temperature (F×10), timerRemain, dryingMode {dryingState (0=done, 1=drying, 2=paused — BP8), autoDryingSwitch, dryingLevel, dryingRemain}, waterPump {cleanStatus, remainTime, totalTime}`.
+LEH-S601S response fields: `powerSwitch, workMode, humidity, targetHumidity, mistLevel, virtualLevel, waterLacksState, waterTankLifted, waterShortageDryingSwitch (top-level, 0/1), autoStopSwitch, autoStopState, screenState, screenSwitch, autoPreference, filterLifePercent, childLockSwitch, temperature (F×10), timerRemain, dryingMode {dryingState (0=done, 1=drying, 2=paused — BP8), autoDryingSwitch, dryingLevel, dryingRemain}, waterPump {cleanStatus, remainTime, totalTime}`.
 
 #### Core line (200S/300S/400S/600S)
 

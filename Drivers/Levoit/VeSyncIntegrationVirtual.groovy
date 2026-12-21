@@ -241,7 +241,7 @@ import groovy.transform.Field
 //   waterLacksState, waterTankLifted, autoStopSwitch, autoStopState, screenSwitch,
 //   screenState, scheduleCount, timerRemain, errorCode, dryingMode.{dryingLevel,
 //   autoDryingSwitch, dryingState, dryingRemain}, autoPreference, childLockSwitch,
-//   filterLifePercent, temperature.
+//   filterLifePercent, temperature, waterShortageDryingSwitch (Superior 6000S only).
 @Field static final Map V2_HUMIDIFIER_DEFAULT_STATE = [
     powerSwitch    : 1,
     workMode       : "manual",
@@ -262,7 +262,8 @@ import groovy.transform.Field
     autoPreference : 1,
     childLockSwitch: 0,
     filterLifePercent: 85,
-    temperature    : 700
+    temperature    : 700,
+    waterShortageDryingSwitch: 0
 ].asImmutable()
 
 // fan seed: LTF-F422S device_on_normal_speed5
@@ -417,7 +418,7 @@ import groovy.transform.Field
         [methodName: "setDisplay",              dataKeys: ["screenSwitch"] as Set],
         [methodName: "setDryingMode",           dataKeyVariants: [["autoDryingSwitch"] as Set, ["dryingLevel"] as Set, ["dryingLevel", "exitDryState"] as Set]],
         [methodName: "getHumidifierStatus",     dataKeys: [] as Set],
-        // pyvesync vendored LEH-S601S.yaml has setDryingMode only with autoDryingSwitch (Dry Mode: Power Off). The drying-cycle start {dryingLevel} and stop {dryingLevel, exitDryState} payloads were live-verified on an LEH-S601S-WUS on 2026-12-13 (every request replied code 0); this entry keeps all three key-sets valid. setWaterShortageDrying {waterShortageDryingSwitch: bool} (Dry Mode: Water Shortage) follows the VeSync app's request and is not in pyvesync.
+        // pyvesync vendored LEH-S601S.yaml has setDryingMode only with autoDryingSwitch (Dry Mode: Power Off). The drying-cycle start {dryingLevel} and stop {dryingLevel, exitDryState} payloads were live-verified on an LEH-S601S-WUS on 2026-12-13 (every request replied code 0); the setDryingMode entry keeps all three key-sets valid. setWaterShortageDrying {waterShortageDryingSwitch: bool} (Dry Mode: Water Shortage) follows the VeSync app's request (not in pyvesync) and was live-verified on 2026-12-20.
         [methodName: "setWaterShortageDrying",  dataKeys: ["waterShortageDryingSwitch"] as Set]
     ],
     "LPF-R423S": [

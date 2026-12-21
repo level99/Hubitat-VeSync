@@ -2119,6 +2119,22 @@ class LevoitSuperior6000SSpec extends HubitatSpec {
         testDevice.allEvents("waterShortageDrying").isEmpty()
     }
 
+    def "the virtual parent's first status for a fresh LEH-S601S reports waterShortageDrying 'off'"() {
+        given: "the virtual test parent, which hands a spawned child synthesizeStatusResponse(...) on spawn"
+        def vp = loadDriverClass("Drivers/Levoit/VeSyncIntegrationVirtual.groovy").getDeclaredConstructor().newInstance()
+        Map vpState = [:]
+        vp.metaClass.getState = { -> vpState }
+        vp.metaClass.getSettings = { -> [:] }
+        vp.metaClass.getLog = { -> testLog }
+        Map firstStatus = vp.synthesizeStatusResponse("VirtualVeSync-LEH-S601S-Fresh", "LEH-S601S")
+
+        when: "the child's first poll, the way the virtual parent delivers it"
+        driver.update(firstStatus, null)
+
+        then:
+        lastEventValue("waterShortageDrying") == "off"
+    }
+
     def "live capture: Water Shortage off reads 'off' even though Dry Mode: Power Off is on"() {
         given: "the live status: waterShortageDryingSwitch 0, dryingMode.autoDryingSwitch 1, a paused cycle"
         def deviceData = loadYamlFixture("LEH-S601S.yaml").responses.device_off_live_2026_12_20 as Map
