@@ -638,6 +638,8 @@ Covers LPF-R432S-AEU, LPF-R432S-AUS, and LPF-R432S-AUK (UK market variant, v2.3)
 
 Commands: `setMode`, `setSpeed` (1-12), `setHorizontalOscillation`, `setVerticalOscillation`, `setHorizontalRange` (left + right), `setVerticalRange` (top + bottom), `setMute`, `setDisplay`, `setChildLock` *(v2.4)*, `setSmartCleaningReminder` *(v2.4)*, `toggle`. (No timer commands — no community-confirmed payload.)
 
+Setting a range also turns that oscillation on: `setVerticalRange` starts the up/down sweep and `setHorizontalRange` the side-to-side sweep, even if it was off. A range change sent a few seconds after the fan is switched on can time out (VeSync reports the fan as unreachable); in a rule, wait about 20 seconds after turning the fan on.
+
 ### Generic Device (any unrecognized model)
 
 When a Levoit device is discovered whose model code is not recognized (not in the Core/Vital/Superior families), it is automatically assigned the **Levoit Generic Device** driver instead of being silently skipped.
