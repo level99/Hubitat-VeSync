@@ -13,6 +13,7 @@ Items for the next release because they're internally actionable (no external bl
 ### Fixes
 
 - **The switch can flip back for one poll after an on/off command, on every device family.** A status poll fetched while a power command is still in flight can be applied after it, so the switch tile briefly shows the old state, and a quick second toggle can go the wrong way (seen live on a Tower Fan whose power-off took several seconds). Planned fix, in one shared place: ignore a poll's on/off value for a few seconds after a successful power command, and make every driver's toggle use the last commanded state.
+- **Retry a command when VeSync can't reach the device.** A command sent while a device is briefly unreachable (VeSync's device-timeout codes, e.g. a Pedestal Fan range change a few seconds after power-on) fails outright today. Planned: retry only those timeouts, a few times over about a minute with growing gaps, scheduled rather than waited on; a newer command for the same setting cancels a pending retry, and old retries are dropped. Real refusals (bad request, device off, refused in sleep mode) are never retried. Shares the write path with the switch fix above and the failure-reason item below, so build them together; then drop the readme's "wait about 20 seconds" advice for Pedestal Fan ranges.
 - **Tower and Pedestal Fan `mode` keeps showing `turbo` after a speed change until the next poll.** A speed change takes the fan out of turbo (confirmed live), so the driver can show `normal` right away.
 
 ### Device support
