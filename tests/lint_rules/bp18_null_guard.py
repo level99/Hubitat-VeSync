@@ -68,6 +68,7 @@ Exemptions: use the standard lint_config.yaml exemptions mechanism.
 import re
 from pathlib import Path
 from lint_rules._helpers import make_finding
+from lint_rules.groovy_lite import find_matching_brace, line_of
 
 # Only check .groovy driver files.
 DRIVER_DIR_FRAGMENT = "Drivers/Levoit/"
@@ -166,31 +167,6 @@ def _make_require_not_null_re(arg: str) -> re.Pattern:
     )
 
 
-def _find_method_body_end(source: str, brace_start: int) -> int:
-    """
-    Starting at ``brace_start`` (position of the opening ``{`` of a method body
-    in ``source``), walk forward counting brace depth and return the position
-    immediately after the matching closing ``}``.
-
-    Returns -1 if the body is unterminated (malformed source).
-    """
-    depth = 0
-    for i in range(brace_start, len(source)):
-        ch = source[i]
-        if ch == '{':
-            depth += 1
-        elif ch == '}':
-            depth -= 1
-            if depth == 0:
-                return i + 1  # position after the closing `}`
-    return -1
-
-
-def _line_of(source: str, pos: int) -> int:
-    """Return the 1-based line number of character position ``pos`` in ``source``."""
-    return source[:pos].count('\n') + 1
-
-
 def check_rule27_bp18_null_guard(path, raw_lines, cleaned_lines, raw_text, config, rel_base):
     """
     RULE27 (Bug Pattern #18): Fail if a set* command method uses a normalization call
@@ -220,7 +196,8 @@ def check_rule27_bp18_null_guard(path, raw_lines, cleaned_lines, raw_text, confi
 
         # The opening brace of the method body is the last char of the match.
         brace_start = m.end() - 1
-        body_end = _find_method_body_end(raw_text, brace_start)
+        close_pos = find_matching_brace(raw_text, brace_start)
+        body_end = close_pos + 1 if close_pos != -1 else -1  # position after the closing `}`
         if body_end == -1:
             # Unterminated method — skip (malformed source; compile will fail anyway)
             continue
@@ -253,7 +230,7 @@ def check_rule27_bp18_null_guard(path, raw_lines, cleaned_lines, raw_text, confi
             # Neither guard form present — FAIL
             # Compute the absolute line number for the vulnerable expression.
             abs_vuln_pos = brace_start + vuln_pos_in_body
-            vuln_line = _line_of(raw_text, abs_vuln_pos)
+            vuln_line = line_of(raw_text, abs_vuln_pos)
 
             findings.append(make_finding(
                 severity="FAIL",

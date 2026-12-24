@@ -17,7 +17,8 @@ Beyond `CLAUDE.md` (always loaded), the following docs live in the repo. **Read 
 | `CONTRIBUTING.md` | Canonical contributor onboarding — codebase tour, dev env, conventions, test runners, PR flow, preview-driver protocol. Useful for humans and AI sessions both. | **Read first when contributing.** Trigger phrases: *"contributing"*, *"how do I open a PR"*, *"contributor guide"*, *"set up dev environment"*, *"add a new device"*, *"adding a driver"*, *"running tests"*, *"lint rules"*. |
 | `ROADMAP.md` | Public roadmap — future releases, device-support tiers, speculative API questions, naming traps | Trigger phrases: *"roadmap"*, *"future release"*, *"next version"*, *"v2.X"* (where X is unshipped), *"upcoming"*, *"planned"*, *"any plans for &lt;model&gt;"*, *"what's coming"* |
 | `CHANGELOG.md` | Release-by-release change history (Keep-a-Changelog format) | Trigger phrases: *"changelog"*, *"release notes"*, *"what changed"*, *"what shipped in v2.X"* |
-| `docs/BUG-PATTERNS.md` | Canonical bug-pattern catalog (BP1–BP29): symptom, root cause, fix scope, canonical fix, lint rule, regression coverage. Single source of truth — everything else references it. | Trigger phrases: *"bug pattern"*, *"BP&lt;N&gt;"*, *"BP1"*…*"BP29"*, fixing or adding a driver bug, a finding citing a BP number, designing a lint rule for a pattern |
+| `docs/BUG-PATTERNS.md` | Canonical bug-pattern catalog: symptom, root cause, fix scope, canonical fix, lint rule, regression coverage. Single source of truth — everything else references it. | Trigger phrases: *"bug pattern"*, *"BP&lt;N&gt;"*, fixing or adding a driver bug, a finding citing a BP number, designing a lint rule for a pattern |
+| `docs/DOCS-HYGIENE.md` | Doc-integrity rules for this 100%-LLM-maintained fork (one-canonical-source, no self-revision-history, a-live-number-in-one-place, emphasis economy, graduation) + the mechanical enforcers (RULE18/RULE19/RULE20/RULE21/RULE59). | Trigger phrases: *"docs hygiene"*, *"doc drift"*, *"docverify"*, *"RULE59"*, *"where does this doc rule live"*, editing an index doc, adding a count to prose |
 | `docs/migration-from-niklas-upstream.md` | Step-by-step migration guide for users coming from the original NiklasGustafsson/Hubitat upstream | Trigger phrases: *"migration"*, *"upgrade from upstream"*, *"moving from Niklas"*, *"v1 to v2"*, *"existing devices break after install"* |
 | `docs/oauth-flow.md` | Internal-debugging reference for the v2.7+ two-stage OAuth2 login flow (pyvesync parity). Constants/state reference, fresh-install walkthrough, cross-region handling, symptom-to-root-cause troubleshooting table, diagnostic recipes for verboseDebug dumps, HTTP-layer notes (Apache HttpClient chunked + Expect:100-continue workaround). Developer/maintainer-facing only. | Trigger phrases: *"OAuth"*, *"OAuth2"*, *"two-stage login"*, *"auth flow"*, *"authentication flow"*, *"login flow"*, *"VeSync login"*, *"VeSync auth"*, *"terminalId"*, *"authorizeCode"*, *"bizToken"*, *"BP27"*, *"appVersion is too low"*, *"new device login email"*, *"app version is too low"*, *"-11012022"*, *"-11102086"*, *"-11260022"*, *"-11001000"*, *"-11201000"*, *"Stage 1"* / *"Stage 2"*, *"Apache HttpClient"* / *"chunked encoding"* / *"Expect: 100-continue"*, *"cross-region"* (login). |
 | `CODE_OF_CONDUCT.md` | Community-conduct standard (Contributor Covenant 2.1). | Trigger phrases: *"code of conduct"*, *"community rules"*, *"incident reporting"* |
@@ -29,6 +30,7 @@ Beyond `CLAUDE.md` (always loaded), the following docs live in the repo. **Read 
 | File | Purpose | When to read |
 |---|---|---|
 | `TODO.md` | **Maintainer-private working notes** — gitignored. Only present in the maintainer's local checkout. Holds in-flight scope decisions, sequencing detail, community-thread tag lists, and other content not appropriate for public repos. | **Read only if the file exists locally.** Check via `[ -f TODO.md ]` first. Trigger phrases (when present): *"todo"*, *"what's in flight"*, *"in-flight work"*, *"next steps for &lt;current release&gt;"*. |
+| `PERSONAL.md` | **This install's paths**, gitignored: `OPENCODE_QA_CLIENT` (the OpenCode direct QA client) and `QA_SCRATCH` (review scratch outside the checkout). | Before running the Flash seat (Rule 12) or `/final-review`'s external reviewers. Absent → those seats are skipped. |
 
 ### Loading discipline
 
@@ -47,12 +49,12 @@ Beyond `CLAUDE.md` (always loaded), the following docs live in the repo. **Read 
    │ Main session     │
    │ (you, the orch.) │
    └─────────┬────────┘
-             │ 1. Dispatch via Agent({subagent_type: 'vesync-driver-developer', name: 'dev', prompt: '<task>'})
+             │ 1. Dispatch via Agent({subagent_type: 'vesync-driver-developer', prompt: '<task>'})
              ▼
    ┌──────────────────┐
    │ vesync-driver-   │
    │ developer        │ ← writes code, returns diff summary
-   │ (Sonnet)         │
+   │ (Opus)           │
    └─────────┬────────┘
              │ 2. Diff returned to main
              ▼
@@ -61,13 +63,11 @@ Beyond `CLAUDE.md` (always loaded), the following docs live in the repo. **Read 
    │ summarizes diff  │
    │ briefly          │
    └─────────┬────────┘
-             │ 3. Agent({subagent_type: 'vesync-driver-qa', name: 'qa', prompt: 'Review this diff: <diff>'})
+             │ 3. Agent({subagent_type: 'vesync-driver-qa', prompt: 'Review this diff: <diff>'})
              ▼
    ┌──────────────────┐
    │ vesync-driver-qa │ ← reviews diff against bug-pattern catalog + canonical pyvesync
-   │ (Sonnet by       │   returns APPROVE or ISSUES (BLOCKING/NIT)
-   │  default; Opus   │   See "QA dispatch: model selection" below for elevation criteria
-   │  on elevation)   │
+   │ (Opus)           │   returns APPROVE or ISSUES (BLOCKING/NIT)
    └─────────┬────────┘
              │ 4. Verdict returned to main
              ▼
@@ -133,7 +133,9 @@ Beyond `CLAUDE.md` (always loaded), the following docs live in the repo. **Read 
    | >30 min | Any | Fresh dispatch (cache definitely expired) |
    | New Claude Code session | Any | Fresh dispatch |
 
-   **Resume protocol:** `SendMessage({to: '<agentId>', ...})` — addresses by **agent ID, NOT** the `name:` parameter (which is just a UI label). If `SendMessage` returns `success: false`, fresh-dispatch immediately. **Fresh re-dispatch must re-supply context** — file paths, task recap, prior findings, specific delta — since the new agent has no memory of prior rounds.
+   **Dispatch without `name`.** An `Agent` call with a `name` starts a teammate instead of a subagent: its long final report can arrive cut off, reports from agents it starts go to the main session instead of to it, and it gets no row in the agent panel. Leave `name` out of every pipeline dispatch.
+
+   **Resume protocol:** `SendMessage({to: '<agentId>', ...})`, using the agent ID the `Agent` call returned. If `SendMessage` returns `success: false`, fresh-dispatch immediately. **Fresh re-dispatch must re-supply context** — file paths, task recap, prior findings, specific delta — since the new agent has no memory of prior rounds.
 
 4. **Brief human-readable summary between rounds — but don't block on user response.** When QA or tester returns findings, output a concise summary to the main chat BEFORE forwarding to the developer. Then proceed directly to the SendMessage handoff. The user reads the summary and can interrupt if they want to redirect; otherwise the pipeline keeps flowing. Within a warm-cache pipeline, iterate without prompting unless an architectural decision, failure, or outbound action is involved. Example:
 
@@ -163,11 +165,12 @@ Beyond `CLAUDE.md` (always loaded), the following docs live in the repo. **Read 
 
     Silent skipping is a process bug. The v2.2.1 cycle had a NIT almost lost between QA round 2 and round 3 — that triggered the TaskCreate-for-multi-fix-releases discipline; this rule extends that lesson into a hard default. Bias toward fixing; require an explicit decision to defer.
 
-12. **Parallel external Flash-pair alongside QA — SHOULD, every round.** Each QA round, the orchestrator SHOULD dispatch a **Flash-tier pair** in parallel with the `vesync-driver-qa` agent, **via the non-agentic direct client** `/z/claude/bin/opencode_go_qa_client.py` (handoff §5b-pre, mandatory 2026-06-13 — NOT `opencode run`): **`deepseek-v4-flash`** (PAID Go, ~$0.033/round, 1M context, default `/zen/go/v1` base — the primary reliable voice, $/finding-dominant) **plus `deepseek-v4-flash-free`** (FREE, $0, 200K context, `--base https://opencode.ai/zen/v1` — bonus voice). The same model architecture under two context budgets surfaces different findings (bake-off 2026-06-05: ~4 unique substantive findings each). Both run concurrently with Sonnet QA in the same Bash beat; combined they're rounding-error on the Sonnet QA cost (~$0.50-1), and the distinct-family voices catch what Sonnet misses (sibling-pattern gaps, doc-vs-code drift, vacuous-guard tests). This is the *iteration-tier* analogue of the ship gate's fan-out — the Flash pair, not the full 5-pack; per-round, not per-PR. **The slower free seats (`mimo-v2.5-free`, `nemotron-3-ultra-free`) are RESERVED for the ship-gate** — Flash returns fastest, which matters at iteration cadence where every loop waits on the slowest reviewer. **Fail-safe: the client is maintainer-local (in Z:/claude/bin, not the repo)** — a 3rd-party contributor without it just runs Sonnet QA alone; gate on `test -f /z/claude/bin/opencode_go_qa_client.py` and skip the pair silently if absent.
-    - **SHOULD, not MAY.** A MAY-framed rule lets the model rationalize skipping ("small change, skip the parallel pair this round") and it silently never runs. Skipping is allowed only as an *explicit* decision (doc-only change, late-round tiny delta, paid Flash unavailable / near monthly cap), surfaced to the user — never silent omission. The FREE Flash is "best-effort dispatch" — never block the loop waiting for it to recover from a 429.
-    - **It's a `Bash` invocation, NOT a Claude sub-agent** — no agent file, no `agentId`, no `SendMessage`; fresh dispatch each round. Reuse the SAME shared external-reviewer prompt template as `/final-review` Step 4c — don't author a second prompt. Invocation (direct client, ONE HTTPS POST — none of the old `opencode run` plumbing): `uv run --no-project --python 3.12 /z/claude/bin/opencode_go_qa_client.py -m <model> [--base https://opencode.ai/zen/v1 for the FREE seat] --user-file <prompt> -a diff=<staged.diff> -a <changed-file>=<path>… -a bugpatterns=docs/BUG-PATTERNS.md > /c/tmp/qa/<out> 2>&1`. **Context is the caller's job** — stage the diff + attach the FULL changed files + convention docs (a diff-only review false-positives); the client reads the attachments itself, their bytes never enter this session. **NO `< /dev/null`, NO `timeout 2700`/exit-wedge, NO `OPENCODE_DB`, NO `--dir`/ANSI-strip** — that entire agentic gotcha pile is retired; the client exits cleanly (its own `--timeout`, default 1200s, is the ceiling) and surfaces real HTTP errors (`FreeUsageLimitError`, 404, auth) as clean text instead of hanging. Write output to `/c/tmp/qa` (off the repo / OneDrive). External-CLI invocations CANNOT live in `.claude/agents/` — dispatch inline from the orchestrator. **Co-launch the `vesync-driver-qa` Agent AND both Flash Bash calls in ONE message** (multiple tool blocks, one response) — a sub-agent dispatched alone holds the foreground turn and the Flash launches don't fire until it's force-backgrounded (the "parallel" pair sits idle); they have no dependency once the diff is staged, so fire all three together.
-    - **Reconcile across THREE voices (Sonnet QA + paid Flash + free Flash) each round:** all three clean → tester; Sonnet APPROVE + either Flash flags BLOCKING/WARN → verify against source (hallucination risk, esp. *doc-drift* claims — open the file and read the line) and if real treat as a QA finding; Sonnet ISSUES + both Flashes clean → trust Sonnet (it knows project conventions + sibling parity the externals sometimes miss); either Flash errors/auth-fails → drop that voice silently for the round, proceed with the rest; voices flag the same thing → high-confidence. **Free-Flash cap signature:** with the direct client the free daily cap surfaces as a **clean `FreeUsageLimitError`** in that seat's output (no silent hang — the client returns the real error body), so just scan for it and drop the seat for the round (resets in hours; the paid Flash draws a separate Go quota and is unaffected). No DEBUG cap-detector probe needed — that was an `opencode run`-only workaround.
-    - **Cost ceiling:** Sonnet QA + Flash pair ≈ $0.55-1.05/round (paid Flash ~$0.033 + free Flash $0). If the paid external ever exceeds the QA cost, something's wrong (wrong model tier / runaway prompt size) — escalate the architecture, don't just absorb it.
+12. **Parallel external Flash alongside QA — SHOULD, every round.** Each QA round, the orchestrator SHOULD dispatch **`deepseek-v4.1-flash`** (OpenCode Go plan, default `/zen/go/v1` base; cents per review round) in parallel with the `vesync-driver-qa` agent, **via the non-agentic OpenCode direct QA client** (`$OPENCODE_QA_CLIENT`; the maintainer's path is in the gitignored `PERSONAL.md` — NOT `opencode run`). It runs concurrently with the QA agent in the same Bash beat, costs a rounding error on the QA agent's cost, and as a different model family catches what the Claude QA misses (sibling-pattern gaps, doc-vs-code drift, vacuous-guard tests). This is the *iteration-tier* analogue of the ship gate's fan-out: one fast seat per round, not the full pack; Flash returns quickly, which matters at iteration cadence where every loop waits on the slowest reviewer. **Fail-safe: the client is maintainer-local, not in the repo** — a 3rd-party contributor without it just runs the QA agent alone; gate on `test -f "$OPENCODE_QA_CLIENT"` and skip the Flash seat silently if it is unset or absent.
+    - **SHOULD, not MAY.** A MAY-framed rule lets the model rationalize skipping ("small change, skip the parallel seat this round") and it silently never runs. Skipping is allowed only as an *explicit* decision (doc-only change, late-round tiny delta, Flash unavailable / Go plan near its monthly cap), surfaced to the user — never silent omission.
+    - **A retired model shows up as HTTP 400**, with the message "Model <id> isn't included in OpenCode Go" (check `--models`); it is not a transient outage. Pick a successor with a trial review round on a real diff before naming it here.
+    - **It's a `Bash` invocation, NOT a Claude sub-agent** — no agent file, no `agentId`, no `SendMessage`; fresh dispatch each round. Reuse the SAME shared external-reviewer prompt template as `/final-review` Step 4c — don't author a second prompt. Invocation (direct client, ONE HTTPS POST — none of the old `opencode run` plumbing): `uv run --no-project --python 3.12 "$OPENCODE_QA_CLIENT" -m deepseek-v4.1-flash --user-file <prompt> -a diff=<staged.diff> -a <changed-file>=<path>… -a bugpatterns=docs/BUG-PATTERNS.md > "$QA_SCRATCH/<out>" 2>&1`. **Context is the caller's job** — stage the diff + attach the FULL changed files + convention docs (a diff-only review false-positives); the client reads the attachments itself, their bytes never enter this session. **NO `< /dev/null`, NO `timeout 2700`/exit-wedge, NO `OPENCODE_DB`, NO `--dir`/ANSI-strip** — that entire agentic gotcha pile is retired; the client exits cleanly (its own `--timeout`, default 1200s, is the ceiling) and surfaces real HTTP errors (retirement, 404, auth) as clean text instead of hanging. Write output to `$QA_SCRATCH`, a scratch directory outside the checkout (`PERSONAL.md`). External-CLI invocations CANNOT live in `.claude/agents/` — dispatch inline from the orchestrator. **Co-launch the `vesync-driver-qa` Agent AND the Flash Bash call in ONE message** (multiple tool blocks, one response) — a sub-agent dispatched alone holds the foreground turn and the Flash launch doesn't fire until it's force-backgrounded; they have no dependency once the diff is staged, so fire both together.
+    - **Reconcile the two voices (Claude QA + Flash) each round:** both clean → tester; QA APPROVE + Flash flags BLOCKING/WARN → verify against source (hallucination risk, esp. *doc-drift* claims — open the file and read the line) and if real treat as a QA finding; QA ISSUES + Flash clean → trust QA (it knows project conventions + sibling parity the external sometimes misses); Flash errors/auth-fails → proceed with QA alone for the round and say so; both flag the same thing → high-confidence.
+    - **Cost ceiling:** the QA agent dominates a round's cost; the Flash seat is cents. If the external ever exceeds the QA cost, something's wrong (wrong model tier / runaway prompt size) — escalate the architecture, don't just absorb it.
 
 ---
 
@@ -177,32 +180,32 @@ This codebase ships TWO QA entry points, with deliberate cost-quality tiering:
 
 | Tier | Tool | When to use | Cost | Catch rate |
 |---|---|---|---|---|
-| **Iteration** | `Agent({vesync-driver-qa})` | Inside dev↔qa↔tester↔ops pipeline loops, many times per PR during active development | ~$1-2 per round (Sonnet, SendMessage-resumed) | ~60-70% per round; cache + context accumulates across rounds |
-| **Ship gate** | `/final-review` skill | ONCE before opening a PR or flipping draft → ready-for-review | ~$8-10 per run (Haiku pre-flight + 6 specialized Claude sub-agents in parallel fan-out + external different-family reviewers — OpenAI Codex CLI + the OpenCode standard 5-pack **via the direct client** `/z/claude/bin/opencode_go_qa_client.py`: `mimo-v2.5-free`+`deepseek-v4-flash-free`+`nemotron-3-ultra-free` FREE, `deepseek-v4-flash`+`deepseek-v4-pro` paid Go ≈ $0.34) + 1 ChatGPT Plus message. The OpenCode client is maintainer-local (not in-repo) → gated, fail-safe for 3rd parties. Gemini deferred (cost-uncompetitive on its required paid tier) | ~100% per run against this fork's review style |
+| **Iteration** | `Agent({vesync-driver-qa})` | Inside dev↔qa↔tester↔ops pipeline loops, many times per PR during active development | One Opus reviewer per round, SendMessage-resumed | One reviewer's view per round; cache + context accumulates across rounds |
+| **Ship gate** | `/final-review` skill | ONCE before opening a PR or flipping draft → ready-for-review | Several times an iteration round: Haiku pre-flight, three always-on Opus lenses plus two conditional ones, `/code-review high` in a subagent, Codex (one ChatGPT message), `gpt-6-luna` and `deepseek-v4.1-flash` via the maintainer-local OpenCode direct client, and one verifier subagent | Every reported finding is proven or refuted against the code before it reaches the report |
 
 Typical PR cycle:
-1. Dev iterates: `vesync-driver-developer` → `vesync-driver-qa` (Sonnet, cheap iteration) → `vesync-driver-tester` → `vesync-driver-operations`. Loop 3-5×.
+1. Dev iterates: `vesync-driver-developer` → `vesync-driver-qa` → `vesync-driver-tester` → `vesync-driver-operations`. Loop 3-5×.
 2. Before opening PR or flipping ready: run `/final-review` once. Address findings.
 3. Open / mark ready. Maintainer reviews.
 
 Don't invoke `/final-review` mid-iteration — it's the ship gate, not the iteration partner. Don't try to push the pipeline agent to skill-level rigor — that's what the skill exists for. The tiering is the whole point.
 
-Reviewers that the skill fans out to: the 6 Claude sub-agents defined under `.claude/agents/vesync-driver-qa-*.md` — `coverage` (Opus, `effort: xhigh`), `platform` (Sonnet), `protocol` (Sonnet), `adversarial` (Opus, `effort: max`), `design` (Sonnet, `effort: max` — the synthesis lens), `operator` (Sonnet) — plus `preflight` (Haiku) as the sequential gate, plus **two external families** orchestrated by the skill as parallel `Bash` calls (NOT Claude sub-agents): the **OpenAI Codex CLI** and the **OpenCode standard 5-pack via the non-agentic direct client** `/z/claude/bin/opencode_go_qa_client.py` (one HTTPS POST per model — NOT `opencode run`; 5 model siblings dispatched in one beat: `mimo-v2.5-free` + `deepseek-v4-flash-free` + `nemotron-3-ultra-free` FREE, `deepseek-v4-flash` + `deepseek-v4-pro` paid Go ≈ $0.34/run). All consume one shared prompt and review the FULL change independently — their highest-value catches are independent findings, not gap-fills; the blind-spot benefit compounds across families. Each is independently optional and gated by its own Step-1b flag: absent/unauth/usage-blocked → the skill skips it (per-member for the pack) and runs with the rest — graceful, per-reviewer degrade. **The OpenCode direct client is maintainer-local (in Z:/claude/bin, not the repo)**, so for a 3rd-party contributor the whole pack gates off and the Claude lenses (+ Codex if present) carry the review. **Google Gemini is deferred** — its required paid Google AI/Vertex tier is cost-uncompetitive vs the OpenCode pack at ship-gate scale; recipe preserved documented-but-dormant in the handoff doc.
+The skill's roster, dispatch steps and verification live in `.claude/skills/final-review/SKILL.md`; this table is the summary. Every seat reviews the full change independently, because the seats' most valuable catches are the ones no other seat makes. An external seat that is absent, unauthenticated or out of quota is left out and the rest run; the OpenCode client is maintainer-local, so in any other clone the Claude lenses, `/code-review` and Codex (if installed) carry the review.
 
-| Sub-agent | Scope |
-|---|---|
-| `vesync-driver-qa-preflight` | Lint --strict, Spock compile, manifest sanity, BP catalog grep, convention scan, path leakage, version + FORK_RELEASE_VERSION lockstep, diff triage / dispatch plan |
-| `vesync-driver-qa-coverage` | Spock test coverage (BP-pattern regression tests, family-symmetric coverage, lib-spec coverage), lint rule coverage (new BP class → new rule), documentation coverage (`Drivers/Levoit/readme.md`, CHANGELOG `[Unreleased]`, BP catalog entry), fixture coverage |
-| `vesync-driver-qa-platform` | BP14 (reboot survival), BP15 (driver vs app API), BP16 (debug watchdog), BP18 (null-guard), string-literal `runIn` handler, capability/attribute/command coherence, RULE30 logger discipline, 3-signature `update()` per BP1 |
-| `vesync-driver-qa-protocol` | bypassV2 envelope shape, BP4 field-name verification (snake_case vs camelCase per family), BP3 envelope peel depth, BP13 token-expiry re-auth, configModule routing, pyvesync canonical cross-reference |
-| `vesync-driver-qa-adversarial` | Input adversaries (null/empty/unicode/MAX_INT), state adversaries (guard-bypass), concurrency adversaries (async race, re-entrance), environment adversaries (BP14/16/17/19/21/22), Rule Machine adversaries (BP18 blank slots, C3 idempotency, BP23/BP24 from-off) |
-| `vesync-driver-qa-design` | Lib boundary integrity (Phase 1-5 architecture), cross-line consistency (Core/Vital/Classic/V2/Fan family), helper-extraction opportunities, intentional-asymmetry rationale, BP24 SHOULD-ON/NO-ON/SKIP-OK classification |
-| `vesync-driver-qa-operator` | BREAKING flag honesty (what breaks vs what's preserved), TMI filter (no impl-detail in user-facing prose), CHANGELOG `[Unreleased]` per-commit discipline, dashboard/RM impact disclosure, log discipline + PII sanitize routing, `Drivers/Levoit/readme.md` device-row updates, cut-release invariant trips |
-| Codex CLI (OpenAI) | FULL independent second-opinion review (reads the git diff in its read-only sandbox). Highest-value catches are independent findings — cross-variant correctness, doc-vs-code drift, sibling-pattern incompleteness, vacuous guards, stale narration, HPM-bundle integrity. Orchestrated as a parallel `Bash` call (NOT a Claude sub-agent); consumes the shared prompt file authored in SKILL.md Step 4b/4c. |
-| OpenCode standard 5-pack (direct client) | FULL independent second-opinion review from several distinct model families at once, via the non-agentic direct client `/z/claude/bin/opencode_go_qa_client.py` (ONE HTTPS POST per model — NOT `opencode run`). **Members (bare ids):** `mimo-v2.5-free` (FREE, Xiaomi) · `deepseek-v4-flash-free` (FREE, DeepSeek @200K) · `nemotron-3-ultra-free` (FREE, Nvidia — most precise free voice) · `deepseek-v4-flash` (PAID Go ~$0.033, recall) · `deepseek-v4-pro` (PAID Go ~$0.31, judgment) ≈ **$0.34/run**. 3 FREE distinct families anchor signal at $0 if the Go account is rate-capped; the 2 PAID Go seats are the throttle-proof fallback. Blind-spot benefit compounds. One `Bash` call PER MEMBER; the client reads the ATTACHED diff + full changed files + convention docs itself (their bytes never enter this session); FREE seats route `--base …/zen/v1`, PAID Go use the default `/zen/go/v1` quota. NONE of the old `opencode run` plumbing (no `--dir`/`/dev/null`/`timeout`/`OPENCODE_DB`/`rg`/ANSI/side-write/step-cap). **Maintainer-local client → absent for 3rd parties → whole pack gates off (fail-safe).** Per-member free-cap/retire varies — drop a member, keep the pack. Dispatch ALL 5 if the gate is YES (no cherry-picking). Consumes the SAME shared prompt. |
-| ~~Gemini CLI (Google)~~ | **DEFERRED** — not in the active fan-out; required paid Google AI/Vertex tier is cost-uncompetitive vs the OpenCode pack at ship-gate scale. Recipe documented-but-dormant in the handoff doc (`--yolo`-in-worktree, `rg`-on-PATH, paid-tier lessons preserved for a future re-evaluation). |
+| Seat | Runs | Scope |
+|---|---|---|
+| `vesync-driver-qa-preflight` (Haiku) | first, as the gate | Lint --strict, Spock compile, manifest sanity, BP catalog grep, convention scan, path leakage, version + FORK_RELEASE_VERSION lockstep; decides whether platform and protocol run |
+| `vesync-driver-qa-structure` (Opus, effort max) | always | Spock, lint, doc and fixture coverage; closed-mechanism completeness; lint-rule scope; install-list completeness; library boundaries; cross-family consistency; BP24 classification; include collisions |
+| `vesync-driver-qa-adversarial` (Opus, effort max) | always | Input, state, concurrency, environment (BP14/16/17/19/21/22) and Rule Machine adversaries (BP18 blank slots, C3 idempotency, BP23/BP24 from-off) |
+| `vesync-driver-qa-operator` (Opus) | always | BREAKING honesty, TMI filter, CHANGELOG `[Unreleased]` discipline, dashboard/RM impact, log and PII discipline, readme device rows, cut-release invariants, doc-role fit |
+| `vesync-driver-qa-platform` (Opus) | when the change touches scheduling, lifecycle, capabilities/attributes/commands or sandbox-sensitive Groovy | BP14, BP15, BP16, BP18, string-literal `runIn` handler, capability/attribute/command coherence, RULE30, 3-signature `update()` per BP1 |
+| `vesync-driver-qa-protocol` (Opus) | when the change touches payloads, the bypassV2 envelope, parent auth / `sendBypassRequest` or the vendored pyvesync | BP4 field names, BP3 peel depth, BP13 re-auth, configModule routing, pyvesync cross-reference |
+| `/code-review high` | always, inside a general-purpose subagent | Correctness regressions, especially event and state handling |
+| Codex CLI | always (account default model) | Full independent review from an inline, self-contained prompt; strongest on cross-variant correctness and lint rules that check nothing |
+| `gpt-6-luna`, `deepseek-v4.1-flash` | always, via `$OPENCODE_QA_CLIENT` | Full independent review with the changed files attached; cheap breadth that corroborates the other seats |
+| verifier | after every seat reports | Proves or refutes each finding no lens already proved, in a throwaway worktree; only confirmed findings reach the report |
 
-The skill's pre-flight Haiku gate runs FIRST as a sequential check; if it FAILs (lint broken, manifest malformed, version lockstep broken, etc.), the skill stops without dispatching the expensive deep-audit agents OR the external reviewers — broken-PR cost ~$0.005 instead of $5-8.
+The pre-flight gate runs first; if it FAILs (lint broken, manifest malformed, version lockstep broken), the skill stops before the fan-out, so a broken change costs one cheap Haiku run.
 
 **Operator agent rationale**: v2.5 specifically had three rounds of "the BREAKING wording doesn't say what actually breaks" (display→displayOn, setTimer description, Sup6000S abbreviation leak). The other sub-agents miss this class because their lens is correctness, not communication. Dedicated set of eyes on user-facing meaningfulness pays for itself.
 
@@ -217,11 +220,11 @@ These rules came out of the v2.2 / v2.2.1 release cycles where the orchestrator 
 When drafting commit messages, release notes, PR bodies, or community-forum posts, scrub the privacy item first, then omit the rest by default:
 
 - **Install-specific proper nouns — HARD scrub (privacy, not just noise).** Never put a user's device *labels* (user-assigned device names), room names, people's names, hub names, or LAN IPs into a **commit message**, PR body, release note, or forum post. All of these are outbound public text — a commit message leaks into permanent public history the moment it's pushed — so an install-specific name there is a PII leak, not a style nit. Replace with the device's *model* name or a neutral generic: e.g. "the Core 200S nightlight child", "the affected purifier", "a night-light device", "in production", "post-deploy". This covers **commit messages** explicitly (the rest of this section historically read as release-notes-only, which is how a device label once reached a pushed commit). Unlike the noise-reduction items below, scrub this even when the specific name would aid clarity — clarity is not worth the leak.
-- **References to the maintainer's hub or production environment** ("the maintainer's hub", "production hub", "post-deploy on dev1064"). Replace with neutral phrasing ("post-deploy", "in production") or drop entirely.
+- **References to the maintainer's hub or production environment** ("the maintainer's hub", "production hub", "post-deploy on dev<id>"). Replace with neutral phrasing ("post-deploy", "in production") or drop entirely.
 - **Pipeline-process detail** (number of dev/QA/tester rounds, agent dispatches, "QA APPROVE'd through 3 rounds", model choices). The audience reads diffs and CHANGELOG, not pipeline state.
 - **Implementation jargon users won't recognize** in HPM popups / community posts (`MissingPropertyException`, `sanitize()` routing, helper-extraction patterns, lint rule numbers, exception class FQNs). Reword to symptom-and-fix in plain language.
 - **HPM upgrade boilerplate** in `levoitManifest.json releaseNotes`: `"Existing v<prev> users upgrade in place via HPM; no device re-pairing required."` is understood by HPM users and adds noise. Skip unless the release has a NON-trivial migration step (v2.0's Vital 200S / Superior 6000S Device Type re-pick is the bar — that's worth keeping).
-- **Hardware-specific test details** in user-facing release notes ("verified on Vital 200S 1847 + Superior 6000S 1848 deploys"). Generalize to "Live-verified on hub post-deploy" or drop.
+- **Hardware-specific test details** in user-facing release notes ("verified on Vital 200S <id> + Superior 6000S <id> deploys"). Generalize to "Live-verified on hub post-deploy" or drop.
 
 Self-check before showing draft for approval: (1) **scrub every install-specific proper noun** (device labels, room/person names, hub names, IPs) to a neutral or model term IN THE DRAFTING STEP — do not lean on the human preview to catch a name; the preview is a backstop, not the filter. (2) Would dropping a remaining line confuse a future user reading the CHANGELOG / release notes a year from now? If no, drop it.
 
@@ -271,7 +274,7 @@ Before dispatching tester (or sending SendMessage to resume tester), confirm:
 
 If neither holds — STOP. Dispatch QA first.
 
-Drift pattern observed in v2.2.1: dev returned with fix → orchestrator went directly to tester to save round-trip → user caught the missing QA step → had to backfill QA. The QA step is cheap (Sonnet, small diff); skipping creates rework when QA finds something tester wouldn't catch (logging discipline, design quality, cross-pattern interactions, PII routing).
+Drift pattern observed in v2.2.1: dev returned with fix → orchestrator went directly to tester to save round-trip → user caught the missing QA step → had to backfill QA. A QA round on a small diff costs far less than the rework it prevents; skipping creates rework when QA finds something tester wouldn't catch (logging discipline, design quality, cross-pattern interactions, PII routing).
 
 ### Verify before citing an in-codebase pattern as canonical
 
@@ -303,7 +306,7 @@ The standard grep-to-zero artifact closes both gaps. Every "sweep all" dispatch 
 
 1. Write the fix + the regression guard (test or assertion).
 2. Run the guard on the correct tree — it MUST pass. Record the verbatim pytest / Spock output line.
-3. Revert / delete / replace the fix with a minimal no-op mutation (e.g., replace a call with `pass` / delete the assertion (Python lint-rule tests), or comment out / replace with `return` (Groovy Spock specs)). Run the guard again — it MUST fail. Record the verbatim failure block. **When the mutation touches ONLY driver/lib `.groovy` (no `src/test/` change), run the Spock leg with `./gradlew test --rerun-tasks`** — driver/lib files are read by the harness at runtime, not Gradle compile inputs, so a bare `./gradlew test` can judge the task `UP-TO-DATE`, skip it, and reuse the pre-mutation results — a **false GREEN that masks a vacuous guard in the failing direction**. (A spec/fixture edit makes the task non-`UP-TO-DATE` on its own; the bare command is safe then. Also: when reverting an untracked/newly-staged file, restore from a saved `cp`, not `git checkout` — the latter pulls the stale staged blob.)
+3. Revert / delete / replace the fix with a minimal no-op mutation (e.g., replace a call with `pass` / delete the assertion (Python lint-rule tests), or comment out / replace with `return` (Groovy Spock specs)). Run the guard again — it MUST fail. Record the verbatim failure block. **A bare `./gradlew test` correctly re-executes on a driver/lib/fixture *content* change** — `build.gradle` declares `Drivers/Levoit/**/*.groovy` and `tests/fixtures/**` as `test`-task inputs (the harness reads them at runtime; the wiring makes Gradle's up-to-date check see them), so it re-runs the tests WITHOUT recompiling the specs, and `--rerun-tasks` is NOT needed for driver-only mutations. Two caveats: Gradle fingerprints by **content hash**, so a bare `touch` that changes only mtime won't invalidate — a real mutation/revert is a content change and does; and when reverting an untracked/newly-staged file, restore from a saved `cp`, not `git checkout` — the latter pulls the stale staged blob. (Keep `--rerun-tasks` as a fallback only if you ever see `BUILD SUCCESSFUL in <10s` on a run that should re-execute — the signal that some runtime input isn't wired.)
 4. Restore the fix fully. Run `git diff --stat <fixed-file>` to confirm clean revert.
 5. Report all four observations verbatim in the diff summary. If step 3 does NOT produce a failure, the guard is still vacuous — iterate until it does.
 
@@ -313,7 +316,7 @@ This applies to: lint choke-point call-site guards, Spock regression tests for n
 
 - **Orchestrator (you, Opus):** OWN the mutation design and the discriminating pass-criterion. You decide the exact revert (`git stash push -- fileX`, or "replace line N with `pass`") AND the exact signal that proves the guard real ("proves out *only* if `TestFoo::test_bar` fails with an `AssertionError` naming `<X>` — NOT merely if exit≠0"). You apply the revert, run each leg (dispatch the Haiku tester for a full-suite leg; run directly for a single targeted test — whichever is cheaper), judge whether the failure is the *right* failure, restore, and confirm clean (`git diff --stat`). This judgment is Opus-tier and **never delegated** — it is exactly the work that was being done ad-hoc each round; making it an explicit owned protocol is what removes the rounds.
 - **Tester (Haiku):** runs the harness on whatever tree state it is handed and reports **strictly verbatim**. It does NOT design the mutation, does NOT judge "should this be failing", does NOT reconcile two runs. A dirty working tree it sees during a both-ways sequence is the orchestrator's intentional mutation — it reports what the harness says on the tree as-given. If a dispatch asks it to *invent* the mutation or pass-criterion, it returns UNCERTAIN and asks — never improvises (a safe failure, not a fabricated "both-ways PASSED").
-- **QA (Sonnet/Opus):** vacuity-by-construction is **NOT QA's burden** — static reading cannot detect it (T11-1 was QA-APPROVED "sound" on two passes and was vacuous). QA reviews scope, correctness, wording, cross-pattern interaction; it explicitly **defers the vacuity verdict to the orchestrator-driven both-ways** and must not certify "this guard is non-vacuous" by reasoning.
+- **QA (Opus):** vacuity-by-construction is **NOT QA's burden** — static reading cannot detect it (T11-1 was QA-APPROVED "sound" on two passes and was vacuous). QA reviews scope, correctness, wording, cross-pattern interaction; it explicitly **defers the vacuity verdict to the orchestrator-driven both-ways** and must not certify "this guard is non-vacuous" by reasoning.
 
 **A single-direction run is never proof.** A guard observed only PASSING on the correct tree proves nothing — a hollow guard and a real guard are indistinguishable in that direction. Accepting a single-direction tester run as "the guard works" is the exact defect this protocol exists to kill.
 
@@ -329,19 +332,19 @@ This applies to: lint choke-point call-site guards, Spock regression tests for n
 3. Prove completeness with a grep-to-zero (or equivalent) artifact, supplied verbatim.
 4. The instance fix and the mechanism land in the **same** diff. For an enumerable-class problem, a fix without the mechanism is incomplete by definition.
 
-This is the durable generalization of "Mechanical proof for migrate-all-X tasks" and the Tier-23 thesis: a hand-search with a blind spot becomes a lint rule with its own tests — never re-patched in place. Both the `vesync-driver-developer` and `vesync-driver-qa-design` agent defs carry this rule so it applies even on a wiped-context dispatch.
+This is the durable generalization of "Mechanical proof for migrate-all-X tasks" and the Tier-23 thesis: a hand-search with a blind spot becomes a lint rule with its own tests — never re-patched in place. Both the `vesync-driver-developer` and `vesync-driver-qa-structure` agent defs carry this rule so it applies even on a wiped-context dispatch.
 
-### Sweep-orchestration: coverage audits committed HEAD, not the working tree
+### Sweep-orchestration: the structure lens audits committed HEAD, not the working tree
 
-**When a full QA sweep fans out adversarial and coverage sub-agents in parallel, coverage MUST audit committed HEAD (`git show HEAD:<file>` / `git diff <base>..HEAD`), NOT the live working tree.**
+**When a full QA sweep fans out the adversarial and structure lenses in parallel, structure MUST audit committed HEAD (`git show HEAD:<file>` / `git diff <base>..HEAD`), NOT the live working tree.**
 
-**Why:** the adversarial sub-agent's empirical revert-tests mutate source files, run lint/tests against the mutated state, then restore. When coverage runs concurrently and inspects `git status` or the live working tree, it observes the transient mutation as an apparent code regression — a phantom BLOCKING finding that requires a full analysis cycle to diagnose as a false positive.
+**Why:** the adversarial sub-agent's empirical revert-tests mutate source files, run lint/tests against the mutated state, then restore. When structure (formerly the coverage lens) runs concurrently and inspects `git status` or the live working tree, it observes the transient mutation as an apparent code regression — a phantom BLOCKING finding that requires a full analysis cycle to diagnose as a false positive.
 
 **Convention:** a dirty working tree during a parallel sweep is the expected signature of a sibling agent's in-flight empirical test, not a code regression. Inspecting the committed state (`git show`, `git diff base..HEAD`) is immune to this class of false positive because committed HEAD is not affected by in-flight working-tree mutations.
 
 **Canonical incident:** Sweep #8 adversarial and coverage ran in parallel. Adversarial reverted `LevoitCorePurifierLib.groovy`'s `setAutoMode` nest to `safeIntArg(roomSize, (state.room_size ?: 800) as Integer)` for its empirical test. Coverage observed the dirty tree, flagged the regression as BLOCKING, and spent a full analysis cycle determining it was adversarial's in-progress test rather than a real regression. Cost: one extra pipeline round. Fix: coverage reads `git show HEAD:Drivers/Levoit/LevoitCorePurifierLib.groovy` rather than the live file.
 
-**How to apply:** in sweep orchestration briefs, explicitly instruct the coverage sub-agent: "Audit committed HEAD only. Use `git show HEAD:<path>` to read driver files and `git diff <base>..HEAD` to read the diff. Do not read the live working tree — a sibling adversarial agent may have mutated it for empirical testing."
+**How to apply:** in sweep orchestration briefs, explicitly instruct the structure lens: "Audit committed HEAD only. Use `git show HEAD:<path>` to read driver files and `git diff <base>..HEAD` to read the diff. Do not read the live working tree — a sibling adversarial agent may have mutated it for empirical testing."
 
 See `CONTRIBUTING.md` "Sweep-orchestration: coverage audits committed HEAD" for the one-line companion pointer.
 
@@ -398,27 +401,10 @@ The `vesync-driver-developer` agent uses **Opus**, always. No per-dispatch overr
 
 ## QA dispatch: model selection
 
-The `vesync-driver-qa` agent defaults to **Sonnet** as of v2.2 (was Opus through v2.1). Per the agent's own self-analysis after the v2.1 review cycles, Sonnet produces equivalent verdicts at ~5× lower per-token cost for most diffs in this codebase. Opus remains worth the cost for a specific subset.
-
-### Default: Sonnet
-
-Use Sonnet for the typical case (no `model:` override needed; agent definition's `model: sonnet` frontmatter handles it):
-
-- Pure refactors with bit-identical-behavior claims
-- Single-pattern bug fixes that match a documented catalog entry (BP1, BP4, BP6, etc.)
-- Doc-only changes
-- Spec-only changes (test additions, fixture updates)
-- Per-driver `version:` lockstep bumps, manifest updates, frozen_driver_names additions
-
-### Elevate to Opus
-
-Pass `model: "opus"` in the `Agent({...})` dispatch (or `model: "opus"` override on `SendMessage` resume — whatever the runtime supports) for:
-
-- **Auth / credential / token-handling code paths.** Catastrophic-failure cost; rare; Opus's nuanced judgment is worth it.
-- **New bug pattern being introduced.** First instance of a pattern that may become a catalog entry.
-- **Multiple bug patterns in interaction.** E.g., the v2.1 round-1 Theme A/B/C across 3 drivers — interaction effects need cross-pattern reasoning.
-- **3rd+ consecutive iteration on the same diff.** Subtle drift between rounds is what Opus catches.
-- **Substantial parent-driver routing or polling logic changes.** Affects every device family; missed regression hits all users.
+<!-- History: QA ran on Sonnet from v2.2 through the v2.11 cycle (Opus through v2.1); the maintainer moved
+     the pipeline QA and every /final-review lens to Opus on 2026-12-01. The Sonnet-era cost and catch-rate
+     figures were dropped then, not carried over: they were measured on Sonnet. -->
+The `vesync-driver-qa` agent and every `/final-review` lens run on **Opus** (each agent's `model: opus` frontmatter), because a review that misses a defect costs a whole extra dev → QA → tester round, which outweighs the per-token saving of a cheaper tier. To strengthen a lens further, raise its `effort:` in the frontmatter. An agent definition is cached when a session starts, so after changing one, either restart or pass `model:` on the `Agent` call for the rest of that session.
 
 ### Cost-saving levers (input-side, where 97% of tokens live)
 
@@ -429,7 +415,7 @@ The QA agent's self-analysis after the v2.1 review cycles attributed token cost 
 - ~3% output verdict
 - ~5% genuinely fresh content for the current review
 
-Output is only ~3% of total. **Do not reduce verdict verbosity** — output fidelity is the dev agent's signal for what to fix; cutting it sacrifices clarity for negligible cost savings. The leverage is on the input side: model default (Sonnet, applies multiplicatively to all input + output), cache hygiene (the resume-vs-fresh discipline above), and tighter briefs (don't ask for "verify all 13 driver names" if a representative sampling produces the same correctness signal).
+Output is only ~3% of total. **Do not reduce verdict verbosity** — output fidelity is the dev agent's signal for what to fix; cutting it sacrifices clarity for negligible cost savings. The leverage is on the input side: cache hygiene (the resume-vs-fresh discipline above) and tighter briefs (don't ask for "verify all 13 driver names" if a representative sampling produces the same correctness signal).
 
 ---
 
@@ -570,7 +556,7 @@ if (!state.prefsSeeded) {
 
 ## Bug-pattern catalog
 
-The canonical bug-pattern catalog (BP1–BP29 — symptom, root cause, fix scope, canonical fix, lint rule, regression coverage) lives in **`docs/BUG-PATTERNS.md`**, the single source of truth. CONTRIBUTING.md, the QA agent definitions, and the external-reviewer prompts all reference it rather than duplicating it. Read it on-demand when bug-pattern work comes up — a diff touching a `set*`/`doSet*`/`update`/`applyStatus` path, a finding citing `BP#N`, or adding a new pattern. When recognizing a pattern in a diff, name it explicitly — *"Bug Pattern #1 — missing 2-arg signature."* — and apply the catalog's canonical fix.
+The canonical bug-pattern catalog (symptom, root cause, fix scope, canonical fix, lint rule, regression coverage) lives in **`docs/BUG-PATTERNS.md`**, the single source of truth. CONTRIBUTING.md, the QA agent definitions, and the external-reviewer prompts all reference it rather than duplicating it. Read it on-demand when bug-pattern work comes up — a diff touching a `set*`/`doSet*`/`update`/`applyStatus` path, a finding citing `BP#N`, or adding a new pattern. When recognizing a pattern in a diff, name it explicitly — *"Bug Pattern #1 — missing 2-arg signature."* — and apply the catalog's canonical fix.
 
 ---
 
@@ -607,7 +593,7 @@ See `CONTRIBUTING.md` "Fork remotes (`gh` CLI gotcha)" — this fork has two rem
 
 ## Cost optimization notes
 
-The 4-agent pipeline is shaped around model-cost asymmetry: dev Opus (full per-token cost, fewer defects — see "Developer dispatch: model selection" above), QA Sonnet (~5× cheaper than Opus per token), tester/ops Haiku (~19× cheaper than Opus). Resume via `SendMessage` on warm cache preserves ~60-70% of input tokens. Tester/ops contain raw output into ~1KB structured summaries — main + dev + QA contexts stay lean. See "QA dispatch: model selection" above for QA cost-attribution detail (48/29/15/3/5).
+The 4-agent pipeline puts the judgment work on Opus and the mechanical work on Haiku: dev and QA on Opus (see "Developer dispatch: model selection" and "QA dispatch: model selection" above), tester and ops on Haiku (~19× cheaper than Opus per token). Resume via `SendMessage` on warm cache preserves ~60-70% of input tokens. Tester/ops contain raw output into ~1KB structured summaries — main + dev + QA contexts stay lean. See "QA dispatch: model selection" above for QA cost-attribution detail (48/29/15/3/5).
 
 ---
 

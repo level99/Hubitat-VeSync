@@ -663,6 +663,59 @@ class LevoitTowerFanSpec extends HubitatSpec {
         ev2.unit == "°F"
     }
 
+    def "info tile temperature is hub-scale (°C on a Celsius hub), matching the temperature attribute, not hardcoded °F"() {
+        // Regression guard for the C5 tile bug: the info-tile temperature string went
+        // through raw/10 with a hardcoded °F while the temperature ATTRIBUTE was correctly
+        // hub-scaled — so on a °C hub the tile disagreed with the attribute. Both now route
+        // through tempTileString()/emitTemperature() (shared hubScaleTemp()). Reverting the
+        // tile to `"Temp: ${tf}°F"` makes this RED (info would contain 71.7°F, not 22.1°C).
+        given: "hub configured for Celsius"
+        driver.metaClass.getLocation = { -> [temperatureScale: "C"] as Object }
+        def fixture = loadYamlFixture("LTF-F422S.yaml")
+        def deviceData = fixture.responses.device_on_normal_speed5 as Map
+        assert deviceData.temperature == 717
+        def status = v2StatusEnvelope(deviceData)
+
+        when:
+        driver.applyStatus(status)
+
+        then: "the info tile shows the °C value+unit (22.1°C), NOT the raw Fahrenheit 71.7°F"
+        def info = testDevice.events.reverse().find { it.name == "info" }?.value
+        info != null
+        info.contains("22.1°C")
+        !info.contains("71.7°F")
+        !info.contains("°F")
+
+        and: "the info-tile temperature equals the temperature attribute value exactly"
+        def ev = testDevice.events.reverse().find { it.name == "temperature" }
+        info.contains("${ev.value}${ev.unit}")
+    }
+
+    def "info tile temperature is hub-scale (°F on a Fahrenheit hub), matching the temperature attribute"() {
+        // Companion to the °C guard above: pins the DEFAULT (°F) branch of
+        // hubScaleTemp()/tempTileString() so a future edit that broke only the °F path
+        // (e.g. reverting tempTileString to hardcode °C) is caught. Reverting/breaking the
+        // °F branch makes this RED (info would not contain "71.7°F").
+        given: "hub configured for Fahrenheit (explicit, not relying on harness default)"
+        driver.metaClass.getLocation = { -> [temperatureScale: "F"] as Object }
+        def fixture = loadYamlFixture("LTF-F422S.yaml")
+        def deviceData = fixture.responses.device_on_normal_speed5 as Map
+        assert deviceData.temperature == 717
+        def status = v2StatusEnvelope(deviceData)
+
+        when:
+        driver.applyStatus(status)
+
+        then: "the info tile shows the °F value+unit (71.7°F)"
+        def info = testDevice.events.reverse().find { it.name == "info" }?.value
+        info != null
+        info.contains("71.7°F")
+
+        and: "the info-tile temperature equals the temperature attribute value exactly"
+        def ev = testDevice.events.reverse().find { it.name == "temperature" }
+        info.contains("${ev.value}${ev.unit}")
+    }
+
     def "applyStatus with temperature=850 emits 85.0°F (HA finding #1)"() {
         given: "fixture with temperature=850"
         def fixture = loadYamlFixture("LTF-F422S.yaml")
@@ -1497,5 +1550,66 @@ class LevoitTowerFanSpec extends HubitatSpec {
         and: "the failure is DEBUG-suppressed (BP22), not ERROR spam or a diagnostics record"
         !testLog.errors.any { it.contains("Power off failed") }
         (state.errorHistory == null) || (state.errorHistory.isEmpty())
+    }
+
+    // BP30 Layer 3: the "fanLevel" and "mode" dedup slots stay consistent. Within the 2 s window,
+    // a mode change in between makes the repeated command a change, not a duplicate.
+    private List<String> fanWrites() {
+        testParent.allRequests.findAll { it.method in ["setLevel", "setTowerFanMode"] }.collect {
+            it.method == "setLevel" ? "level:${it.data.manualSpeedLevel}" : "mode:${it.data.workMode}"
+        }
+    }
+
+    def "#seq within the dedup window sends #expected"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        testParent.allRequests.clear()
+
+        when:
+        seq.each { cmd -> cmd.startsWith("L") ? driver.setSpeed(cmd.substring(1) as Integer) : driver.setMode(cmd) }
+
+        then:
+        fanWrites() == expected
+
+        where:
+        seq                        | expected
+        ["L5", "turbo", "L5"]      | ["level:5", "mode:turbo", "level:5"]
+        ["turbo", "L5", "turbo"]   | ["mode:turbo", "level:5", "mode:turbo"]
+        ["L5", "L5"]               | ["level:5"]
+        ["L5", "normal", "L5"]     | ["level:5", "mode:normal"]
+    }
+
+    // BP29: setLevel emits level only after the write succeeds (sendLevel's success branch).
+    def "setLevel(50) with a refused write emits no level; a successful one emits the banded level"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        testDevice.events.add([name: "level", value: 99])   // sentinel
+        if (refused) testParent.cannedResponse = TestParent.innerErrorResponse()
+
+        when:
+        driver.setLevel(50)
+
+        then:
+        lastEventValue("level") == (refused ? 99 : driver.percentFromLevel(driver.levelFromPercent(50)))
+
+        where:
+        refused << [true, false]
+    }
+
+    def "setMode returns true on success and for a repeated identical write, false for a refused write"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+
+        when:
+        def first = driver.setMode("turbo")
+        def dup = driver.setMode("turbo")
+        testParent.cannedResponse = TestParent.innerErrorResponse()
+        def refused = driver.setMode("sleep")
+
+        then:
+        first == true
+        dup == true
+        refused == false
+        fanWrites() == ["mode:turbo", "mode:advancedSleep"]
     }
 }

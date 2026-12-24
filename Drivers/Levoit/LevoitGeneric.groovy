@@ -54,7 +54,7 @@ metadata {
         namespace: "NiklasGustafsson",
         author: "Dan Cox (community fork)",
         description: "Fall-through diagnostic driver for unsupported Levoit models. Provides best-effort power control and diagnostic capture for new-device-support issue filing.",
-        version: "2.10",
+        version: "2.11",
         documentationLink: "https://github.com/level99/Hubitat-VeSync")
     {
         capability "Switch"
@@ -106,24 +106,28 @@ def on(){
     // effective power sequence. Returns false while a power-on is already in flight.
     if (!beginPowerOnWindow()) { logDebug "Power-on already in flight (BP30 storm guard); skipping redundant burst"; return }
     // Try modern V2 payload first (setSwitch + switchIdx).
-    // Only fall back to V1 setPower when inner code is exactly -1, which signals the device
-    // rejected this method variant (try the other envelope). Do NOT fall back on rate-limit
-    // (-11003), offline (-11304), or auth-failure (-11000) — those are real errors and masking
-    // them with a V1 retry hides the root cause in user log captures.
+    // Fall back to V1 setPower only when the V2 method was refused (inner code -1, or a non-zero
+    // top-level code; see shouldFallback), which signals this method variant doesn't apply (try
+    // the other envelope). Do NOT fall back on a rate-limit, token/auth or device-offline code
+    // (NO_FALLBACK_CODES) — those are real errors and masking them with a V1 retry hides the
+    // root cause in user log captures.
+    // shouldFallback is checked BEFORE httpOk: the V2 attempt is a probe, so a refusal that sends
+    // us to V1 is logged at DEBUG only; httpOk (which reports) sees only a non-fallback reply.
     def resp = hubBypass("setSwitch", [powerSwitch: 1, switchIdx: 0], "setSwitch(power=1)")
-    if (httpOk(resp)) {
-        logInfo "Power on"
-        device.sendEvent(name:"switch", value:"on")
-    } else if (shouldFallback(resp)) {
-        logDebug "setSwitch inner code -1 — device rejected V2 method; trying V1 setPower fallback"
+    Map verdict = bypassVerdict(resp)
+    if (shouldFallback(verdict)) {
+        if (settings?.debugOutput) logDebug "setSwitch refused (${probeCodes(verdict)}) — device rejected V2 method; trying V1 setPower fallback"
         def resp2 = hubBypass("setPower", [powerSwitch: 1], "setPower(power=1)")
         if (httpOk(resp2)) {
             logInfo "Power on (V1 fallback)"
             device.sendEvent(name:"switch", value:"on")
         } else {
             clearPowerOnWindow()   // B2: failed power-on is retryable immediately (don't hold the window)
-            reportWriteError("Power on failed (setSwitch returned -1; setPower V1 fallback also failed)", [method:"setPower"])
+            reportWriteError("Power on failed (setSwitch refused; setPower V1 fallback also failed)", [method:"setPower"])
         }
+    } else if (httpOk(resp)) {
+        logInfo "Power on"
+        device.sendEvent(name:"switch", value:"on")
     } else {
         clearPowerOnWindow()   // B2: failed power-on is retryable immediately (don't hold the window)
         reportWriteError("Power on failed (setSwitch returned non-fallback error; see debug log)", [method:"setSwitch"])
@@ -134,19 +138,21 @@ def off(){
     logDebug "off()"
     // BP30: cancel any open power-on window so a deliberate off -> on fires a fresh sequence.
     clearPowerOnWindow()
+    // shouldFallback before httpOk, as in on(): the V2 attempt is a probe (DEBUG only on fallback).
     def resp = hubBypass("setSwitch", [powerSwitch: 0, switchIdx: 0], "setSwitch(power=0)")
-    if (httpOk(resp)) {
-        logInfo "Power off"
-        device.sendEvent(name:"switch", value:"off")
-    } else if (shouldFallback(resp)) {
-        logDebug "setSwitch inner code -1 — device rejected V2 method; trying V1 setPower fallback"
+    Map verdict = bypassVerdict(resp)
+    if (shouldFallback(verdict)) {
+        if (settings?.debugOutput) logDebug "setSwitch refused (${probeCodes(verdict)}) — device rejected V2 method; trying V1 setPower fallback"
         def resp2 = hubBypass("setPower", [powerSwitch: 0], "setPower(power=0)")
         if (httpOk(resp2)) {
             logInfo "Power off (V1 fallback)"
             device.sendEvent(name:"switch", value:"off")
         } else {
-            reportWriteError("Power off failed (setSwitch returned -1; setPower V1 fallback also failed)", [method:"setPower"])
+            reportWriteError("Power off failed (setSwitch refused; setPower V1 fallback also failed)", [method:"setPower"])
         }
+    } else if (httpOk(resp)) {
+        logInfo "Power off"
+        device.sendEvent(name:"switch", value:"off")
     } else {
         reportWriteError("Power off failed (setSwitch returned non-fallback error; see debug log)", [method:"setSwitch"])
     }
@@ -192,11 +198,16 @@ def refresh(){ update() }
 // Self-fetch: try purifier first, then humidifier; use whichever yields data
 def update(){
     logDebug "update() self-fetch"
+    // The purifier read is a probe: a humidifier (or any non-purifier) refuses it, so its failure
+    // is checked quietly (bypassVerdict, DEBUG only). The humidifier read is the last attempt and
+    // goes through httpOk, which reports a failure.
     def resp = hubBypass("getPurifierStatus", [:], "getPurifierStatus")
-    if (httpOk(resp) && hasDeviceFields(resp?.data)) {
+    Map verdict = bypassVerdict(resp)
+    if (verdict.kind == "ok" && hasDeviceFields(resp?.data)) {
         applyStatus(resp?.data)
         return
     }
+    if (settings?.debugOutput) logDebug "getPurifierStatus probe gave no device data (${probeCodes(verdict)}); trying getHumidifierStatus"
     // Try humidifier status as fallback
     def resp2 = hubBypass("getHumidifierStatus", [:], "getHumidifierStatus")
     if (httpOk(resp2) && hasDeviceFields(resp2?.data)) {
@@ -404,11 +415,12 @@ private Map runProbeMethod(String method){
     ]
     try {
         def resp = hubBypass(method, [:], "captureDiagnostics/${method}")
-        result.httpStatus = resp?.status as Integer
-        result.outerCode  = resp?.data?.code
-        result.innerCode  = resp?.data?.result?.code
+        Map v = bypassVerdict(resp)
+        result.httpStatus = v.status
+        result.outerCode  = v.outer
+        result.innerCode  = v.inner
 
-        def r = resp?.data?.result ?: [:]
+        def r = (resp?.data instanceof Map) ? (resp.data.result ?: [:]) : [:]
         int pg = 0
         while (r instanceof Map && r.containsKey('code') && r.containsKey('result') && r.result instanceof Map && pg < 4) {
             r = r.result; pg++
@@ -481,25 +493,49 @@ private void recordError(String msg, Map ctx = [:], String overrideDni = null) {
 // (Generic does not #include level99.LevoitDiagnostics).
 
 /**
- * shouldFallback — returns true only when a V2 setSwitch call was received by the
- * VeSync transport (HTTP 200-204) but rejected at the device level with inner code -1.
- * Inner code -1 is the canonical "this method variant doesn't apply to your device;
- * try the older V1 envelope" signal.
+ * shouldFallback — returns true when a V2 setSwitch call reached VeSync (HTTP 200-204, JSON
+ * body) and was refused in a way that says "this method doesn't apply to your device; try the
+ * older V1 setPower envelope":
+ *   - inner code -1 (the device rejected the method), or
+ *   - a non-zero top-level code (VeSync refused the request), other than the codes below.
  *
- * Deliberately returns false for:
- *   -11000 — auth failure (re-login needed, not a method-envelope mismatch)
- *   -11003 — rate limit (back off, don't retry with V1)
- *   -11304 — device offline (V1 won't help)
- *   any other non-zero code — real error; log it, don't mask with V1 fallback
+ * Deliberately returns false for these top-level codes (values and names from pyvesync
+ * src/pyvesync/utils/errors.py), which say nothing about the method, so a V1 retry would only
+ * hide the real error in user log captures:
+ *   rate limit:     -11003000 REQUEST_HIGH, -16906000 REQUEST_TOO_FREQUENT (back off instead)
+ *   token / auth:   -11001000 TOKEN_EXPIRED, -11201000 PASSWORD_ERROR, -11202000 ACCOUNT_NOT_EXIST
+ *                   (re-login, not a method-envelope mismatch)
+ *   device offline: -11300000 DEVICE_OFFLINE, -11300027 AIRPURGE_OFFLINE, -11302000 DEVICE_TIMEOUT
+ *                   (V1 won't help)
+ * and for any other non-zero inner code (a real error), an HTTP failure or a non-JSON body.
  */
-private boolean shouldFallback(resp){
-    if (!resp) return false
-    def st = resp?.status as Integer
-    if (!(st in [200, 201, 204])) return false
-    // Type-guard: a non-JSON error body makes resp.data a String; resp?.data?.result?.code
-    // would then throw. Non-Map body -> null -> not the -1 fallback signal (clean, no crash).
-    def inner = (resp?.data instanceof Map) ? resp.data.result?.code : null
-    return (inner as Integer) == -1
+@groovy.transform.Field static final List NO_FALLBACK_CODES = [
+    "-11003000", "-16906000", "-11001000", "-11201000", "-11202000", "-11300000", "-11300027", "-11302000"]
+// Takes the reply's bypassVerdict, which the caller also passes to probeCodes.
+private boolean shouldFallback(Map v){
+    if (v.kind == "inner") return v.inner.toString() == "-1"
+    if (v.kind == "outer") return !isNoFallbackCode(v.outer)
+    return false
+}
+
+// A code is matched the way pyvesync's ErrorCodes.get_error_info looks it up: the exact code
+// first, then its base, the code truncated toward zero to a multiple of 1000 ("The app looks up
+// (code / 1000) * 1000"), so e.g. -11300030 matches -11300000 DEVICE_OFFLINE.
+private boolean isNoFallbackCode(code){
+    String s = code.toString()
+    if (s in NO_FALLBACK_CODES) return true
+    // At most 18 digits, so toLong() cannot overflow (a longer code is not one of these).
+    if (!(s ==~ /-?\d{1,18}/)) return false
+    Long n = s.toLong()
+    Long base = Math.abs(n).intdiv(1000L) * 1000L
+    if (n < 0) base = -base
+    return (base.toString() in NO_FALLBACK_CODES)
+}
+
+// One-line summary of a reply's status and codes for a DEBUG probe line (no payload data). Takes
+// the verdict the caller already computed; callers build the line only when debug logging is on.
+private String probeCodes(Map v){
+    return "HTTP ${v.status}, outer code ${v.outer}, inner code ${v.inner}"
 }
 
 // ------------- END -------------

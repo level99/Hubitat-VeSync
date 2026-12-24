@@ -85,7 +85,7 @@ metadata {
         namespace: "NiklasGustafsson",
         author: "Dan Cox (community fork)",
         description: "[PREVIEW v2.3] Levoit Classic 200S (literal deviceType 'Classic200S') — mist 1-9, target humidity 30-80%, auto/manual modes only (no sleep), auto-stop, display (via setIndicatorLightSwitch -- different from Classic 300S). No warm mist. Night-light brightness passive read-only. pyvesync VeSyncHumid200S class. CROSS-CHECK: different from Classic 300S (VeSyncHumid200300S).",
-        version: "2.10",
+        version: "2.11",
         documentationLink: "https://github.com/level99/Hubitat-VeSync")
     {
         capability "Switch"
@@ -146,6 +146,10 @@ metadata {
 // Humidifier switch payload: {enabled: bool, id: 0}
 // NOT purifier shape {powerSwitch: int, switchIdx: 0}
 Map powerPayload(boolean on){ [enabled: on, id: 0] }
+// LevoitHumidifier hook: state keys kept across Save Preferences (updated() clears the rest).
+List preservedStateKeys(){ [] }
+// LevoitHumidifier hook after a successful power write: nothing else changes with power here.
+void afterPowerWrite(boolean on){ }
 
 // ---------- Mode ----------
 // CROSS-CHECK [pyvesync Classic200S.yaml (commit c98729c) / device_map.py Classic200S entry]:
@@ -176,10 +180,7 @@ def setMode(mode){
     // out-of-window re-request always fires, so a drifted cloud state stays correctable from
     // Hubitat (see isDuplicateWrite). The turningOn/powerOnPending guard keeps an in-flight
     // power-on's establishment write from being suppressed. Layers 1+2 are the primary storm fix.
-    if (!state.turningOn && !state.powerOnPending && isDuplicateWrite("mode", m)) {
-        logDebug "setMode: identical mode write within dedup window (storm duplicate); skipping"
-        return false
-    }
+    if (stormDuplicate("mode", m, "setMode")) return false
     def resp = hubBypass("setHumidityMode", [mode: m], "setHumidityMode(${m})")
     if (httpOk(resp)) {
         state.mode = m

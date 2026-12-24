@@ -76,7 +76,7 @@ metadata {
         namespace: "NiklasGustafsson",
         author: "Niklas Gustafsson",
         description: "Supports controlling the Levoit 200S air purifier",
-        version: "2.10",
+        version: "2.11",
         documentationLink: "https://github.com/level99/Hubitat-VeSync")
         {
             capability "Switch"
@@ -190,7 +190,8 @@ def update(status, nightLight)
     def enabledRaw = status.result.enabled
     boolean enabled = asBool(enabledRaw)
 
-    device.sendEvent(name: "switch", value: enabled ? "on" : "off")
+    // emitSwitchState also syncs state.lastSwitchSet, which toggle() reads (RULE54).
+    emitSwitchState(enabled)
     device.sendEvent(name: "mode", value: status.result.mode)
 
     def fl = status.result.filter_life

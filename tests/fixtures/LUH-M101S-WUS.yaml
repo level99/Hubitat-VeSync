@@ -17,7 +17,8 @@
 # CRITICAL payload divergences from VeSyncHumid200300S (Classic 300S, OasisMist 450S, LV600S A602S):
 #   - Switch: {powerSwitch: int, switchIdx: 0}  NOT  {enabled: bool, id: 0}
 #   - Mode: {workMode: value}                   NOT  {mode: value}
-#   - Mist level: API method 'virtualLevel' (not 'setVirtualLevel'),
+#   - Mist level: API method 'setVirtualLevel' (pyvesync <=3.4.2 used 'virtualLevel',
+#     which the cloud rejects; fixed in 3.5.1),
 #     payload {levelIdx: 0, virtualLevel: N, levelType: 'mist'}
 #     NOT {id: 0, level: N, type: 'mist'}
 #   - Target humidity: {targetHumidity: N}  NOT  nested {configuration.auto_target_humidity}
@@ -78,15 +79,15 @@ requests:
       method: setHumidityMode
       source: APP
 
-  # NOTE: API method is 'virtualLevel' (not 'setVirtualLevel' used by VeSyncHumid200300S)
-  # Payload field names also differ: levelIdx/virtualLevel/levelType (not id/level/type)
+  # NOTE: API method is 'setVirtualLevel' (same method name as VeSyncHumid200300S), but the
+  # payload field names differ: levelIdx/virtualLevel/levelType (not id/level/type)
   set_mist_level:
     payload:
       data:
         levelIdx: 0
         virtualLevel: 5
         levelType: mist
-      method: virtualLevel
+      method: setVirtualLevel
       source: APP
 
   # NOTE: {targetHumidity: N} top-level camelCase -- NOT nested snake_case

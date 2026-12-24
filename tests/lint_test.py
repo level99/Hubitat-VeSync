@@ -870,6 +870,475 @@ class TestRule16PIIScan:
         assert email_findings == []
 
 
+class TestRule16PrivateDomainOverlay:
+    """
+    RULE16_personal_domain enforcement through the gitignored local overlay.
+
+    The public tests/lint_config.yaml must not name a private domain (doing so
+    publishes it), so private entries live in a sibling lint_config.local.yaml
+    that lint.load_config() merges in. These tests drive lint.main() end to end
+    against a temp config + temp overlay, so they exercise the real load path
+    and never depend on (or name) the maintainer's actual overlay contents.
+    """
+
+    # A domain that appears ONLY in the temp overlay, never in a public list.
+    OVERLAY_ONLY_ENTRY = "*.overlay-only.invalid"
+    HOST_LINE = "Point the client at hub.overlay-only.invalid for the test.\n"
+    PUBLIC_CFG = "blocked_domains: []\n"
+
+    def _run_lint(self, monkeypatch, capsys, tmp_path, public_cfg, overlay, file_text):
+        """
+        Build a throwaway repo in tmp_path (tests/lint.py copied verbatim, the
+        config at its default location, an optional overlay beside it, one file
+        to scan) and run main() with no --config, so the default config path and
+        the overlay discovery are both the production code paths.
+        """
+        import importlib.util
+        import shutil
+        tests_dir = tmp_path / "tests"
+        tests_dir.mkdir()
+        shutil.copy(TESTS_DIR / "lint.py", tests_dir / "lint.py")
+        (tests_dir / "lint_config.yaml").write_text(public_cfg, encoding="utf-8")
+        if overlay is not None:
+            (tests_dir / "lint_config.local.yaml").write_text(overlay, encoding="utf-8")
+        target = tmp_path / "docs" / "notes.md"
+        target.parent.mkdir()
+        target.write_text(file_text, encoding="utf-8")
+
+        spec = importlib.util.spec_from_file_location("lint_overlay_t", tests_dir / "lint.py")
+        lint_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(lint_mod)
+        monkeypatch.setattr(lint_mod, '_collect_per_file_rules', lambda: [check_rule16_pii_scan])
+        monkeypatch.setattr(lint_mod, '_collect_repo_level_rules', lambda: [])
+        monkeypatch.setattr(sys, 'argv', ['lint.py', '--json', '--paths', str(target)])
+        with pytest.raises(SystemExit) as exc:
+            lint_mod.main()
+        if isinstance(exc.value.code, str):
+            # A message exit (an unusable overlay) aborts before any findings; let the caller see it.
+            raise exc.value
+        out = json.loads(capsys.readouterr().out)
+        return [f for f in out["findings"] if f["rule_id"] == "RULE16_personal_domain"]
+
+    def test_overlay_only_domain_is_flagged(self, monkeypatch, capsys, tmp_path):
+        """must-catch: a domain listed only in the overlay is enforced."""
+        overlay = f'blocked_domains:\n  - "{self.OVERLAY_ONLY_ENTRY}"\n'
+        hits = self._run_lint(monkeypatch, capsys, tmp_path, self.PUBLIC_CFG, overlay,
+                              self.HOST_LINE)
+        assert len(hits) == 1, hits
+        assert hits[0]["severity"] == "FAIL"
+
+    def test_overlay_match_is_case_insensitive(self, monkeypatch, capsys, tmp_path):
+        """must-catch: the config documents the match as case-insensitive."""
+        overlay = f'blocked_domains:\n  - "{self.OVERLAY_ONLY_ENTRY}"\n'
+        hits = self._run_lint(monkeypatch, capsys, tmp_path, self.PUBLIC_CFG, overlay,
+                              self.HOST_LINE.upper())
+        assert len(hits) == 1, hits
+
+    def test_overlay_merges_with_public_list(self, monkeypatch, capsys, tmp_path):
+        """must-catch: a public entry still fires when an overlay is also present."""
+        public = 'blocked_domains:\n  - "*.public-entry.invalid"\n'
+        overlay = f'blocked_domains:\n  - "{self.OVERLAY_ONLY_ENTRY}"\n'
+        hits = self._run_lint(monkeypatch, capsys, tmp_path, public, overlay,
+                              "see hub.public-entry.invalid\n")
+        assert len(hits) == 1, hits
+
+    def test_no_overlay_does_not_flag(self, monkeypatch, capsys, tmp_path):
+        """must-not-catch: without the overlay the same file is clean for this rule."""
+        hits = self._run_lint(monkeypatch, capsys, tmp_path, self.PUBLIC_CFG, None,
+                              self.HOST_LINE)
+        assert hits == []
+
+    def test_placeholder_prose_not_flagged_by_public_config(self, monkeypatch, capsys, tmp_path):
+        """must-not-catch: the public config's placeholder examples are not enforced."""
+        public = (TESTS_DIR / "lint_config.yaml").read_text(encoding="utf-8")
+        hits = self._run_lint(monkeypatch, capsys, tmp_path, public, None,
+                              'Example entry: "*.example.internal" or host.example.internal\n')
+        assert hits == []
+
+    def test_overlay_cannot_add_other_keys(self, monkeypatch, capsys, tmp_path):
+        """An overlay may only add blocked_domains; anything else is ignored."""
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("lint_overlay_k", TESTS_DIR / "lint.py")
+        lint_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(lint_mod)
+        cfg = tmp_path / "lint_config.yaml"
+        cfg.write_text("pii_allow_patterns: []\n", encoding="utf-8")
+        (tmp_path / "lint_config.local.yaml").write_text(
+            'pii_allow_patterns: [".*"]\nblocked_domains: ["*.x.invalid"]\n', encoding="utf-8")
+        loaded = lint_mod.load_config(cfg)
+        assert loaded["pii_allow_patterns"] == []
+        assert loaded["blocked_domains"] == ["*.x.invalid"]
+        assert "not overlay-mergeable" in capsys.readouterr().err
+
+    @pytest.mark.parametrize("overlay_text, expect", [
+        # Parse error: must not be swallowed (it would silently disable local enforcement).
+        ('blocked_domains: ["*.x.invalid"\n', "cannot be read or parsed"),
+        # Non-list values.
+        ("blocked_domains: 5\n", "must be a list of non-empty strings"),
+        ('blocked_domains: "*.x.invalid"\n', "must be a list of non-empty strings"),
+        ("blocked_domains: [5]\n", "must be a list of non-empty strings"),
+        ('blocked_domains: [""]\n', "must be a list of non-empty strings"),
+        ("blocked_domains:\n", "must be a list of non-empty strings"),
+        # Not a usable mapping.
+        ("", "must be a non-empty YAML mapping"),
+        ("- just\n- a list\n", "must be a non-empty YAML mapping"),
+    ])
+    def test_unusable_overlay_fails_loudly(self, monkeypatch, capsys, tmp_path, overlay_text, expect):
+        """An overlay that exists but can't be used exits non-zero naming the file."""
+        with pytest.raises(SystemExit) as exc:
+            self._run_lint(monkeypatch, capsys, tmp_path, self.PUBLIC_CFG, overlay_text,
+                           self.HOST_LINE)
+        msg = str(exc.value.code)
+        assert exc.value.code not in (0, None)
+        assert "lint_config.local.yaml" in msg, msg
+        assert expect in msg, msg
+
+    @pytest.mark.parametrize("overlay_text", [
+        "blocked_terms: 9999\n",
+        'blocked_terms: "Zebra Lamp"\n',
+        "blocked_terms: [9999]\n",
+        'blocked_terms: ["  "]\n',
+    ])
+    def test_unusable_blocked_terms_fail_loudly(self, monkeypatch, capsys, tmp_path, overlay_text):
+        """blocked_terms gets the same strict validation as blocked_domains."""
+        with pytest.raises(SystemExit) as exc:
+            self._run_lint(monkeypatch, capsys, tmp_path, self.PUBLIC_CFG, overlay_text,
+                           self.HOST_LINE)
+        msg = str(exc.value.code)
+        assert "lint_config.local.yaml" in msg and "'blocked_terms' must be a list" in msg, msg
+
+    @pytest.mark.parametrize("public, overlay", [
+        ("blocked_domains: '*.x.invalid'\n", None),                       # bare string
+        ("blocked_domains: '*.x.invalid'\n", 'blocked_domains: ["*.y.invalid"]\n'),  # + overlay
+        ("blocked_domains: [5]\n", None),                                 # non-string entry
+        ('blocked_domains: [""]\n', None),                                # empty string
+    ])
+    def test_malformed_public_domains_is_one_fail(self, tmp_path, public, overlay):
+        """A malformed public blocked_domains is one FAIL naming the config file, and the
+        per-file scan does not iterate it character by character."""
+        import importlib.util
+        from lint_rules.pii_scan import check_rule16_blocked_domains_shape
+        tests_dir = tmp_path / "tests"
+        tests_dir.mkdir()
+        (tests_dir / "lint_config.yaml").write_text(public, encoding="utf-8")
+        if overlay:
+            (tests_dir / "lint_config.local.yaml").write_text(overlay, encoding="utf-8")
+        spec = importlib.util.spec_from_file_location("lint_dom_shape", TESTS_DIR / "lint.py")
+        lint_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(lint_mod)
+        config = lint_mod.load_config(tests_dir / "lint_config.yaml")
+        shape = check_rule16_blocked_domains_shape(repo_root=tmp_path, config=config)
+        assert [(f["severity"], f["rule_id"], f["file"]) for f in shape] == [
+            ("FAIL", "RULE16_bad_blocked_domains", "tests/lint_config.yaml")]
+        per_file = run_rule(check_rule16_pii_scan, "a . x * - invalid y hub.x.invalid\n",
+                            "README.md", config=config)
+        assert [f for f in per_file if f["rule_id"] == "RULE16_personal_domain"] == []
+
+    def test_well_formed_domains_pass_shape_check(self):
+        from lint_rules.pii_scan import check_rule16_blocked_domains_shape
+        for cfg in ({}, {"blocked_domains": []}, {"blocked_domains": ["*.x.invalid"]}):
+            assert check_rule16_blocked_domains_shape(repo_root=REPO_ROOT, config=cfg) == []
+
+    def test_public_blocked_domains_are_placeholders_only(self):
+        """
+        The committed list must never name a real domain: every entry must sit
+        under a reserved / non-routable suffix (RFC 2606 / RFC 6761 / .internal).
+        """
+        import yaml
+        cfg = yaml.safe_load((TESTS_DIR / "lint_config.yaml").read_text(encoding="utf-8")) or {}
+        placeholder_suffixes = ('.invalid', '.example', '.test', '.localhost', '.local',
+                                '.internal', '.example.com', '.example.org', '.example.net')
+        offenders = [d for d in (cfg.get('blocked_domains') or [])
+                     if not str(d).lower().endswith(placeholder_suffixes)]
+        assert offenders == [], (
+            f"tests/lint_config.yaml blocked_domains names non-placeholder domain(s) {offenders}; "
+            "private domains belong in the gitignored tests/lint_config.local.yaml"
+        )
+
+
+class TestRule62BlockedTerms:
+    """
+    RULE62: terms from the gitignored overlay's blocked_terms are flagged in any
+    committable file (tracked, or untracked and not ignored). Synthetic terms only;
+    the real ones live in the local overlay.
+    """
+
+    def _repo(self, tmp_path, overlay, files):
+        """A throwaway git repo with tests/lint_config.yaml (+ optional overlay) and files.
+        Like the real repo, .gitignore lists the overlay, so `git add -A` leaves it out."""
+        import subprocess
+        (tmp_path / "tests").mkdir()
+        (tmp_path / "tests" / "lint_config.yaml").write_text("blocked_terms: []\n", encoding="utf-8")
+        if overlay is not None:
+            (tmp_path / "tests" / "lint_config.local.yaml").write_text(overlay, encoding="utf-8")
+        files = dict(files)
+        files[".gitignore"] = files.get(".gitignore", "") + "tests/lint_config.local.yaml\n"
+        for rel, text in files.items():
+            p = tmp_path / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(text, bytes):
+                p.write_bytes(text)
+            else:
+                p.write_text(text, encoding="utf-8")
+        subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+        subprocess.run(["git", "-C", str(tmp_path), "add", "-A"], check=True)
+        return tmp_path
+
+    def _run(self, tmp_path, overlay, files):
+        import importlib.util
+        from lint_rules.blocked_terms import check_rule62_blocked_terms
+        spec = importlib.util.spec_from_file_location("lint_terms_t", TESTS_DIR / "lint.py")
+        lint_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(lint_mod)
+        root = self._repo(tmp_path, overlay, files)
+        config = lint_mod.load_config(root / "tests" / "lint_config.yaml")
+        return check_rule62_blocked_terms(repo_root=root, config=config)
+
+    OVERLAY = 'blocked_terms:\n  - "Zebra Lamp"\n  - "9999"\n'
+
+    def test_overlay_term_in_doc_is_flagged(self, tmp_path):
+        """must-catch: an overlay-only phrase in a tracked doc (outside lint's per-file scan set)."""
+        hits = self._run(tmp_path, self.OVERLAY, {"docs/notes.md": "Seen on the Zebra Lamp purifier.\n"})
+        assert [(h["rule_id"], h["file"], h["line"]) for h in hits] == [
+            ("RULE62_blocked_term", "docs/notes.md", 1)]
+        assert "Zebra" not in hits[0]["title"]
+
+    def test_mixed_case_and_wrapped_phrase_flagged(self, tmp_path):
+        """must-catch: case-insensitive, and whitespace between words may vary."""
+        hits = self._run(tmp_path, self.OVERLAY, {"README.md": "zEBRA   lamp test\n"})
+        assert len(hits) == 1
+
+    def test_numeric_id_flagged_as_whole_word(self, tmp_path):
+        """must-catch: a numeric id standing alone (e.g. after 'device' or '#')."""
+        hits = self._run(tmp_path, self.OVERLAY, {".github/x.yml": "# seen on id 9999 and #9999\n"})
+        assert len(hits) == 1
+
+    def test_no_overlay_is_noop(self, tmp_path):
+        """must-not-catch: without the overlay (a contributor clone, CI) nothing is emitted,
+        not even the no-terms WARN."""
+        assert self._run(tmp_path, None, {"docs/notes.md": "Zebra Lamp 9999\n"}) == []
+
+    @pytest.mark.parametrize("text", [
+        "build 99991 and v9999 and 19999\n",     # numeric id inside a longer token
+        "ZebraLamp and Zebra Lamps\n",            # phrase as part of a longer word
+        "a zebra crossing near the lamp\n",       # the words apart
+    ])
+    def test_partial_matches_not_flagged(self, tmp_path, text):
+        """must-not-catch: no whole-word/phrase occurrence."""
+        assert self._run(tmp_path, self.OVERLAY, {"docs/notes.md": text}) == []
+
+    def _recheck(self, root):
+        """Re-run RULE62 on an existing throwaway repo (after files changed post-`git add`)."""
+        import importlib.util
+        from lint_rules.blocked_terms import check_rule62_blocked_terms
+        spec = importlib.util.spec_from_file_location("lint_terms_t2", TESTS_DIR / "lint.py")
+        lint_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(lint_mod)
+        config = lint_mod.load_config(root / "tests" / "lint_config.yaml")
+        return check_rule62_blocked_terms(repo_root=root, config=config)
+
+    def test_ignored_note_and_overlay_not_scanned(self, tmp_path):
+        """must-not-catch: a gitignored note and the overlay itself are out of scope."""
+        root = tmp_path
+        hits = self._run(root, self.OVERLAY, {"README.md": "clean\n", ".gitignore": "TODO*.md\n"})
+        assert hits == []
+        (root / "TODO.md").write_text("Zebra Lamp\n", encoding="utf-8")   # ignored, never staged
+        assert self._recheck(root) == []
+
+    def test_excludes_the_overlay_of_the_config_actually_loaded(self, tmp_path):
+        """With --config tests/custom.yaml the overlay is tests/custom.local.yaml: that file is
+        never term-scanned, but force-added it FAILs as committable (path only, no contents),
+        while a stray lint_config.local.yaml that was NOT loaded is an ordinary committable
+        file and is scanned."""
+        import importlib.util
+        import subprocess
+        from lint_rules.blocked_terms import check_rule62_blocked_terms
+        root = tmp_path
+        (root / "tests").mkdir()
+        (root / "tests" / "custom.yaml").write_text("blocked_terms: []\n", encoding="utf-8")
+        (root / "tests" / "custom.local.yaml").write_text(self.OVERLAY, encoding="utf-8")
+        (root / "tests" / "lint_config.local.yaml").write_text("old note: Zebra Lamp\n", encoding="utf-8")
+        (root / "README.md").write_text("clean\n", encoding="utf-8")
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        subprocess.run(["git", "-C", str(root), "add", "-A", "-f"], check=True)
+        spec = importlib.util.spec_from_file_location("lint_terms_t3", TESTS_DIR / "lint.py")
+        lint_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(lint_mod)
+        config = lint_mod.load_config(root / "tests" / "custom.yaml")
+        assert config["blocked_terms"] == ["Zebra Lamp", "9999"]
+        hits = check_rule62_blocked_terms(repo_root=root, config=config)
+        assert [(h["rule_id"], h["file"]) for h in hits] == [
+            ("RULE62_overlay_committable", "tests/custom.local.yaml"),
+            ("RULE62_blocked_term", "tests/lint_config.local.yaml")]
+        overlay_hit = hits[0]
+        assert overlay_hit["severity"] == "FAIL" and overlay_hit["context"] == ""
+        for field in ("title", "why", "fix", "context"):
+            assert "Zebra" not in overlay_hit[field] and "9999" not in overlay_hit[field]
+
+    @pytest.mark.parametrize("how", ["force_added", "staged_then_ignored", "not_ignored"])
+    def test_committable_overlay_fails_without_echoing_it(self, tmp_path, how):
+        """must-catch: the loaded overlay itself would be published (force-added, staged before
+        the ignore line existed, or never gitignored) -> one FAIL naming only its path."""
+        import subprocess
+        root = self._repo(tmp_path, self.OVERLAY, {"README.md": "clean\n"})
+        overlay = "tests/lint_config.local.yaml"
+        if how == "force_added":
+            subprocess.run(["git", "-C", str(root), "add", "-f", overlay], check=True)
+        elif how == "staged_then_ignored":
+            (root / ".gitignore").write_text("", encoding="utf-8")
+            subprocess.run(["git", "-C", str(root), "add", overlay], check=True)
+            (root / ".gitignore").write_text(overlay + "\n", encoding="utf-8")
+        else:
+            (root / ".gitignore").write_text("", encoding="utf-8")
+        hits = self._recheck(root)
+        assert [(h["severity"], h["rule_id"], h["file"]) for h in hits] == [
+            ("FAIL", "RULE62_overlay_committable", overlay)], hits
+        for field in ("title", "why", "fix", "context"):
+            assert "Zebra" not in hits[0][field] and "9999" not in hits[0][field]
+
+    def test_committable_overlay_without_terms_still_fails(self, tmp_path):
+        """must-catch: a force-added overlay that only holds blocked_domains is still published."""
+        import subprocess
+        root = self._repo(tmp_path, 'blocked_domains: ["*.x.invalid"]\n', {"README.md": "clean\n"})
+        subprocess.run(["git", "-C", str(root), "add", "-f", "tests/lint_config.local.yaml"], check=True)
+        hits = self._recheck(root)
+        assert [h["rule_id"] for h in hits] == ["RULE62_overlay_committable"]
+
+    def test_ignored_untracked_overlay_is_silent(self, tmp_path):
+        """must-not-catch: the normal case, an overlay that git ignores and never tracked."""
+        hits = self._run(tmp_path, self.OVERLAY, {"README.md": "clean\n"})
+        assert hits == []
+
+    @pytest.mark.parametrize("public, overlay", [
+        ("blocked_terms: Zebra Lamp\n", None),                 # scalar, no overlay
+        ("blocked_terms: Zebra Lamp\n", 'blocked_terms: ["9999"]\n'),  # scalar + overlay
+        ("blocked_terms: [5]\n", None),                        # non-string entry
+    ])
+    def test_malformed_public_terms_is_one_fail(self, tmp_path, public, overlay):
+        """A scalar in the public config is a single FAIL naming the file, not one-letter patterns."""
+        import importlib.util
+        import subprocess
+        from lint_rules.blocked_terms import check_rule62_blocked_terms
+        root = tmp_path
+        (root / "tests").mkdir()
+        (root / "tests" / "lint_config.yaml").write_text(public, encoding="utf-8")
+        if overlay:
+            (root / "tests" / "lint_config.local.yaml").write_text(overlay, encoding="utf-8")
+        (root / "README.md").write_text("a e i o u Zebra Lamp 9999\n", encoding="utf-8")
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+        spec = importlib.util.spec_from_file_location("lint_terms_t4", TESTS_DIR / "lint.py")
+        lint_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(lint_mod)
+        config = lint_mod.load_config(root / "tests" / "lint_config.yaml")
+        hits = check_rule62_blocked_terms(repo_root=root, config=config)
+        assert [(h["severity"], h["rule_id"], h["file"]) for h in hits] == [
+            ("FAIL", "RULE62_bad_blocked_terms", "tests/lint_config.yaml")]
+
+    def test_compile_terms_refuses_a_string(self):
+        from lint_rules.blocked_terms import compile_terms
+        with pytest.raises(TypeError):
+            compile_terms("Zebra Lamp")
+
+    def test_untracked_unignored_file_is_flagged(self, tmp_path):
+        """must-catch: a brand-new file not yet `git add`ed is still committable, so it is scanned."""
+        root = tmp_path
+        assert self._run(root, self.OVERLAY, {"README.md": "clean\n", ".gitignore": "TODO*.md\n"}) == []
+        (root / "docs").mkdir()
+        (root / "docs" / "new.md").write_text("draft about the Zebra Lamp\n", encoding="utf-8")
+        hits = self._recheck(root)
+        assert [(h["rule_id"], h["file"], h["line"]) for h in hits] == [
+            ("RULE62_blocked_term", "docs/new.md", 1)]
+
+    def test_phrase_wrapped_across_lines_is_flagged(self, tmp_path):
+        """must-catch: a two-word label split by a markdown line wrap; reported at its first line."""
+        hits = self._run(tmp_path, self.OVERLAY,
+                         {"docs/notes.md": "intro\nseen on the Zebra\nLamp purifier\n"})
+        assert [(h["file"], h["line"]) for h in hits] == [("docs/notes.md", 2)]
+
+    def test_svg_is_scanned(self, tmp_path):
+        """must-catch: .svg is XML text and can carry a label."""
+        hits = self._run(tmp_path, self.OVERLAY,
+                         {"docs/diagram.svg": "<svg><title>Zebra Lamp</title></svg>\n"})
+        assert [h["file"] for h in hits] == ["docs/diagram.svg"]
+
+    def test_utf16_file_is_decoded_and_flagged(self, tmp_path):
+        """must-catch: a UTF-16-LE file with a BOM (read as UTF-8 it would match nothing)."""
+        data = b"\xff\xfe" + "line one\r\nthe Zebra Lamp unit\r\n".encode("utf-16-le")
+        hits = self._run(tmp_path, self.OVERLAY, {"docs/export.txt": data})
+        assert [(h["file"], h["line"]) for h in hits] == [("docs/export.txt", 2)]
+
+    @pytest.mark.parametrize("name, data, expect_hit", [
+        ("docs/legacy.txt", "caf\xe9 near the Zebra Lamp\n".encode("cp1252"), True),   # cp1252 fallback
+        ("tools/run", b"#!/bin/sh\necho Zebra Lamp\n", True),                          # no suffix
+        ("docs/blob.bin", b"\x89PNG\r\n\x1a\n\x00\x00Zebra Lamp\x00", False),           # NULs, no BOM
+    ])
+    def test_content_sniffing(self, tmp_path, name, data, expect_hit):
+        """Encoding/binary detection goes by content, not suffix."""
+        hits = self._run(tmp_path, self.OVERLAY, {name: data})
+        assert bool(hits) is expect_hit, hits
+
+    @pytest.mark.parametrize("codec", ["utf-16-le", "utf-16-be"])
+    def test_bomless_utf16_is_decoded_and_flagged(self, tmp_path, codec):
+        """must-catch: BOM-less UTF-16 (NULs on alternate bytes) is text, not binary."""
+        data = "line one\nthe Zebra Lamp unit\n".encode(codec)
+        assert not data.startswith((b"\xff\xfe", b"\xfe\xff"))
+        hits = self._run(tmp_path, self.OVERLAY, {"docs/export.txt": data})
+        assert [(h["file"], h["line"]) for h in hits] == [("docs/export.txt", 2)]
+
+    def test_binary_with_scattered_nuls_is_skipped(self, tmp_path):
+        """must-not-catch: random binary with scattered NULs is not mistaken for UTF-16."""
+        import random
+        rng = random.Random(1234)
+        blob = bytearray(rng.randrange(256) for _ in range(4096))
+        for i in range(0, 4096, 37):
+            blob[i] = 0
+        blob[100:110] = b"Zebra Lamp"
+        from lint_rules.blocked_terms import decode_text
+        assert decode_text(bytes(blob)) is None
+        assert self._run(tmp_path, self.OVERLAY, {"docs/blob.dat": bytes(blob)}) == []
+
+    def test_decode_text_unit(self):
+        from lint_rules.blocked_terms import decode_text
+        assert decode_text(b"\xff\xfe\x00\x00" + "hi".encode("utf-32-le")) == "hi"   # UTF-32 before UTF-16
+        assert decode_text(b"\xfe\xff" + "hi".encode("utf-16-be")) == "hi"
+        assert decode_text(b"\xef\xbb\xbfhi") == "hi"
+        assert decode_text(b"a\x00b") is None
+
+    @pytest.mark.parametrize("overlay", [
+        "blocked_terms: []\n",                                         # empty list
+        'blocked_term: ["Zebra Lamp"]\n',                             # misspelled (also warned at load)
+        'blockedTerms: ["Zebra Lamp"]\n',                             # camelCase
+        'blocked_domains: ["*.x.invalid"]\nBlocked-Terms: ["Zebra Lamp"]\n',  # misspelled beside domains
+    ])
+    def test_overlay_naming_terms_but_loading_none_warns(self, tmp_path, overlay):
+        """An overlay that names blocked_terms (or a near miss) but loads no terms gets one WARN."""
+        hits = self._run(tmp_path, overlay, {"README.md": "Zebra Lamp\n"})
+        assert [(h["severity"], h["rule_id"]) for h in hits] == [("WARN", "RULE62_no_blocked_terms")]
+
+    def test_domains_only_overlay_is_silent(self, tmp_path):
+        """must-not-catch: an overlay that only enforces domains never meant to supply terms."""
+        assert self._run(tmp_path, 'blocked_domains: ["*.x.invalid"]\n', {"README.md": "Zebra Lamp\n"}) == []
+
+    def test_overlay_meant_terms_unit(self):
+        from lint_rules.blocked_terms import overlay_meant_terms
+        assert overlay_meant_terms(["blocked_terms"]) == ["blocked_terms"]
+        assert overlay_meant_terms(["blocked_trems", "BLOCKED_TERMS"]) == ["blocked_trems", "BLOCKED_TERMS"]
+        assert overlay_meant_terms(["blocked_domains", "pii_allow_patterns", "exemptions"]) == []
+        assert overlay_meant_terms(None) == []
+
+    def test_public_blocked_terms_stay_empty_or_placeholder(self):
+        """The committed list must never hold a real term (angle-bracket placeholders only)."""
+        import yaml
+        cfg = yaml.safe_load((TESTS_DIR / "lint_config.yaml").read_text(encoding="utf-8")) or {}
+        assert "blocked_terms" in cfg, "tests/lint_config.yaml must declare blocked_terms: []"
+        offenders = [t for t in (cfg.get("blocked_terms") or [])
+                     if not (str(t).startswith("<") and str(t).endswith(">"))]
+        assert offenders == [], (
+            f"tests/lint_config.yaml blocked_terms holds non-placeholder term(s) {offenders}; "
+            "real terms belong in the gitignored tests/lint_config.local.yaml")
+
+
 # ---------------------------------------------------------------------------
 # Rule 20 — Re-entrance guards
 # ---------------------------------------------------------------------------
@@ -4250,6 +4719,397 @@ class TestRule50DedupClearOnFailure:
         findings = run_rule(TestRule50DedupClearOnFailure._rule, self.GOOD_NO_DEDUP, "LevoitEverestAir")
         assert not any(f['rule_id'] == 'RULE50_dedup_clear_on_failure' for f in findings), findings
 
+    # MUST-CATCH (post-extraction shape): the setter records via the shared stormDuplicate() gate but
+    # still forgets the failure-path clear. RULE50 must recognise stormDuplicate, not just isDuplicateWrite.
+    BAD_STORM_NO_CLEAR = textwrap.dedent("""\
+        def setNightLight(mode) {
+            String m = (mode as String).trim().toLowerCase()
+            if (stormDuplicate("nightLight", m, "setNightLight")) return false
+            def result = false
+            parent.sendBypassRequest(device, [data:[night_light:m], method:"setNightLight"]) { resp ->
+                if (checkHttpResponse("setNightLight", resp)) { result = true }
+            }
+            return result
+        }
+    """)
+
+    # MUST-NOT-CATCH: the stormDuplicate helper itself records via isDuplicateWrite but must NOT clear
+    # (its callers own the clear); the rule skips it by name.
+    HELPER_DEF = textwrap.dedent("""\
+        boolean stormDuplicate(String slot, value, String methodName) {
+            if (!state.turningOn && !state.powerOnPending && isDuplicateWrite(slot, value)) {
+                logDebug "${methodName}: identical ${slot} write within dedup window (storm duplicate); skipping"
+                return true
+            }
+            return false
+        }
+    """)
+
+    def test_storm_no_clear_fails(self):
+        findings = run_rule(TestRule50DedupClearOnFailure._rule, self.BAD_STORM_NO_CLEAR, "LevoitCore200S Light")
+        assert any(f['rule_id'] == 'RULE50_dedup_clear_on_failure' for f in findings), findings
+
+    def test_stormDuplicate_helper_not_flagged(self):
+        findings = run_rule(TestRule50DedupClearOnFailure._rule, self.HELPER_DEF, "LevoitChildBaseLib")
+        assert not any(f['rule_id'] == 'RULE50_dedup_clear_on_failure' for f in findings), findings
+
+
+class TestRule58LibHookContract:
+    """RULE58: a driver #including a family library must provide (itself, or via a sibling lib) the
+    host hooks that library requires — a missing hook is a runtime MissingMethodException, not a
+    compile error, so this rule turns it into a build-time FAIL."""
+
+    from lint_rules.lib_hook_contract import check_rule58_lib_hook_contract as _rule
+
+    # MUST-CATCH: includes LevoitV2Air (requires getValidModes + applyStatus) but defines neither,
+    # and no sibling lib on disk provides them.
+    BAD_MISSING_HOOK = textwrap.dedent("""\
+        #include level99.LevoitDiagnostics
+        #include level99.LevoitChildBase
+        #include level99.LevoitV2Air
+        metadata { definition(name: "Levoit Test Air", namespace: "NiklasGustafsson") {} }
+        def on() { }
+    """)
+
+    # MUST-NOT-CATCH: same includes, but the driver defines both required hooks (one with a
+    # private/return-type modifier, to exercise the flexible def detection).
+    GOOD_HAS_HOOKS = textwrap.dedent("""\
+        #include level99.LevoitDiagnostics
+        #include level99.LevoitChildBase
+        #include level99.LevoitV2Air
+        metadata { definition(name: "Levoit Test Air", namespace: "NiklasGustafsson") {} }
+        def getValidModes() { ["auto","sleep","manual"] }
+        private String applyStatus(status) { }
+        def on() { }
+    """)
+
+    # MUST-NOT-CATCH: a library file REQUIRES hooks, it does not provide them — out of scope.
+    LIB_FILE = textwrap.dedent("""\
+        library(name: "LevoitV2Air", namespace: "level99")
+        #include level99.LevoitChildBase
+        def setMode(mode) { if (!(mode in getValidModes())) return }
+    """)
+
+    # MUST-CATCH: the required hook is only present as a COMMENTED-OUT definition. The lib
+    # still calls getValidModes() at runtime, so a commented-out def does NOT satisfy the
+    # contract — the driver throws MissingMethodException on first use. Pre-fix the rule
+    # scanned RAW source, so the block-commented `def getValidModes()` (on its own line inside
+    # /* */) matched _METHOD_DEF_RE and was falsely counted as provided (false negative).
+    # applyStatus IS really provided; only getValidModes is commented out, isolating the
+    # comment-blindness: RULE58 must fire for getValidModes.
+    BAD_COMMENTED_OUT_HOOK = textwrap.dedent("""\
+        #include level99.LevoitDiagnostics
+        #include level99.LevoitChildBase
+        #include level99.LevoitV2Air
+        metadata { definition(name: "Levoit Test Air", namespace: "NiklasGustafsson") {} }
+        def applyStatus(status) { }
+        /*
+        def getValidModes() { ["auto","sleep","manual"] }
+        */
+    """)
+
+    def test_missing_hook_fails(self):
+        findings = run_rule(TestRule58LibHookContract._rule, self.BAD_MISSING_HOOK, "LevoitTestAir")
+        assert any(f['rule_id'] == 'RULE58_lib_hook_contract' for f in findings), findings
+
+    def test_has_hooks_passes(self):
+        findings = run_rule(TestRule58LibHookContract._rule, self.GOOD_HAS_HOOKS, "LevoitTestAir")
+        assert not any(f['rule_id'] == 'RULE58_lib_hook_contract' for f in findings), findings
+
+    def test_library_file_is_not_held_to_providing_hooks(self):
+        # A library REQUIRES hooks; it is checked against its LIB_CONTRACTS row (half 2), never
+        # told to define the hooks it calls. (This synthetic lib no longer calls applyStatus, so
+        # half 2 reports that row entry as stale; that is the only finding.)
+        findings = run_rule(TestRule58LibHookContract._rule, self.LIB_FILE, "LevoitV2AirLib")
+        titles = [f['title'] for f in findings if f['rule_id'] == 'RULE58_lib_hook_contract']
+        assert not any("required host hook" in t for t in titles), titles
+        assert len(titles) == 1 and "'applyStatus'" in titles[0] and "no longer calls" in titles[0], titles
+
+    def test_commented_out_hook_fails(self):
+        # A commented-out hook must NOT count as provided (comment-blind = false negative).
+        findings = run_rule(TestRule58LibHookContract._rule, self.BAD_COMMENTED_OUT_HOOK, "LevoitTestAir")
+        matches = [f for f in findings if f['rule_id'] == 'RULE58_lib_hook_contract']
+        assert matches, findings
+        # Specifically the commented-out getValidModes must be flagged; applyStatus is real.
+        assert any('getValidModes' in f['title'] for f in matches), matches
+        assert not any("'applyStatus()'" in f['title'] for f in matches), matches
+
+    @staticmethod
+    def _hook_titles(findings):
+        return [f['title'] for f in findings if f['rule_id'] == 'RULE58_lib_hook_contract']
+
+    # MUST-CATCH: a driver whose history comment says "shared library (Phase 2)". The old raw-text
+    # `\blibrary\s*\(` skip treated it as a library and never checked it (Core 200S shipped so).
+    def test_library_word_in_history_comment_is_still_checked(self):
+        src = textwrap.dedent("""\
+            // 2026-05-03: v2.5  Migrated to LevoitCorePurifier shared library (Phase 2).
+            #include level99.LevoitDiagnostics
+            #include level99.LevoitChildBase
+            #include level99.LevoitCorePurifier
+            metadata { definition(name: "Levoit Test Core", namespace: "NiklasGustafsson") {} }
+            private boolean supportsAutoMode() { false }
+            private String supportedFanSpeedsJson() { "[]" }
+        """)
+        titles = self._hook_titles(run_rule(TestRule58LibHookContract._rule, src, "LevoitTestCore"))
+        assert any("'getSpeedBands()'" in t for t in titles), titles
+
+    # MUST-NOT-CATCH (dedupe): a commented-out duplicate include adds no second finding; a
+    # block-commented include alone is not an include at all.
+    def test_commented_include_is_ignored(self):
+        src = textwrap.dedent("""\
+            #include level99.LevoitDiagnostics
+            #include level99.LevoitChildBase
+            #include level99.LevoitV2Air
+            // #include level99.LevoitV2Air
+            /*
+            #include level99.LevoitV2Air
+            */
+            metadata { definition(name: "Levoit Test Air", namespace: "NiklasGustafsson") {} }
+            def applyStatus(status) { }
+            def on() { }
+        """)
+        titles = self._hook_titles(run_rule(TestRule58LibHookContract._rule, src, "LevoitTestAir"))
+        assert len([t for t in titles if 'getValidModes' in t]) == 1, titles
+        only_commented = textwrap.dedent("""\
+            #include level99.LevoitDiagnostics
+            #include level99.LevoitChildBase
+            /*
+            #include level99.LevoitV2Air
+            */
+            // #include level99.LevoitV2Air
+            metadata { definition(name: "Levoit Test", namespace: "NiklasGustafsson") {} }
+            def on() { }
+        """)
+        assert self._hook_titles(
+            run_rule(TestRule58LibHookContract._rule, only_commented, "LevoitTest")) == []
+
+    # MUST-CATCH: the applyStatus hook the old table missed for these three families.
+    @pytest.mark.parametrize("lib", ["LevoitVitalPurifier", "LevoitFan", "LevoitHumidifier"])
+    def test_family_driver_missing_applyStatus_fails(self, lib):
+        from lint_rules.lib_hook_contract import LIB_CONTRACTS
+        # Every other hook of the row is defined, so applyStatus is the only one missing.
+        extra = "".join(
+            f"def {hook}({', '.join(f'a{i}' for i in range(n))}) {{ }}\n"
+            for hook, n in LIB_CONTRACTS[lib]["hooks"].items() if hook != "applyStatus")
+        src = textwrap.dedent(f"""\
+            #include level99.LevoitDiagnostics
+            #include level99.LevoitChildBase
+            #include level99.{lib}
+            metadata {{ definition(name: "Levoit Test", namespace: "NiklasGustafsson") {{}} }}
+            def on() {{ }}
+        """) + extra
+        titles = self._hook_titles(run_rule(TestRule58LibHookContract._rule, src, "LevoitTest"))
+        assert any("'applyStatus()'" in t for t in titles), titles
+        good = src + "def applyStatus(status) { }\n"
+        assert self._hook_titles(run_rule(TestRule58LibHookContract._rule, good, "LevoitTest")) == []
+
+    # MUST-CATCH: wrong arity. getValidModes(requiredArg) cannot bind the library's zero-arg call.
+    # MUST-NOT-CATCH: an optional parameter does accept the zero-arg call.
+    def test_hook_arity(self):
+        base = textwrap.dedent("""\
+            #include level99.LevoitDiagnostics
+            #include level99.LevoitChildBase
+            #include level99.LevoitV2Air
+            metadata { definition(name: "Levoit Test Air", namespace: "NiklasGustafsson") {} }
+            def on() { }
+            def applyStatus(status) { }
+        """)
+        bad = self._hook_titles(run_rule(TestRule58LibHookContract._rule,
+                                         base + "def getValidModes(requiredArg) { [] }\n", "LevoitTestAir"))
+        assert any("getValidModes" in t and "argument" in t for t in bad), bad
+        ok = self._hook_titles(run_rule(TestRule58LibHookContract._rule,
+                                        base + "def getValidModes(filter = null) { [] }\n", "LevoitTestAir"))
+        assert ok == [], ok
+
+    # MUST-CATCH: a hook name that appears only inside a multiline string is not a definition.
+    def test_hook_inside_multiline_string_is_not_a_definition(self):
+        src = textwrap.dedent('''\
+            #include level99.LevoitDiagnostics
+            #include level99.LevoitChildBase
+            #include level99.LevoitV2Air
+            metadata { definition(name: "Levoit Test Air", namespace: "NiklasGustafsson") {} }
+            def on() { }
+            def applyStatus(status) { }
+            def help() {
+                return """
+            def getValidModes() { ["auto"] }
+            """
+            }
+        ''')
+        titles = self._hook_titles(run_rule(TestRule58LibHookContract._rule, src, "LevoitTestAir"))
+        assert any("'getValidModes()'" in t for t in titles), titles
+
+    # MUST-CATCH: a missing dependency library (CoreAQ is written against CorePurifier).
+    def test_missing_dependency_library_fails(self):
+        src = textwrap.dedent("""\
+            #include level99.LevoitDiagnostics
+            #include level99.LevoitChildBase
+            #include level99.LevoitCoreAQPurifier
+            metadata { definition(name: "Levoit Test AQ", namespace: "NiklasGustafsson") {} }
+            def on() { }
+            private List getAutoModes() { [] }
+        """)
+        titles = self._hook_titles(run_rule(TestRule58LibHookContract._rule, src, "LevoitTestAQ"))
+        assert any("level99.LevoitCorePurifier" in t for t in titles), titles
+
+    # Completeness (half 2) on the real corpus: every shared library's LIB_CONTRACTS row equals the
+    # hooks derived from what the library actually calls.
+    def test_real_libraries_match_their_contract_rows(self):
+        from lint_rules.lib_hook_contract import LIB_CONTRACTS, derive_required_hooks
+        from lint_rules._helpers import is_library_file
+        libs_dir = REPO_ROOT / "Drivers" / "Levoit"
+        seen = set()
+        for p in sorted(libs_dir.glob("*.groovy")):
+            src = p.read_text(encoding="utf-8")
+            if not is_library_file(src):
+                continue
+            findings = run_rule(TestRule58LibHookContract._rule, src, p.name)
+            assert findings == [], [f['title'] for f in findings]
+            seen.add(p.stem[:-3] if p.stem.endswith("Lib") else p.stem)
+        assert seen == set(LIB_CONTRACTS), f"rows {set(LIB_CONTRACTS)} vs libraries {seen}"
+        # And the derivation is not vacuous: it does find the hooks of a known library.
+        v2 = (libs_dir / "LevoitV2AirLib.groovy").read_text(encoding="utf-8")
+        chain = [(libs_dir / f"{d}Lib.groovy").read_text(encoding="utf-8")
+                 for d in LIB_CONTRACTS["LevoitV2Air"]["requires_libs"]]
+        assert set(derive_required_hooks(v2, chain)) == {"getValidModes", "applyStatus"}
+
+    # MUST-CATCH (half 2): a library that starts calling a new host method its row does not list,
+    # and a row that lists a hook the library no longer calls.
+    def test_library_contract_drift_fails(self):
+        lib = (REPO_ROOT / "Drivers" / "Levoit" / "LevoitV2AirLib.groovy").read_text(encoding="utf-8")
+        drifted = lib + "\ndef brandNewThing() { return newHostHook(1) }\n"
+        titles = self._hook_titles(run_rule(TestRule58LibHookContract._rule, drifted, "LevoitV2AirLib"))
+        assert any("newHostHook" in t for t in titles), titles
+        stale = lib.replace("getValidModes()", "validModesList")
+        titles = self._hook_titles(run_rule(TestRule58LibHookContract._rule, stale, "LevoitV2AirLib"))
+        assert any("getValidModes" in t and "no longer calls" in t for t in titles), titles
+
+    # MUST-CATCH (half 2): the library calls a hook with the declared arity AND another one. One
+    # matching call must not pass the row: the host's definition binds only the declared count.
+    # MUST-NOT-CATCH: every call at the declared arity (the real library), and a second call site at
+    # that same arity.
+    def test_library_calls_hook_with_mixed_arities_fails(self):
+        lib = (REPO_ROOT / "Drivers" / "Levoit" / "LevoitV2AirLib.groovy").read_text(encoding="utf-8")
+        mixed = lib + "\ndef extraCaller() { return getValidModes(1) }\n"
+        titles = self._hook_titles(run_rule(TestRule58LibHookContract._rule, mixed, "LevoitV2AirLib"))
+        assert any("getValidModes" in t and "[0, 1]" in t for t in titles), titles
+        same = lib + "\ndef extraCaller() { return getValidModes() }\n"
+        assert self._hook_titles(run_rule(TestRule58LibHookContract._rule, same, "LevoitV2AirLib")) == []
+        assert self._hook_titles(run_rule(TestRule58LibHookContract._rule, lib, "LevoitV2AirLib")) == []
+
+    # DOCUMENTED DECISION: hooks are single-arity by convention. A library calling applyStatus at
+    # 1 and 0 args still FAILs (half 2), although a host could take both with an optional
+    # parameter; on the driver side (half 1) such an optional parameter is accepted for the row's
+    # single count (MUST-NOT-CATCH).
+    def test_optional_host_parameter_does_not_exempt_mixed_library_calls(self):
+        lib = (REPO_ROOT / "Drivers" / "Levoit" / "LevoitV2AirLib.groovy").read_text(encoding="utf-8")
+        mixed = lib + "\ndef extraCaller() { applyStatus() }\n"
+        titles = self._hook_titles(run_rule(TestRule58LibHookContract._rule, mixed, "LevoitV2AirLib"))
+        assert any("applyStatus" in t and "[0, 1]" in t for t in titles), titles
+        driver = textwrap.dedent("""\
+            #include level99.LevoitDiagnostics
+            #include level99.LevoitChildBase
+            #include level99.LevoitV2Air
+            metadata { definition(name: "Levoit Test Air", namespace: "NiklasGustafsson") {} }
+            def on() { }
+            def getValidModes() { [] }
+            def applyStatus(status = null) { }
+        """)
+        assert self._hook_titles(run_rule(TestRule58LibHookContract._rule, driver, "LevoitTestAir")) == []
+
+    def test_real_drivers_pass(self):
+        from lint_rules.groovy_lite import clean_source
+        from lint_rules.lib_hook_contract import check_rule58_lib_hook_contract
+        bad = []
+        for p in sorted((REPO_ROOT / "Drivers" / "Levoit").glob("*.groovy")):
+            src = p.read_text(encoding="utf-8")
+            _, cl = clean_source(src)
+            bad += check_rule58_lib_hook_contract(path=p, raw_lines=src.splitlines(), cleaned_lines=cl,
+                                                  raw_text=src, config={}, rel_base=REPO_ROOT)
+        assert bad == [], [(f['file'], f['title']) for f in bad]
+
+    VIRTUAL_LIKE = textwrap.dedent("""\
+        #include level99.LevoitChildBase
+        metadata { definition(name: "VeSync Integration Virtual", namespace: "x") {} }
+        def sendBypassRequest(equipment, payload, Closure closure) { }
+    """)
+
+    def test_waiver_covers_only_its_listed_requirements(self):
+        """The virtual parent's waivers cover ChildBase's on() and the Diagnostics dependency only:
+        the same file including a family library is still held to that library's hooks."""
+        name = "VeSyncIntegrationVirtual"
+        assert self._hook_titles(run_rule(TestRule58LibHookContract._rule, self.VIRTUAL_LIKE, name)) == []
+        with_family = self.VIRTUAL_LIKE.replace(
+            "#include level99.LevoitChildBase", "#include level99.LevoitChildBase\n#include level99.LevoitV2Air")
+        titles = self._hook_titles(run_rule(TestRule58LibHookContract._rule, with_family, name))
+        assert any("'getValidModes()'" in t for t in titles), titles
+        # the waivers are per file: another driver with the same shape is not waived
+        titles = self._hook_titles(run_rule(TestRule58LibHookContract._rule, self.VIRTUAL_LIKE, "LevoitOther"))
+        assert any("'on()'" in t for t in titles) and any("LevoitDiagnostics" in t for t in titles), titles
+
+    @pytest.mark.parametrize("call", ["ensureSwitchOn()", "httpOk(resp)", "this.reportWriteFailure(t, r)",
+                                      "reportWriteError(t, c)"])
+    def test_waiver_precondition_is_self_checking(self, call):
+        """must-catch: the waived virtual parent starts calling a ChildBase method that reaches
+        on() / recordError(), so its waivers no longer hold."""
+        src = self.VIRTUAL_LIKE + f"def x(resp) {{ {call} }}\n"
+        titles = self._hook_titles(run_rule(TestRule58LibHookContract._rule, src, "VeSyncIntegrationVirtual"))
+        assert any("waivers no longer hold" in t for t in titles), titles
+
+    def test_real_virtual_parent_meets_the_waiver_precondition(self):
+        """The real VeSyncIntegrationVirtual calls none of the methods its waivers rule out
+        (names in comments or strings do not count)."""
+        from lint_rules.lib_hook_contract import waiver_preconditions, _blank
+        import re as _re
+        name = "VeSyncIntegrationVirtual.groovy"
+        levoit = REPO_ROOT / "Drivers" / "Levoit"
+        forbidden = waiver_preconditions(name, levoit)
+        # Derived from ChildBase each run; today exactly these (the derivation is live).
+        assert forbidden == ["ensureSwitchOn", "httpOk", "reportWriteError", "reportWriteFailure"], forbidden
+        blank = _blank((levoit / name).read_text(encoding="utf-8"))
+        called = [m for m in forbidden if _re.search(r'(?<![\w.$@])(?:this\.)?' + m + r'\s*\(', blank)]
+        assert called == [], called
+
+    def test_new_childbase_helper_reaching_on_is_a_precondition(self, tmp_path):
+        """must-catch: a new ChildBase helper that reaches on() through another ChildBase method,
+        called by the waived virtual parent, breaks the waiver (no hand-kept list to update)."""
+        import shutil
+        from lint_rules.groovy_lite import clean_source
+        from lint_rules.lib_hook_contract import check_rule58_lib_hook_contract
+        levoit = REPO_ROOT / "Drivers" / "Levoit"
+        d = tmp_path / "Drivers" / "Levoit"
+        d.mkdir(parents=True)
+        for f in ("LevoitChildBaseLib.groovy", "LevoitDiagnosticsLib.groovy"):
+            shutil.copy(levoit / f, d / f)
+        with open(d / "LevoitChildBaseLib.groovy", "a", encoding="utf-8") as fh:
+            fh.write("\ndef powerUpForProbe() { ensureSwitchOn() }\n")
+        src = self.VIRTUAL_LIKE + "def probe() { powerUpForProbe() }\n"
+        p = d / "VeSyncIntegrationVirtual.groovy"
+        p.write_text(src, encoding="utf-8")
+        _, cl = clean_source(src)
+        titles = [f["title"] for f in check_rule58_lib_hook_contract(
+            path=p, raw_lines=src.splitlines(), cleaned_lines=cl, raw_text=src, config={}, rel_base=tmp_path)]
+        assert any("powerUpForProbe()" in t and "waivers no longer hold" in t for t in titles), titles
+
+    def test_stale_waiver_fails(self):
+        src = self.VIRTUAL_LIKE + "def on() { }\ndef recordError(m, c) { }\n"
+        titles = self._hook_titles(run_rule(TestRule58LibHookContract._rule, src, "VeSyncIntegrationVirtual"))
+        assert len([t for t in titles if "no longer matches" in t]) == 2, titles
+
+    def test_derivation_sees_this_calls_handlers_and_per_method_locals(self):
+        """must-catch (library half): a hook called as `this.x(`, a hook named by string in runIn,
+        and a name that is a parameter of ONE method but called from another method."""
+        lib = (REPO_ROOT / "Drivers" / "Levoit" / "LevoitV2AirLib.groovy").read_text(encoding="utf-8")
+        drifted = lib + textwrap.dedent("""
+            def addedA() { this.hookViaThis() }
+            def addedB() { runIn(5, "hookViaRunIn") }
+            def addedC(cbParam) { cbParam(1) }
+            def addedD() { cbParam(2) }
+        """)
+        titles = self._hook_titles(run_rule(TestRule58LibHookContract._rule, drifted, "LevoitV2AirLib"))
+        for hook in ("hookViaThis", "hookViaRunIn", "cbParam"):
+            assert any(f"'{hook}()'" in t for t in titles), (hook, titles)
+
 
 # ---------------------------------------------------------------------------
 # Rule 30 — Direct log.X calls in driver body
@@ -6348,6 +7208,41 @@ class TestIsBehavioralOnoffSetter:
             f"got: {result}"
         )
 
+    # canonOnOff emit form with a payload that is not `? 1 : 0` (a boolean body):
+    # must-catch, or the setter is never checked for its BP24 comment.
+    def test_canononoff_setter_with_boolean_payload_classified_setter(self):
+        body = (
+            'def setWaterShortageDrying(onOff) {\n'
+            '    if (!requireNonEmptyEnum(onOff, "setWaterShortageDrying")) return false\n'
+            '    String val = (onOff as String).trim().toLowerCase()\n'
+            '    String canon = canonOnOff(val)\n'
+            '    if (device.currentValue("waterShortageDrying") == canon) return true\n'
+            '    Boolean v = (canon == "on")\n'
+            '    def resp = hubBypass("setWaterShortageDrying", [waterShortageDryingSwitch: v], "t")\n'
+            '    if (httpOk(resp)) device.sendEvent(name:"waterShortageDrying", value: canon)\n'
+            '}\n'
+        )
+        result = self._is_setter('setWaterShortageDrying', body)
+        assert result is True, (
+            "a canonOnOff setter with a boolean payload must be classified True, "
+            f"got: {result}"
+        )
+
+    # Must-not-catch: a mode setter whose emitted var comes from another helper.
+    def test_mode_setter_emitting_other_helper_value_not_setter(self):
+        body = (
+            'def setMode(mode) {\n'
+            '    String m = (mode as String).trim().toLowerCase()\n'
+            '    String api = canonMode(m)\n'
+            '    def resp = hubBypass("setHumidityMode", [workMode: api], "t")\n'
+            '    if (httpOk(resp)) device.sendEvent(name:"mode", value: api)\n'
+            '}\n'
+        )
+        result = self._is_setter('setMode', body)
+        assert result is False, (
+            f"a mode setter must not be classified as an on/off setter, got: {result}"
+        )
+
 
 # ---------------------------------------------------------------------------
 # Verifier internals — find_safeintarg_command_methods (bp26)
@@ -6498,6 +7393,61 @@ class TestIsOnoffEmitting:
             '}\n'
         )
         assert self._emit(body) is False
+
+    # Shape (d): X = canonOnOff(...). Must-catch: before it, every setter written in the
+    # blessed BP25 helper form was outside the C3 check's scope.
+    def test_identifier_via_canononoff_emitting(self):
+        """sendEvent emits var assigned from canonOnOff() → emitting."""
+        body = (
+            'def setWaterShortageDrying(onOff) {\n'
+            '    String val = (onOff as String).trim().toLowerCase()\n'
+            '    String canon = canonOnOff(val)\n'
+            '    Boolean v = (canon == "on")\n'
+            '    def resp = hubBypass("setWaterShortageDrying", [waterShortageDryingSwitch: v], "t")\n'
+            '    if (httpOk(resp)) device.sendEvent(name:"waterShortageDrying", value: canon)\n'
+            '}\n'
+        )
+        assert self._emit(body) is True
+
+    def test_identifier_via_other_helper_not_emitting(self):
+        """Must-not-catch: a var assigned from a different helper (a mode mapper) → not emitting."""
+        body = (
+            'def setMode(mode) {\n'
+            '    String m = canonMode(mode)\n'
+            '    device.sendEvent(name:"mode", value: m)\n'
+            '}\n'
+        )
+        assert self._emit(body) is False
+
+    def test_canononoff_on_a_different_var_not_emitting(self):
+        """Must-not-catch: canonOnOff assigns one var, sendEvent emits another (a mode string)."""
+        body = (
+            'def setMode(mode, onOff) {\n'
+            '    String canon = canonOnOff(onOff)\n'
+            '    String m = mode as String\n'
+            '    device.sendEvent(name:"mode", value: m)\n'
+            '}\n'
+        )
+        assert self._emit(body) is False
+
+    def test_ungated_canononoff_setter_classified_neither(self):
+        """
+        Must-catch end to end: a canonOnOff setter with no C3 gate and no rationale is in
+        scope and classified NEITHER (the check's failing verdict).
+        """
+        from check_c3_gate_coverage import is_behavioral_onoff_setter, classify
+        src = (
+            'def setWaterShortageDrying(onOff) {\n'
+            '    if (!requireNonEmptyEnum(onOff, "setWaterShortageDrying")) return false\n'
+            '    String val = (onOff as String).trim().toLowerCase()\n'
+            '    String canon = canonOnOff(val)\n'
+            '    Boolean v = (canon == "on")\n'
+            '    def resp = hubBypass("setWaterShortageDrying", [waterShortageDryingSwitch: v], "t")\n'
+            '    if (httpOk(resp)) device.sendEvent(name:"waterShortageDrying", value: canon)\n'
+            '}\n'
+        )
+        assert is_behavioral_onoff_setter('setWaterShortageDrying', src, src) is True
+        assert classify(src, 0, src) == "NEITHER"
 
     def test_resolve_delegate_callee_body_same_file(self):
         """_resolve_delegate_callee_body resolves a doSet* callee in the same source."""
@@ -10300,20 +11250,24 @@ class TestRule55BareBoolFlagEq:
 
 class TestRule56TemperatureScaleEmit:
     """
-    RULE56: the `temperature` attribute must be emitted only through the shared
-    emitTemperature() helper (LevoitChildBaseLib). An inline sendEvent that hardcodes a
-    Fahrenheit unit (`unit:"°F"`) is the C5 hardcoded-scale bug class — flagged. The
-    helper's own definition file is exempt (it IS the sanctioned emitter); an
-    emitTemperature() call, a non-temperature sendEvent, and a commented-out inline emit
-    must NOT flag.
+    RULE56: temperature must be rendered in the hub's scale through the shared
+    LevoitChildBaseLib helpers (emitTemperature() attribute emit / tempTileString() tile
+    string, both via hubScaleTemp()). ANY hardcoded temperature-unit literal (°F/°C,
+    glyph or \\u00B0 escape) in a driver's runtime code is the C5 hardcoded-scale bug
+    class — flagged. Two shapes: the sendEvent-unit form AND the info-tile string form
+    (`"Temp: ${x}°F"`, the shape that originally slipped past). The helpers' own
+    definition file is exempt (it carries the sanctioned literals); the sanctioned helper
+    calls carry no literal; a bare degree sign (vent angle) and a metadata doc-string are
+    not temperature-scale decisions and must NOT flag; a commented-out emit must NOT flag.
 
     Both-ways proof: orchestrator-owned.
     """
 
     _RULE_ID = 'RULE56_temperature_scale_emit'
 
-    # MUST-CATCH: the inline hardcoded-°F block (the C5 shape) — both °C and °F branches;
-    # keying on the °F branch flags it exactly once.
+    # MUST-CATCH: the inline hardcoded-scale block (the C5 shape) — BOTH the °C and the °F
+    # branch hardcode a temperature-unit literal, so the broadened per-literal rule flags
+    # each (2 findings). Each line IS an independent hardcoded-unit site.
     BAD_INLINE_F = textwrap.dedent("""\
         def applyStatus(status) {
             def r = status.result
@@ -10329,15 +11283,39 @@ class TestRule56TemperatureScaleEmit:
         }
     """)
 
-    # MUST-CATCH: the same bug expressed with a `\\u00B0F` escape unit literal — still an
-    # inline hardcoded-Fahrenheit emit bypassing the helper.
+    # MUST-CATCH: the same bug expressed with a `\\u00B0F` escape unit literal — still a
+    # hardcoded-Fahrenheit emit bypassing the helper.
     BAD_INLINE_ESCAPE = textwrap.dedent("""\
         def applyStatus(status) {
             device.sendEvent(name:"temperature", value: 68.3, unit:"\\u00B0F")
         }
     """)
 
-    # MUST-NOT-CATCH: the sanctioned emitTemperature() call — no temperature sendEvent here.
+    # MUST-CATCH (the newly-covered shape): the info-tile string form. No sendEvent at
+    # all — a bare interpolated display string hardcoding °F. This is the form that
+    # slipped past the original name:"temperature"-keyed rule and caused the C5 bug on
+    # the Tower/Pedestal fan tiles.
+    BAD_TILE_F = textwrap.dedent("""\
+        def applyStatus(status) {
+            def parts = []
+            if (r.temperature != null && (r.temperature as Integer) > 0) {
+                Float tf = (r.temperature as Integer) / 10.0f
+                parts << "Temp: ${tf}°F"
+            }
+        }
+    """)
+
+    # MUST-CATCH: a hardcoded °F unit on ANY attribute is the same bug class (an attribute
+    # carrying a temperature unit must follow the hub scale). The original rule exempted
+    # non-`temperature` sendEvents; the broadened predicate correctly treats a hardcoded
+    # temperature-scale unit literal as the defect regardless of the attribute name.
+    BAD_HARDCODED_UNIT_ANY_ATTR = textwrap.dedent("""\
+        def applyStatus(status) {
+            device.sendEvent(name:"heatingSetpoint", value: 70, unit:"°F")
+        }
+    """)
+
+    # MUST-NOT-CATCH: the sanctioned emitTemperature() call — no degree-unit literal here.
     GOOD_HELPER_CALL = textwrap.dedent("""\
         def applyStatus(status) {
             def r = status.result
@@ -10345,8 +11323,39 @@ class TestRule56TemperatureScaleEmit:
         }
     """)
 
+    # MUST-NOT-CATCH: the sanctioned tempTileString() tile — the fixed shape. The unit
+    # comes from hubScaleTemp() inside the helper, so the call site carries no literal.
+    GOOD_TILE_HELPER = textwrap.dedent("""\
+        def applyStatus(status) {
+            def parts = []
+            if (r.temperature != null && (r.temperature as Integer) > 0) {
+                parts << "Temp: ${tempTileString(r.temperature as Integer)}"
+            }
+        }
+    """)
+
+    # MUST-NOT-CATCH: a bare degree sign with no F/C — a real EverestAir vent-angle tile.
+    # Not a temperature scale, so it is out of the bug class by construction.
+    GOOD_BARE_DEGREE = textwrap.dedent("""\
+        def applyStatus(status) {
+            def parts = []
+            if (r.fanRotateAngle != null) parts << "Vent: ${r.fanRotateAngle as Integer}°"
+        }
+    """)
+
+    # MUST-NOT-CATCH: a metadata doc-string mentioning a scale in prose is documentation,
+    # not a runtime scale decision (defensive — no current driver metadata has one).
+    GOOD_METADATA_DOCSTRING = textwrap.dedent("""\
+        metadata {
+            definition(name: "Foo", namespace: "level99", author: "x",
+                description: "reports ambient temperature in °F (raw / 10)") {
+                capability "TemperatureMeasurement"
+            }
+        }
+    """)
+
     # MUST-NOT-CATCH: the helper's OWN definition (lives in LevoitChildBaseLib.groovy, the
-    # one file allowed to carry the temperature sendEvent).
+    # one file allowed to carry the temperature-unit literals).
     GOOD_HELPER_DEFINITION = textwrap.dedent("""\
         void emitTemperature(rawTempTimesTen) {
             double tempF = (rawTempTimesTen as Integer) / 10.0
@@ -10356,13 +11365,6 @@ class TestRule56TemperatureScaleEmit:
             } else {
                 device.sendEvent(name:"temperature", value: Math.round(tempF * 10) / 10.0, unit:"°F")
             }
-        }
-    """)
-
-    # MUST-NOT-CATCH: a non-temperature sendEvent (even with a °F unit) is out of scope.
-    GOOD_NON_TEMPERATURE_EMIT = textwrap.dedent("""\
-        def applyStatus(status) {
-            device.sendEvent(name:"heatingSetpoint", value: 70, unit:"°F")
         }
     """)
 
@@ -10377,15 +11379,16 @@ class TestRule56TemperatureScaleEmit:
     def test_inline_fahrenheit_emit_fails(self):
         findings = run_rule(check_rule56_temperature_scale_emit, self.BAD_INLINE_F)
         assert any(f['rule_id'] == self._RULE_ID for f in findings), (
-            f"Expected RULE56 for inline hardcoded-°F temperature emit, got: {findings}"
+            f"Expected RULE56 for inline hardcoded-scale temperature emit, got: {findings}"
         )
         assert any(f.get('severity') == 'FAIL' for f in findings
                    if f.get('rule_id') == self._RULE_ID), (
             f"RULE56 finding must carry severity='FAIL' to gate lint --strict; got: {findings}"
         )
-        # Exactly one finding — keying on the °F branch flags an inline block once.
-        assert sum(1 for f in findings if f['rule_id'] == self._RULE_ID) == 1, (
-            f"Expected exactly one RULE56 finding per inline block, got: {findings}"
+        # Both the °C and °F branch lines hardcode a unit literal — the broadened
+        # per-literal rule flags each.
+        assert sum(1 for f in findings if f['rule_id'] == self._RULE_ID) == 2, (
+            f"Expected 2 RULE56 findings (°C + °F branch lines), got: {findings}"
         )
 
     def test_inline_escape_unit_emit_fails(self):
@@ -10394,10 +11397,44 @@ class TestRule56TemperatureScaleEmit:
             f"Expected RULE56 for inline °F emit using a \\u00B0 escape unit, got: {findings}"
         )
 
+    def test_tile_string_hardcoded_fahrenheit_fails(self):
+        # The newly-covered shape: an info-tile string hardcoding °F (no sendEvent).
+        findings = run_rule(check_rule56_temperature_scale_emit, self.BAD_TILE_F)
+        assert any(f['rule_id'] == self._RULE_ID for f in findings), (
+            f"Expected RULE56 for a hardcoded-°F info-tile string, got: {findings}"
+        )
+        assert sum(1 for f in findings if f['rule_id'] == self._RULE_ID) == 1, (
+            f"Expected exactly one RULE56 finding for the single tile-string line, got: {findings}"
+        )
+
+    def test_hardcoded_unit_any_attribute_fails(self):
+        findings = run_rule(check_rule56_temperature_scale_emit, self.BAD_HARDCODED_UNIT_ANY_ATTR)
+        assert any(f['rule_id'] == self._RULE_ID for f in findings), (
+            f"A hardcoded temperature-scale unit literal must flag regardless of attribute, got: {findings}"
+        )
+
     def test_helper_call_passes(self):
         findings = run_rule(check_rule56_temperature_scale_emit, self.GOOD_HELPER_CALL)
         assert not any(f['rule_id'] == self._RULE_ID for f in findings), (
             f"emitTemperature() call must not flag RULE56, got: {findings}"
+        )
+
+    def test_tile_helper_call_passes(self):
+        findings = run_rule(check_rule56_temperature_scale_emit, self.GOOD_TILE_HELPER)
+        assert not any(f['rule_id'] == self._RULE_ID for f in findings), (
+            f"tempTileString() tile (no literal) must not flag RULE56, got: {findings}"
+        )
+
+    def test_bare_degree_vent_angle_passes(self):
+        findings = run_rule(check_rule56_temperature_scale_emit, self.GOOD_BARE_DEGREE)
+        assert not any(f['rule_id'] == self._RULE_ID for f in findings), (
+            f"A bare degree sign (vent angle, no F/C) must not flag RULE56, got: {findings}"
+        )
+
+    def test_metadata_docstring_passes(self):
+        findings = run_rule(check_rule56_temperature_scale_emit, self.GOOD_METADATA_DOCSTRING)
+        assert not any(f['rule_id'] == self._RULE_ID for f in findings), (
+            f"A metadata doc-string mentioning a scale in prose must not flag RULE56, got: {findings}"
         )
 
     def test_helper_definition_file_exempt(self):
@@ -10407,7 +11444,7 @@ class TestRule56TemperatureScaleEmit:
             fname="LevoitChildBaseLib.groovy",
         )
         assert not any(f['rule_id'] == self._RULE_ID for f in findings), (
-            f"The helper's own definition file (LevoitChildBaseLib) must be exempt, got: {findings}"
+            f"The helpers' own definition file (LevoitChildBaseLib) must be exempt, got: {findings}"
         )
 
     def test_helper_definition_flags_elsewhere(self):
@@ -10417,12 +11454,6 @@ class TestRule56TemperatureScaleEmit:
         findings = run_rule(check_rule56_temperature_scale_emit, self.GOOD_HELPER_DEFINITION)
         assert any(f['rule_id'] == self._RULE_ID for f in findings), (
             f"The inline emit body in a driver file (not the helper) must flag RULE56, got: {findings}"
-        )
-
-    def test_non_temperature_emit_passes(self):
-        findings = run_rule(check_rule56_temperature_scale_emit, self.GOOD_NON_TEMPERATURE_EMIT)
-        assert not any(f['rule_id'] == self._RULE_ID for f in findings), (
-            f"A non-temperature sendEvent must not flag RULE56, got: {findings}"
         )
 
     def test_commented_out_emit_passes(self):
@@ -10642,3 +11673,929 @@ class TestRule57SandboxForbiddenCalls:
         assert not self._fail_ids(findings), (
             f"A matching exemption must suppress the RULE57 finding, got: {findings}"
         )
+
+
+class TestRule59Docverify:
+    """
+    RULE59 (docverify): index docs name only things that exist.
+      check 1 — BP-catalog title range == highest BP entry
+      check 2 — every cited RULE<N> is defined (RULE<N>_example placeholders excluded)
+      check 3 — relative .md cross-refs resolve
+    """
+
+    @staticmethod
+    def _build(td, bp_doc=None, claude_doc=None, rule_ids=(13, 58), extra_py=""):
+        root = Path(td)
+        (root / "tests" / "lint_rules").mkdir(parents=True)
+        # Production declaration style: `def check_rule<N>_<suffix>(...)`.
+        defs = "\n".join(f"def check_rule{n}_dummy_rule(repo_root, config):\n    return []"
+                         for n in rule_ids)
+        (root / "tests" / "lint_rules" / "dummy.py").write_text(defs + "\n" + extra_py, encoding="utf-8")
+        (root / "docs").mkdir(parents=True, exist_ok=True)
+        if bp_doc is not None:
+            (root / "docs" / "BUG-PATTERNS.md").write_text(bp_doc, encoding="utf-8")
+        if claude_doc is not None:
+            (root / "CLAUDE.md").write_text(claude_doc, encoding="utf-8")
+        return root
+
+    @staticmethod
+    def _fail(findings, prefix):
+        return [f for f in findings if f["severity"] == "FAIL" and f["rule_id"].startswith(prefix)]
+
+    def test_real_repo_passes(self):
+        from lint_rules.docverify import check_rule59_docverify
+        fails = [f for f in check_rule59_docverify(repo_root=REPO_ROOT, config={})
+                 if f["severity"] == "FAIL"]
+        assert fails == [], f"RULE59 must pass on the real repo; got: {fails}"
+
+    def test_bp_catalog_extent_drift_fails(self):
+        from lint_rules.docverify import check_rule59_docverify
+        with tempfile.TemporaryDirectory() as td:
+            root = self._build(td, bp_doc="# Catalog (BP1-29)\n\n## BP1\n\n## BP30\n")
+            findings = check_rule59_docverify(repo_root=root, config={})
+        assert self._fail(findings, "RULE59_bp_catalog_extent"), (
+            f"Title BP1-29 but catalog defines BP30 — expected extent FAIL; got: {findings}")
+
+    def test_bp_subset_reference_not_flagged(self):
+        from lint_rules.docverify import check_rule59_docverify
+        with tempfile.TemporaryDirectory() as td:
+            root = self._build(
+                td, bp_doc="# Catalog (BP1-30)\n\n## BP1\n\n## BP30\n\nExisting BP1-23 get backfilled.\n")
+            findings = check_rule59_docverify(repo_root=root, config={})
+        assert not self._fail(findings, "RULE59_bp_catalog_extent"), (
+            f"Correct title + a BP1-23 subset reference must not FAIL; got: {findings}")
+
+    def test_undefined_rule_citation_fails_and_example_excluded(self):
+        from lint_rules.docverify import check_rule59_docverify
+        with tempfile.TemporaryDirectory() as td:
+            root = self._build(
+                td,
+                bp_doc="# Catalog (BP1-58)\n\n## BP58\n",
+                claude_doc="See RULE13 and RULE58. A bad ref RULE777. Template rule_id='RULE99_example'.\n",
+            )
+            findings = check_rule59_docverify(repo_root=root, config={})
+        exist = self._fail(findings, "RULE59_rule_id_exists")
+        assert any("RULE777" in f["title"] for f in exist), f"RULE777 must FAIL; got: {exist}"
+        assert not any("RULE99" in f["title"] for f in exist), (
+            f"RULE99_example placeholder must NOT be flagged; got: {exist}")
+        assert not any(("RULE13" in f["title"] or "RULE58" in f["title"]) for f in exist), (
+            f"Defined RULE13/RULE58 must NOT be flagged; got: {exist}")
+
+    def test_real_inventory_discovers_production_style_rules(self):
+        # The pre-fix pattern `\bdef\s+check_rule(\d+)\b` found 0 of the real declarations
+        # (`_` after the number is a word char), which silently disabled the citation check.
+        from lint_rules.docverify import defined_rule_numbers
+        found = defined_rule_numbers(REPO_ROOT / "tests" / "lint_rules")
+        assert {"13", "33", "33b", "33c", "58", "59", "60", "61", "62"} <= found, sorted(found)
+
+    def test_empty_rule_inventory_fails_and_still_checks_citations(self):
+        from lint_rules.docverify import check_rule59_docverify
+        with tempfile.TemporaryDirectory() as td:
+            root = self._build(td, bp_doc="# Catalog (BP1-58)\n\n## BP58\n",
+                               claude_doc="See RULE13.\n", rule_ids=())
+            findings = check_rule59_docverify(repo_root=root, config={})
+        assert self._fail(findings, "RULE59_rule_inventory_empty"), findings
+        assert any("RULE13" in f["title"] for f in self._fail(findings, "RULE59_rule_id_exists")), findings
+
+    def test_rule_name_in_string_or_comment_is_not_a_definition(self):
+        from lint_rules.docverify import check_rule59_docverify
+        extra = ('# def check_rule777_ghost(repo_root, config):\n'
+                 'NOTE = "def check_rule777_ghost(repo_root, config):"\n'
+                 'class Holder:\n    def check_rule777_method(self):\n        return []\n')
+        with tempfile.TemporaryDirectory() as td:
+            root = self._build(td, bp_doc="# Catalog (BP1-58)\n\n## BP58\n",
+                               claude_doc="See RULE13 and RULE777.\n", extra_py=extra)
+            findings = check_rule59_docverify(repo_root=root, config={})
+        exist = self._fail(findings, "RULE59_rule_id_exists")
+        assert any("RULE777" in f["title"] for f in exist), exist
+        assert not any("RULE13" in f["title"] for f in exist), exist
+
+    def test_catalog_without_title_range_fails(self):
+        from lint_rules.docverify import check_rule59_docverify
+        with tempfile.TemporaryDirectory() as td:
+            root = self._build(td, bp_doc="# Bug-Pattern Catalog\n\n## BP1\n\n## BP30\n")
+            findings = check_rule59_docverify(repo_root=root, config={})
+        assert self._fail(findings, "RULE59_bp_catalog_extent"), findings
+
+    def test_letter_suffixed_rule_ids(self):
+        # check_rule33_x and check_rule33c_x defined: RULE33c and RULE33a (the unsuffixed rule)
+        # resolve; the typo RULE33d does not.
+        from lint_rules.docverify import check_rule59_docverify
+        extra = ("def check_rule33_case(path, raw_lines, cleaned_lines, raw_text, config, rel_base):\n    return []\n"
+                 "def check_rule33b_raw(path, raw_lines, cleaned_lines, raw_text, config, rel_base):\n    return []\n"
+                 "def check_rule33c_lowercased(path, raw_lines, cleaned_lines, raw_text, config, rel_base):\n    return []\n")
+        with tempfile.TemporaryDirectory() as td:
+            # RULE58 exists (from _build) but has no lettered series, so RULE58a is made up.
+            root = self._build(td, bp_doc="# Catalog (BP1-58)\n\n## BP58\n",
+                               claude_doc="See RULE33, RULE33a, RULE33c, RULE33d and RULE58a.\n", extra_py=extra)
+            findings = check_rule59_docverify(repo_root=root, config={})
+        titles = sorted(f["title"] for f in self._fail(findings, "RULE59_rule_id_exists"))
+        assert len(titles) == 2 and "RULE33d" in titles[0] and "RULE58a" in titles[1], titles
+
+    def test_broken_md_crossref_fails_and_good_link_passes(self):
+        from lint_rules.docverify import check_rule59_docverify
+        with tempfile.TemporaryDirectory() as td:
+            root = self._build(
+                td,
+                bp_doc="# Catalog (BP1-58)\n\n## BP58\n",
+                claude_doc="Good [x](docs/BUG-PATTERNS.md). Bad [y](docs/ghost.md).\n",
+            )
+            findings = check_rule59_docverify(repo_root=root, config={})
+        xref = self._fail(findings, "RULE59_doc_crossref_exists")
+        assert any("ghost.md" in f["title"] for f in xref), f"Broken link must FAIL; got: {xref}"
+        assert not any("BUG-PATTERNS.md" in f["title"] for f in xref), (
+            f"Existing link must NOT FAIL; got: {xref}")
+
+
+class TestRule60SpecVacuity:
+    """
+    RULE60 (spec vacuity): a Spock assertion must be able to fail. Repo-level rule that
+    globs src/test/groovy and flags identical-operand comparisons (X==X, "on"=="on",
+    5==5). Does NOT catch semantic vacuity — that's the both-ways proof's job.
+    """
+
+    @staticmethod
+    def _build(td, spec, fname="drivers/FooSpec.groovy"):
+        root = Path(td)
+        p = root / "src" / "test" / "groovy" / fname
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(spec, encoding="utf-8")
+        return root
+
+    @staticmethod
+    def _fails(findings):
+        return [f for f in findings if f["severity"] == "FAIL" and f["rule_id"] == "RULE60_spec_vacuity"]
+
+    def test_identical_operand_variants_fail(self):
+        from lint_rules.spec_vacuity import check_rule60_spec_vacuity
+        for line in ['x == x', '"on" == "on"', '5 == 5', 'true == true',
+                     'a.b == a.b', 'x != x', 'assert x == x', '(x == x)',
+                     'ok && b == b', 'def r = state.mode == state.mode']:
+            with tempfile.TemporaryDirectory() as td:
+                root = self._build(td, f"then:\n    {line}\n")
+                findings = check_rule60_spec_vacuity(repo_root=root, config={})
+            assert self._fails(findings), f"expected RULE60 FAIL for `{line}`"
+
+    def test_legitimate_assertions_not_flagged(self):
+        from lint_rules.spec_vacuity import check_rule60_spec_vacuity
+        # 'true' bare and 'foo(x) == foo(x)' (arg-bearing) are deliberately NOT flagged.
+        # Distinct string/char literals (even equal-length) must NOT collapse into a false
+        # self-comparison — the operands stay textually distinct, so the backreference won't match.
+        for line in ['a == b', 'data.enabled == true', 'x != y', 'true',
+                     'driver.currentValue("switch") == "on"', 'result.size() == 3',
+                     'foo(x) == foo(x)', '"ab" == "cd"', "'a' != 'b'", '"on" == "of"']:
+            with tempfile.TemporaryDirectory() as td:
+                root = self._build(td, f"then:\n    {line}\n")
+                findings = check_rule60_spec_vacuity(repo_root=root, config={})
+            assert not self._fails(findings), f"false positive on legitimate `{line}`"
+
+    def test_partial_operand_and_call_comparisons_not_flagged(self):
+        # must-not-catch: an operand that is only PART of one side (`after == after + delta`
+        # compares after to after+delta), and calls, which are two evaluations that can differ.
+        from lint_rules.spec_vacuity import check_rule60_spec_vacuity
+        for line in ['after == after + expectedDelta', 'queue.poll() != queue.poll()',
+                     'foo() == foo()', 'x + a == a', '!x == x', 'a == a?.b', 'a == a as Integer',
+                     'a == a * 2', 'n == n++']:
+            with tempfile.TemporaryDirectory() as td:
+                root = self._build(td, f"then:\n    {line}\n")
+                findings = check_rule60_spec_vacuity(repo_root=root, config={})
+            assert not self._fails(findings), f"false positive on `{line}`"
+
+    def test_suppression_comment_skips(self):
+        from lint_rules.spec_vacuity import check_rule60_spec_vacuity
+        with tempfile.TemporaryDirectory() as td:
+            root = self._build(td, "then:\n    x == x  // nofail-ok deliberate reflexivity\n")
+            findings = check_rule60_spec_vacuity(repo_root=root, config={})
+        assert not self._fails(findings), "a `// nofail-ok` line must be skipped"
+
+    def test_identical_operands_inside_string_not_flagged(self):
+        # Identical operands that are string DATA (not a real assertion) must NOT be flagged.
+        from lint_rules.spec_vacuity import check_rule60_spec_vacuity
+        for line in ['ex.message.contains("a == a")', 'log.any { it.contains("5 == 5") }',
+                     'result.msg == "code x != x path"']:
+            with tempfile.TemporaryDirectory() as td:
+                root = self._build(td, f"then:\n    {line}\n")
+                findings = check_rule60_spec_vacuity(repo_root=root, config={})
+            assert not self._fails(findings), f"string-data operands must NOT be flagged: `{line}`"
+
+    def test_real_specs_pass(self):
+        # The real spec corpus must be clean today (measured: 0 structural-vacuity shapes).
+        from lint_rules.spec_vacuity import check_rule60_spec_vacuity
+        findings = self._fails(check_rule60_spec_vacuity(repo_root=REPO_ROOT, config={}))
+        assert findings == [], f"real specs must be vacuity-clean; got: {findings}"
+
+
+class TestRule61SpecEmpty:
+    """
+    RULE61 (spec empty): a concrete Spock spec class must contribute >=1 feature method.
+    Catches the silent shape — a compiling but hollow / class-@Ignore'd spec that runs 0
+    tests while the suite stays green. Per-class (files may hold several classes),
+    abstract bases excluded, repo-level.
+    """
+
+    _FEATURE = '    def "does a thing"() {\n        expect: 1 + 1 == 2\n    }\n'
+
+    @staticmethod
+    def _build(td, body, fname="drivers/FooSpec.groovy"):
+        root = Path(td)
+        p = root / "src" / "test" / "groovy" / fname
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body, encoding="utf-8")
+        return root
+
+    @staticmethod
+    def _fails(findings):
+        return [f for f in findings if f["severity"] == "FAIL" and f["rule_id"] == "RULE61_spec_empty"]
+
+    def test_empty_concrete_spec_fails(self):
+        from lint_rules.spec_empty import check_rule61_spec_empty
+        body = "package drivers\nclass FooSpec extends HubitatSpec {\n    def setup() { }\n}\n"
+        with tempfile.TemporaryDirectory() as td:
+            root = self._build(td, body)
+            findings = check_rule61_spec_empty(repo_root=root, config={})
+        assert self._fails(findings), "empty concrete spec (no feature methods) must FAIL"
+
+    def test_class_level_ignore_fails(self):
+        from lint_rules.spec_empty import check_rule61_spec_empty
+        body = f"package drivers\n@Ignore\nclass FooSpec extends HubitatSpec {{\n{self._FEATURE}}}\n"
+        with tempfile.TemporaryDirectory() as td:
+            root = self._build(td, body)
+            findings = check_rule61_spec_empty(repo_root=root, config={})
+        assert self._fails(findings), "class-level @Ignore'd spec must FAIL even with feature methods"
+
+    def test_multi_class_file_one_empty_fails(self):
+        # A file whose TOTAL feature count is >0 but one of its classes is hollow.
+        from lint_rules.spec_empty import check_rule61_spec_empty
+        body = (f"package drivers\nclass RealSpec extends HubitatSpec {{\n{self._FEATURE}}}\n"
+                "class HollowSpec extends HubitatSpec {\n    def helper() { }\n}\n")
+        with tempfile.TemporaryDirectory() as td:
+            root = self._build(td, body)
+            findings = check_rule61_spec_empty(repo_root=root, config={})
+        assert len(self._fails(findings)) == 1, "per-class: the hollow class in a multi-class file must FAIL"
+        assert "HollowSpec" in self._fails(findings)[0]["title"]
+
+    def test_concrete_spec_with_feature_passes(self):
+        from lint_rules.spec_empty import check_rule61_spec_empty
+        body = f"package drivers\nclass FooSpec extends HubitatSpec {{\n{self._FEATURE}}}\n"
+        with tempfile.TemporaryDirectory() as td:
+            root = self._build(td, body)
+            findings = check_rule61_spec_empty(repo_root=root, config={})
+        assert not self._fails(findings), "a spec with a feature method must PASS"
+
+    def test_abstract_base_not_flagged(self):
+        # HubitatSpec-shaped base: abstract, extends Specification, 0 features → must NOT fire.
+        from lint_rules.spec_empty import check_rule61_spec_empty
+        body = ("package support\nabstract class HubitatSpec extends Specification {\n"
+                "    def helper() { }\n}\n")
+        with tempfile.TemporaryDirectory() as td:
+            root = self._build(td, body, fname="support/HubitatSpec.groovy")
+            findings = check_rule61_spec_empty(repo_root=root, config={})
+        assert not self._fails(findings), "an abstract base class must NOT be flagged"
+
+    def test_method_level_ignore_not_flagged(self):
+        # @Ignore on a FEATURE method is legitimate (skip one test); only class-level is caught.
+        from lint_rules.spec_empty import check_rule61_spec_empty
+        body = ("package drivers\nclass FooSpec extends HubitatSpec {\n"
+                '    @Ignore\n    def "flaky one"() { expect: true }\n'
+                '    def "real one"() { expect: 1 == 1 }\n}\n')
+        with tempfile.TemporaryDirectory() as td:
+            root = self._build(td, body)
+            findings = check_rule61_spec_empty(repo_root=root, config={})
+        assert not self._fails(findings), "method-level @Ignore must NOT fire (class has features)"
+
+    def test_suppression_comment_skips(self):
+        from lint_rules.spec_empty import check_rule61_spec_empty
+        body = ("package drivers\nclass MarkerSpec extends HubitatSpec {  // nofail-ok placeholder\n"
+                "    def setup() { }\n}\n")
+        with tempfile.TemporaryDirectory() as td:
+            root = self._build(td, body)
+            findings = check_rule61_spec_empty(repo_root=root, config={})
+        assert not self._fails(findings), "a `// nofail-ok` class line must be skipped"
+
+    def test_inline_annotated_feature_counts(self):
+        # A same-line-annotated feature (@Unroll def "...") is a real feature — must count,
+        # including a fully-qualified annotation (@spock.lang.Unroll, with dots).
+        from lint_rules.spec_empty import check_rule61_spec_empty
+        for ann in ['@Unroll', '@spock.lang.Unroll', '@PendingFeature']:
+            body = ("package drivers\nclass QuxSpec extends HubitatSpec {\n"
+                    f'    {ann} def "inline annotated #x"() {{ expect: x }}\n}}\n')
+            with tempfile.TemporaryDirectory() as td:
+                root = self._build(td, body)
+                findings = check_rule61_spec_empty(repo_root=root, config={})
+            assert not self._fails(findings), f"inline-annotated feature must count: {ann}"
+
+    def test_class_decl_inside_string_not_flagged(self):
+        # A `class X extends Y` inside a triple-quoted string is data, not a real class decl —
+        # it must not create a fake class span that leaves the real class looking empty.
+        from lint_rules.spec_empty import check_rule61_spec_empty
+        body = ('package drivers\nclass BarSpec extends HubitatSpec {\n'
+                '    def src = """\nclass Injected extends HubitatSpec { }\n"""\n'
+                + self._FEATURE + '}\n')
+        with tempfile.TemporaryDirectory() as td:
+            root = self._build(td, body)
+            findings = check_rule61_spec_empty(repo_root=root, config={})
+        assert not self._fails(findings), "a class decl inside a string must NOT trip RULE61"
+
+    def test_single_quoted_feature_counts(self):
+        # must-not-catch: Spock allows `def 'text'()` as a feature name.
+        from lint_rules.spec_empty import check_rule61_spec_empty
+        body = ("package drivers\nclass FooSpec extends HubitatSpec {\n"
+                "    def 'does a thing'() {\n        expect: 1 + 1 == 2\n    }\n}\n")
+        with tempfile.TemporaryDirectory() as td:
+            root = self._build(td, body)
+            findings = check_rule61_spec_empty(repo_root=root, config={})
+        assert not self._fails(findings), "a single-quoted feature must count"
+
+    @pytest.mark.parametrize("decl", [
+        "public class FooSpec extends HubitatSpec {",              # modifier
+        "final class FooSpec extends HubitatSpec {",               # another modifier
+        "class FooSpec\n        extends HubitatSpec {",            # extends on the next line
+        "@Stepwise\nclass FooSpec extends HubitatSpec {",          # annotated (line above)
+        "@Stepwise class FooSpec extends HubitatSpec {",           # annotated (same line)
+        "class FooSpec<T> extends HubitatSpec {",                  # generics
+    ])
+    def test_empty_spec_declaration_variants_fail(self, decl):
+        # must-catch: each declaration shape the old line-anchored pattern missed.
+        from lint_rules.spec_empty import check_rule61_spec_empty
+        body = f"package drivers\n{decl}\n    def setup() {{ }}\n}}\n"
+        with tempfile.TemporaryDirectory() as td:
+            root = self._build(td, body)
+            findings = check_rule61_spec_empty(repo_root=root, config={})
+        assert self._fails(findings), f"empty spec must FAIL for: {decl!r}"
+        with tempfile.TemporaryDirectory() as td:
+            root = self._build(td, f"package drivers\n{decl}\n{self._FEATURE}}}\n")
+            findings = check_rule61_spec_empty(repo_root=root, config={})
+        assert not self._fails(findings), f"spec with a feature must PASS for: {decl!r}"
+
+    def test_same_line_class_ignore_fails(self):
+        from lint_rules.spec_empty import check_rule61_spec_empty
+        body = f"package drivers\n@Ignore class FooSpec extends HubitatSpec {{\n{self._FEATURE}}}\n"
+        with tempfile.TemporaryDirectory() as td:
+            root = self._build(td, body)
+            findings = check_rule61_spec_empty(repo_root=root, config={})
+        assert self._fails(findings), "same-line class @Ignore must FAIL"
+
+    def test_features_outside_the_class_body_do_not_count(self):
+        # must-catch: the hollow spec's body is empty; the feature-named method belongs to a
+        # later non-spec helper class, which the old "until the next spec decl" span counted.
+        from lint_rules.spec_empty import check_rule61_spec_empty
+        body = ("package drivers\nclass HollowSpec extends HubitatSpec {\n    def setup() { }\n}\n"
+                "class Helper {\n" + self._FEATURE + "}\n")
+        with tempfile.TemporaryDirectory() as td:
+            root = self._build(td, body)
+            findings = check_rule61_spec_empty(repo_root=root, config={})
+        assert [f["title"].split("'")[1] for f in self._fails(findings)] == ["HollowSpec"]
+
+    def test_real_specs_pass(self):
+        # Every concrete spec class in the corpus must own >=1 feature method today.
+        from lint_rules.spec_empty import check_rule61_spec_empty
+        findings = self._fails(check_rule61_spec_empty(repo_root=REPO_ROOT, config={}))
+        assert findings == [], f"real specs must all contribute tests; got: {findings}"
+
+
+# ---------------------------------------------------------------------------
+# RULE63 — BP29 family: emit only after a confirmed write
+# ---------------------------------------------------------------------------
+
+class TestRule63EmitAfterWrite:
+    """RULE63: a speed/level/mode/fanSpeed... event emitted right after a write helper must be gated
+    on the helper's result."""
+
+    from lint_rules.bp29_emit_after_write import check_rule63_bp29_emit_after_write as _rule
+
+    @staticmethod
+    def _hits(src):
+        return [(f['line'], f['title']) for f in run_rule(TestRule63EmitAfterWrite._rule, src, "LevoitTestLib")
+                if f['rule_id'] == 'RULE63_bp29_emit_after_write']
+
+    # The verbatim pre-fix Vital setSpeed("sleep") line (LevoitVitalPurifierLib before 7b5b256).
+    PRE_FIX_VITAL = textwrap.dedent("""\
+        def setSpeed(spd) {
+            String s = (spd as String).trim().toLowerCase()
+            if (s == "sleep") { if (!setMode("sleep")) clearDuplicateWrite("speed"); device.sendEvent(name:"speed", value:"on"); return }
+        }
+    """)
+
+    @pytest.mark.parametrize("src", [
+        PRE_FIX_VITAL,
+        # the same shape on two lines
+        textwrap.dedent("""\
+            def setSpeed(spd) {
+                if (!setMode("sleep")) clearDuplicateWrite("speed")
+                device.sendEvent(name:"speed", value:"on")
+            }
+        """),
+        # bare call, result discarded (the pre-extraction EverestAir/SproutAir switch)
+        textwrap.dedent("""\
+            def setSpeed(s) {
+                switch (s) {
+                    case "sleep":  setMode("sleep"); device.sendEvent(name:"speed", value:"sleep"); return
+                }
+            }
+        """),
+        # result captured, emit ignores it
+        textwrap.dedent("""\
+            def setSpeed(s) {
+                boolean ok = setMode("auto")
+                sendEvent(name:"mode", value:"auto")
+            }
+        """),
+        # failure block without an exit, then state assignment + another emit before the flagged one
+        textwrap.dedent("""\
+            def setSpeed(s) {
+                if (!setFanSpeed(2)) {
+                    clearDuplicateWrite("speed")
+                }
+                state.speed = "medium"
+                device.sendEvent(name:"level", value: 50)
+                device.sendEvent(name:"speed", value:"medium")
+            }
+        """),
+    ])
+    def test_ungated_emit_fails(self, src):
+        assert self._hits(src), src
+
+    def test_pre_fix_vital_line_is_reported_on_its_line(self):
+        hits = self._hits(self.PRE_FIX_VITAL)
+        assert [(line, "'speed'" in t and "setMode" in t) for line, t in hits] == [(3, True)], hits
+
+    @pytest.mark.parametrize("src", [
+        # the fixed shape: emit gated on the helper
+        'def setSpeed(s) {\n    if (setMode("sleep")) device.sendEvent(name:"speed", value:"on"); return\n}\n',
+        # failure branch exits before the emit (block and single-statement forms)
+        textwrap.dedent("""\
+            def setSpeed(s) {
+                if (!setMode("sleep")) { clearDuplicateWrite("speed"); return }
+                device.sendEvent(name:"speed", value:"on")
+            }
+        """),
+        'def setSpeed(s) {\n    if (!setMode("sleep")) return false\n    device.sendEvent(name:"speed", value:"on")\n}\n',
+        # httpOk-gated write, no helper involved
+        textwrap.dedent("""\
+            def setMode(m) {
+                def resp = hubBypass("setPurifierMode", [workMode: m], "setMode")
+                if (httpOk(resp)) {
+                    state.mode = m
+                    device.sendEvent(name:"mode", value: m)
+                }
+            }
+        """),
+        # an attribute that does not report a write
+        'def x() {\n    setDisplay("on")\n    device.sendEvent(name:"info", value:"x")\n}\n',
+        # the helper name only appears in a string
+        'def x() {\n    logDebug "setMode(sleep)"\n    device.sendEvent(name:"speed", value:"on")\n}\n',
+    ])
+    def test_gated_or_unrelated_emit_passes(self, src):
+        assert self._hits(src) == [], src
+
+    # The v2.9 Core setSpeed (LevoitCorePurifierLib at 2e09823), which emits through handleEvent.
+    PRE_FIX_CORE = textwrap.dedent("""\
+        def setSpeed(speed) {
+            ensureSwitchOn()
+            if (supportsAutoMode() && s == "auto") {
+                setMode(s)
+                state.speed = s
+                handleEvent("speed", s)
+            }
+            else if (s == "sleep") {
+                setMode(s)
+                handleEvent("speed", "on")
+            }
+        }
+    """)
+
+    def test_pre_fix_core_handle_event_shape_fails(self):
+        hits = self._hits(self.PRE_FIX_CORE)
+        assert [line for line, _t in hits] == [6, 10], hits
+
+    @pytest.mark.parametrize("src", [
+        # a log statement between the write and the emit does not gate anything
+        'def setSpeed(s) {\n    setMode("sleep")\n    logInfo "Speed: sleep"\n    device.sendEvent(name:"speed", value:"on")\n}\n',
+        'def setSpeed(s) {\n    boolean ok = handleSpeed(s)\n    log.debug "x"\n    handleEvent("speed", s)\n}\n',
+        # the fixed emit wrapper
+        'def setNightLight(m) {\n    handleMode(m)\n    sendLevelEvent(m)\n}\n',
+    ])
+    def test_log_and_wrapper_shapes_fail(self, src):
+        assert self._hits(src), src
+
+    @pytest.mark.parametrize("src", [
+        # setDefaults / setX utilities are not write methods (no hubBypass reachable)
+        'def x() {\n    setDefaults()\n    device.sendEvent(name:"mode", value:"auto")\n}\n',
+        'def setDefaults() { state.mode = "auto" }\ndef x() {\n    setDefaults()\n    handleEvent("mode", "auto")\n}\n',
+    ])
+    def test_non_write_setter_is_not_a_write_helper(self, src):
+        assert self._hits(src) == [], src
+
+    def test_else_if_failure_branch_falls_through(self):
+        """must-catch: the failure branch is an `else if (!helper(...))` block that does not exit."""
+        src = textwrap.dedent("""\
+            def setSpeed(s) {
+                if (s == "off") { off(); return }
+                else if (!setMode("sleep")) { clearDuplicateWrite("speed") }
+                device.sendEvent(name:"speed", value:"on")
+            }
+        """)
+        assert [line for line, _t in self._hits(src)] == [4], self._hits(src)
+
+    @pytest.mark.parametrize("exit_stmt", ["break", "continue"])
+    def test_break_or_continue_failure_branch_is_an_exit(self, exit_stmt):
+        """must-not-catch: inside a switch case / loop, `if (!helper(...)) break` leaves before the emit."""
+        src = textwrap.dedent(f"""\
+            def setSpeed(s) {{
+                switch (s) {{
+                    case "sleep":
+                        if (!setMode("sleep")) {exit_stmt}
+                        device.sendEvent(name:"speed", value:"on")
+                        break
+                }}
+            }}
+        """)
+        assert self._hits(src) == [], src
+
+    def test_emit_wrapper_table_is_complete(self):
+        """Emit wrappers found by behaviour, not by name, in the driver corpus:
+          - NAMED: a method that emits an event whose name is one of its own parameters;
+          - FIXED: a method with parameters that is not a write method (no hubBypass reachable)
+            and emits an EMIT_ATTR by a literal name, but never reads a field of a parameter
+            (`p.x`, `p?.x`, `p[...]`) or of a local derived from one by a call (`r = f(p)`): it
+            takes a value to report. A poll parser (applyStatus, applyFanCommonHead) reads fields
+            of the reply map it is given, so it is not a wrapper.
+        Both kinds must be in the tables, or RULE63 cannot see emits that go through them."""
+        import re as _re
+        from lint_rules.bp29_emit_after_write import (
+            NAMED_EMIT_WRAPPERS, FIXED_EMIT_WRAPPERS, EMIT_ATTRS, write_methods)
+        from lint_rules.groovy_lite import strip_block_comments, strip_line_comments
+        levoit = REPO_ROOT / "Drivers" / "Levoit"
+        writes = write_methods("", levoit)
+        defre = _re.compile(r'^[ \t]*(?:(?:private|public|protected|static|final)\s+)*'
+                            r'(?:def|void|boolean|Boolean|[A-Z]\w*)\s+(\w+)\s*\(([^)]*)\)\s*\{', _re.M)
+        named, fixed = set(), {}
+        for p in sorted(levoit.glob("*.groovy")):
+            code = "\n".join(strip_line_comments(strip_block_comments(p.read_text(encoding="utf-8")).splitlines()))
+            for m in defre.finditer(code):
+                name = m.group(1)
+                params = [_re.findall(r'\w+', x.split("=")[0])[-1] for x in m.group(2).split(",") if x.strip()]
+                if not params:
+                    continue
+                depth, start = 0, m.end() - 1
+                for end in range(start, len(code)):
+                    depth += {"{": 1, "}": -1}.get(code[end], 0)
+                    if depth == 0:
+                        break
+                body = code[start:end + 1]
+                if any(_re.search(r'sendEvent\s*\(\s*name\s*:\s*' + q + r'\b', body) for q in params):
+                    named.add(name)
+                    continue
+                attrs = set(_re.findall(r'sendEvent\s*\(\s*name\s*:\s*"(\w+)"', body)) & set(EMIT_ATTRS)
+                # A parser reads fields of its argument, directly or of a local derived from it
+                # (Vital: `def r = peelEnvelope(status)` then `r?.x`).
+                aliases = set(params)
+                for q in params:
+                    aliases |= set(_re.findall(r'\b(\w+)\s*=\s*[\w.]+\s*\([^)\n]*\b' + q + r'\b', body))
+                reads_fields = any(_re.search(r'\b' + q + r'\s*(?:\?\.|\.|\[)', body) for q in aliases)
+                if attrs and name not in writes and not reads_fields:
+                    fixed[name] = attrs
+        assert named <= set(NAMED_EMIT_WRAPPERS), named
+        assert set(fixed) <= set(FIXED_EMIT_WRAPPERS), fixed
+        assert {"handleEvent"} <= named and "sendLevelEvent" in fixed   # the derivation is live
+
+    def test_real_drivers_pass(self):
+        from lint_rules.bp29_emit_after_write import find_ungated_emits, write_methods
+        bad = []
+        levoit = REPO_ROOT / "Drivers" / "Levoit"
+        for p in sorted(levoit.glob("*.groovy")):
+            src = p.read_text(encoding="utf-8")
+            bad += [(p.name, h) for h in find_ungated_emits(src, write_methods(src, levoit))]
+        assert bad == [], bad
+        # The write-method set is live: the helpers the corpus emits after are in it.
+        assert {"setMode", "handleSpeed", "handleMode", "setFanSpeed"} <= write_methods("", levoit)
+
+
+# ---------------------------------------------------------------------------
+# RULE33c — BP25: a lowercased on/off local compared without canonOnOff
+# ---------------------------------------------------------------------------
+
+class TestRule33cLowercasedOnOffCompare:
+    from lint_rules.bp25_case_sensitivity import check_rule33c_lowercased_onoff_compare as _rule
+
+    @staticmethod
+    def _hits(src):
+        return [f for f in run_rule(TestRule33cLowercasedOnOffCompare._rule, src, "LevoitTestDriver")
+                if f['rule_id'] == 'RULE33c_lowercased_onoff_compare']
+
+    # The pre-fix OasisMist 1000S setNightlight brightness path (before 1ae1d0b).
+    PRE_FIX_OASIS = textwrap.dedent("""\
+        def setNightlight(onOff, brightness = null){
+            if (!requireNonEmptyEnum(onOff, "setNightlight")) return
+            String nl = (onOff as String).trim().toLowerCase()
+            Integer br = (brightness == null) ? null : parseLevelOrNull(brightness)
+            if (br == null) {
+                Integer nlSwitch = (canonOnOff(nl) == "on") ? 1 : 0
+            } else {
+                br = Math.max(0, Math.min(100, br))
+                if (nl == "off") br = 0
+                Integer nlSwitch = (br > 0) ? 1 : 0
+            }
+        }
+    """)
+
+    def test_pre_fix_oasis_shape_fails(self):
+        hits = self._hits(self.PRE_FIX_OASIS)
+        assert [(f['line'], '`nl`' in f['title']) for f in hits] == [(9, True)], hits
+
+    @pytest.mark.parametrize("src", [
+        # a typed first parameter (the method-header regex used to skip it, leaving it unchecked)
+        ('def setDisplay(String onOff) {\n    String v = (onOff as String).trim().toLowerCase()\n'
+         '    Integer sw = (v == "on") ? 1 : 0\n}\n'),
+        # the lowercasing chain continues onto following lines
+        ('def setChildLock(onOff) {\n    String v = (onOff as String)\n        .trim()\n        .toLowerCase()\n'
+         '    Integer sw = (v == "on") ? 1 : 0\n}\n'),
+    ])
+    def test_typed_param_and_multiline_chain_fail(self, src):
+        assert self._hits(src), src
+
+    def test_property_assignment_is_not_a_local(self):
+        """must-not-catch: `state.mode = ...toLowerCase()` assigns a property, not a local `mode`,
+        so a later `mode == "off"` compares the method's own parameter (RULE33a's business)."""
+        src = ('def setNightLight(mode) {\n    state.mode = (mode as String).toLowerCase()\n'
+               '    if (mode == "off") off()\n}\n')
+        assert self._hits(src) == [], src
+
+    def test_typed_param_is_seen_by_rule33a_too(self):
+        from lint_rules.bp25_case_sensitivity import check_rule33_case_sensitivity
+        src = 'def setDisplay(String onOff) {\n    Integer sw = (onOff == "on") ? 1 : 0\n}\n'
+        assert any(f["rule_id"] == "RULE33_case_sensitivity"
+                   for f in run_rule(check_rule33_case_sensitivity, src, "LevoitTestDriver")), src
+
+    @pytest.mark.parametrize("method", ["setDryingMode", "setPetMode"])
+    def test_boolean_set_mode_setter_is_checked(self, method):
+        # set*Mode(onOff) is a boolean setter, not a mode enum: the speed/mode exemption must not cover it.
+        src = (f'def {method}(onOff) {{\n    String v = (onOff as String).trim().toLowerCase()\n'
+               f'    Integer sw = (v == "on") ? 1 : 0\n}}\n')
+        assert self._hits(src), method
+
+    def test_reversed_and_not_equal_compares_fail(self):
+        for cmp in ['"on" == v', 'v != "off"']:
+            src = (f'def setChildLock(onOff) {{\n    String v = (onOff as String).toLowerCase()\n'
+                   f'    Integer sw = ({cmp}) ? 1 : 0\n}}\n')
+            assert self._hits(src), cmp
+
+    @pytest.mark.parametrize("src", [
+        # the fixed shape
+        PRE_FIX_OASIS.replace('if (nl == "off") br = 0', 'if (canonOnOff(nl) != "on") br = 0'),
+        # canonical truthy-canon ternary, then compare canon
+        ('def setDisplay(onOff) {\n    String val = (onOff as String).trim().toLowerCase()\n'
+         '    String canon = (val in ["on","true","1","yes"]) ? "on" : "off"\n'
+         '    Integer v = (canon == "on") ? 1 : 0\n}\n'),
+        # strict on/off gate before the compare
+        ('def doSetMuteSwitch(onOff) {\n    String s = (onOff as String).toLowerCase()\n'
+         '    if (!(s in ["on","off"])) return\n    Integer v = (s == "on") ? 1 : 0\n}\n'),
+        # multi-state enum gate
+        ('def setNightLight(level) {\n    String l = (level as String).toLowerCase()\n'
+         '    if (!(l in ["off","dim","bright"])) return\n    if (l == "off") off()\n}\n'),
+        # speed / mode setters take a multi-state enum ("off" is a speed)
+        ('def setSpeed(spd) {\n    String s = (spd as String).trim().toLowerCase()\n'
+         '    if (s == "off") return off()\n}\n'),
+        ('def setMode(m) {\n    String s = (m as String).toLowerCase()\n    if (s == "off") return\n}\n'),
+        # a comparison with a lowercased right side is not an assignment to `prev`
+        ('def setDisplay(onOff) {\n    String prev = device.currentValue("displayOn")\n'
+         '    if (prev == (onOff as String).toLowerCase()) return\n'
+         '    Integer v = (prev == "on") ? 1 : 0\n}\n'),
+        # the local is reassigned through canonOnOff before the compare
+        ('def setChildLock(onOff) {\n    String v = (onOff as String).trim().toLowerCase()\n'
+         '    v = canonOnOff(v)\n    Integer sw = (v == "on") ? 1 : 0\n}\n'),
+    ])
+    def test_canonical_or_bounded_compares_pass(self, src):
+        assert self._hits(src) == [], src
+
+    def test_real_drivers_pass(self):
+        from lint_rules.groovy_lite import clean_source
+        bad = []
+        for p in sorted((REPO_ROOT / "Drivers" / "Levoit").glob("*.groovy")):
+            src = p.read_text(encoding="utf-8")
+            _, cl = clean_source(src)
+            bad += TestRule33cLowercasedOnOffCompare._rule(
+                path=p, raw_lines=src.splitlines(), cleaned_lines=cl, raw_text=src, config={},
+                rel_base=REPO_ROOT)
+        assert bad == [], [(f['file'], f['line'], f['title']) for f in bad]
+
+
+# ---------------------------------------------------------------------------
+# RULE64 — DTYPE_REGISTRY rows point at real drivers
+# ---------------------------------------------------------------------------
+
+class TestRule64DtypeRegistry:
+    URL = "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/"
+    PARENT_TMPL = textwrap.dedent("""\
+        @Field static final Map DTYPE_REGISTRY = [
+        {rows}
+        ]
+        private String deviceMethodFor(child) {{
+            if (x) return "getPurifierStatus"
+            if (y) return "getHumidifierStatus"
+            return "getPurifierStatus"
+        }}
+    """)
+    DRIVER = ('metadata {\n    definition(\n        singleThreaded: true,  // a comment, then the name\n'
+              '        name: "Levoit Test Purifier",\n        namespace: "NiklasGustafsson") { }\n}\n')
+
+    def _run(self, tmp_path, rows, driver_files=None):
+        from lint_rules.dtype_registry import check_rule64_dtype_registry
+        d = tmp_path / "Drivers" / "Levoit"
+        d.mkdir(parents=True)
+        (d / "VeSyncIntegration.groovy").write_text(self.PARENT_TMPL.format(rows=rows), encoding="utf-8")
+        for name, text in (driver_files or {"LevoitTest.groovy": self.DRIVER}).items():
+            (d / name).write_text(text, encoding="utf-8")
+        return check_rule64_dtype_registry(repo_root=tmp_path, config={})
+
+    def row(self, name="Levoit Test Purifier", file="LevoitTest.groovy", method="getPurifierStatus"):
+        return f'    "T1" : ["{name}", "{self.URL}{file}", "{method}"],'
+
+    def test_good_row_passes(self, tmp_path):
+        assert self._run(tmp_path, self.row()) == []
+
+    def test_space_in_file_name_is_url_decoded(self, tmp_path):
+        files = {"Levoit Test Light.groovy": self.DRIVER}
+        assert self._run(tmp_path, self.row(file="Levoit%20Test%20Light.groovy"), files) == []
+
+    @pytest.mark.parametrize("kwargs, rule_id", [
+        ({"name": "Levoit Test Purifer"}, "RULE64_driver_name"),          # name typo
+        ({"file": "LevoitGhost.groovy"}, "RULE64_url"),                     # file missing
+        ({"method": "getHumidiferStatus"}, "RULE64_poll_method"),           # method typo
+    ])
+    def test_broken_row_fails(self, tmp_path, kwargs, rule_id):
+        hits = self._run(tmp_path, self.row(**kwargs))
+        assert [h["rule_id"] for h in hits] == [rule_id], hits
+
+    def test_foreign_url_and_unparseable_row_fail(self, tmp_path):
+        rows = ('    "T1" : ["Levoit Test Purifier", "https://example.invalid/LevoitTest.groovy", '
+                '"getPurifierStatus"],\n    "T2" : ["Levoit Test Purifier", LevoitTest],')
+        ids = sorted(h["rule_id"] for h in self._run(tmp_path, rows))
+        assert ids == ["RULE64_row_unparseable", "RULE64_url"], ids
+
+    def test_row_with_trailing_comment_parses(self, tmp_path):
+        """must-not-catch: a valid row followed by `// note` is still a valid row."""
+        assert self._run(tmp_path, self.row() + "   // added in v2.11") == []
+
+    def test_commented_out_registry_does_not_anchor_the_parse(self, tmp_path):
+        """must-catch: a `// DTYPE_REGISTRY = [` comment above the real map must not be parsed as
+        the registry; the real (broken) row below is still checked."""
+        from lint_rules.dtype_registry import check_rule64_dtype_registry
+        d = tmp_path / "Drivers" / "Levoit"
+        d.mkdir(parents=True)
+        parent = ("// old: DTYPE_REGISTRY = [\n//   \"X\" : [\"a\", \"b\", \"c\"]\n// ]\n"
+                  + self.PARENT_TMPL.format(rows=self.row(name="Levoit Test Purifer")))
+        (d / "VeSyncIntegration.groovy").write_text(parent, encoding="utf-8")
+        (d / "LevoitTest.groovy").write_text(self.DRIVER, encoding="utf-8")
+        ids = [h["rule_id"] for h in check_rule64_dtype_registry(repo_root=tmp_path, config={})]
+        assert ids == ["RULE64_driver_name"], ids
+
+    def test_empty_registry_fails(self, tmp_path):
+        assert [h["rule_id"] for h in self._run(tmp_path, "")] == ["RULE64_registry_missing"]
+
+    def test_real_repo_passes(self):
+        from lint_rules.dtype_registry import check_rule64_dtype_registry, parse_registry
+        rows, bad, _ = parse_registry(
+            (REPO_ROOT / "Drivers" / "Levoit" / "VeSyncIntegration.groovy").read_text(encoding="utf-8"))
+        assert rows and not bad
+        assert check_rule64_dtype_registry(repo_root=REPO_ROOT, config={}) == []
+
+
+# ---------------------------------------------------------------------------
+# RULE65 — README manual-install library table == Drivers/Levoit/*Lib.groovy
+# ---------------------------------------------------------------------------
+
+class TestRule65ReadmeLibParity:
+    def _run(self, tmp_path, table_rows, libs=("LevoitChildBase", "LevoitV2Air")):
+        from lint_rules.readme_lib_parity import check_rule65_readme_lib_parity
+        d = tmp_path / "Drivers" / "Levoit"
+        d.mkdir(parents=True)
+        for name in libs:
+            (d / f"{name}Lib.groovy").write_text(
+                f'library(\n    name: "{name}",\n    namespace: "level99"\n)\n', encoding="utf-8")
+        (d / "LevoitDriver.groovy").write_text("metadata { }\n", encoding="utf-8")
+        readme = ("## Manual install\n\n| Library file | `#include` name |\n|---|---|\n"
+                  + "".join(f"| `{f}` | `{i}` |\n" for f, i in table_rows) + "\nStep 2\n")
+        (tmp_path / "README.md").write_text(readme, encoding="utf-8")
+        return check_rule65_readme_lib_parity(repo_root=tmp_path, config={})
+
+    FULL = [("LevoitChildBaseLib.groovy", "level99.LevoitChildBase"),
+            ("LevoitV2AirLib.groovy", "level99.LevoitV2Air")]
+
+    def test_exact_table_passes(self, tmp_path):
+        assert self._run(tmp_path, self.FULL) == []
+
+    def test_missing_library_row_fails(self, tmp_path):
+        """must-catch: the shipped gap, LevoitV2AirLib.groovy absent from the table."""
+        hits = self._run(tmp_path, self.FULL[:1])
+        assert [("LevoitV2AirLib.groovy" in h["title"], h["severity"]) for h in hits] == [(True, "FAIL")]
+
+    def test_extra_row_and_wrong_include_fail(self, tmp_path):
+        rows = [("LevoitChildBaseLib.groovy", "level99.LevoitChildBas"),
+                ("LevoitV2AirLib.groovy", "level99.LevoitV2Air"),
+                ("LevoitGhostLib.groovy", "level99.LevoitGhost")]
+        titles = sorted(h["title"] for h in self._run(tmp_path, rows))
+        assert len(titles) == 2 and any("LevoitGhostLib" in t for t in titles) \
+            and any("level99.LevoitChildBas" in t for t in titles), titles
+
+    def test_library_selected_by_declaration_not_file_name(self, tmp_path):
+        """must-catch: a library file without the Lib suffix is still a library; must-not-catch: a
+        *Lib.groovy that is not a library (no library( declaration) is not one."""
+        from lint_rules.readme_lib_parity import check_rule65_readme_lib_parity
+        self._run(tmp_path, self.FULL)
+        d = tmp_path / "Drivers" / "Levoit"
+        (d / "LevoitExtra.groovy").write_text('library(\n    name: "LevoitExtra"\n)\n', encoding="utf-8")
+        (d / "LevoitNotALib.groovy").write_text("metadata { }\n", encoding="utf-8")
+        (d / "LevoitDriverLib.groovy").write_text("// library( in a comment\nmetadata { }\n", encoding="utf-8")
+        titles = [h["title"] for h in check_rule65_readme_lib_parity(repo_root=tmp_path, config={})]
+        assert len(titles) == 1 and "LevoitExtra.groovy" in titles[0], titles
+
+    def test_unreadable_library_name_fails(self, tmp_path):
+        from lint_rules.readme_lib_parity import check_rule65_readme_lib_parity
+        self._run(tmp_path, self.FULL)
+        (tmp_path / "Drivers" / "Levoit" / "LevoitChildBaseLib.groovy").write_text(
+            "library(\n    name: LevoitChildBase\n)\n", encoding="utf-8")
+        titles = [h["title"] for h in check_rule65_readme_lib_parity(repo_root=tmp_path, config={})]
+        assert any("cannot be read" in t for t in titles), titles
+
+    def test_missing_table_fails(self, tmp_path):
+        from lint_rules.readme_lib_parity import check_rule65_readme_lib_parity
+        self._run(tmp_path, self.FULL)
+        (tmp_path / "README.md").write_text("# no table\n", encoding="utf-8")
+        hits = check_rule65_readme_lib_parity(repo_root=tmp_path, config={})
+        assert [h["rule_id"] for h in hits] == ["RULE65_readme_lib_parity"]
+
+    def test_real_repo_passes(self):
+        from lint_rules.readme_lib_parity import check_rule65_readme_lib_parity
+        assert check_rule65_readme_lib_parity(repo_root=REPO_ROOT, config={}) == []
+
+
+# ---------------------------------------------------------------------------
+# lint.py — repo-relative paths survive a mapped-drive / UNC spelling mismatch
+# ---------------------------------------------------------------------------
+
+class TestRepoRelativePaths:
+    def test_same_spelling(self, tmp_path):
+        from lint_rules._helpers import repo_relative
+        assert repo_relative(tmp_path / "a" / "b.groovy", tmp_path) == "a/b.groovy"
+
+    def test_different_spelling_of_the_same_directory(self, tmp_path):
+        """A root spelled through a link (as Z:\\ is to \\\\server\\share on Windows) and a
+        resolved file path: plain relative_to raises ValueError; repo_relative must not."""
+        from lint_rules._helpers import repo_relative
+        real = tmp_path / "real"
+        (real / "Drivers").mkdir(parents=True)
+        f = real / "Drivers" / "x.groovy"
+        f.write_text("x", encoding="utf-8")
+        link = tmp_path / "link"
+        try:
+            os.symlink(real, link, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            # Windows without the symlink privilege: a directory junction needs none.
+            if os.name != "nt" or subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(real)],
+                                                 capture_output=True).returncode != 0:
+                pytest.skip("cannot create a directory link here")
+        with pytest.raises(ValueError):
+            f.resolve().relative_to(link)
+        assert repo_relative(f.resolve(), link) == "Drivers/x.groovy"
+        assert repo_relative(link / "Drivers" / "x.groovy", real.resolve()) == "Drivers/x.groovy"
+
+    def test_outside_the_repo_does_not_crash(self, tmp_path):
+        from lint_rules._helpers import repo_relative
+        (tmp_path / "repo").mkdir()
+        other = tmp_path / "elsewhere.groovy"
+        assert repo_relative(other, tmp_path / "repo") == other.as_posix()
+
+    def test_lint_runs_from_a_linked_spelling_of_the_repo(self, tmp_path):
+        """End to end: lint.py started through a link to the repo (as from Z:\\, which resolves
+        to \\\\server\\share) must not crash. collect_files() resolves every scanned path; an
+        unresolved repo root made every rule's relative_to raise ValueError."""
+        import shutil
+        real = tmp_path / "real"
+        shutil.copytree(TESTS_DIR, real / "tests",
+                        ignore=shutil.ignore_patterns("__pycache__", "lint_config.local.yaml", "*.pyc"))
+        (real / "Drivers" / "Levoit").mkdir(parents=True)
+        shutil.copy(REPO_ROOT / "Drivers" / "Levoit" / "LevoitCore200S.groovy", real / "Drivers" / "Levoit")
+        link = tmp_path / "link"
+        try:
+            os.symlink(real, link, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            if os.name != "nt" or subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(real)],
+                                                 capture_output=True).returncode != 0:
+                pytest.skip("cannot create a directory link here")
+        proc = subprocess.run(
+            [sys.executable, str(link / "tests" / "lint.py"), "--json",
+             "--paths", str(link / "Drivers" / "Levoit" / "LevoitCore200S.groovy")],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=str(link))
+        assert "Traceback" not in proc.stderr, proc.stderr[-2000:]
+        out = json.loads(proc.stdout)
+        assert out["files_scanned"] == 1
+        # The repo root itself must be resolved, not only rescued by repo_relative's fallback:
+        # many rules call path.relative_to(rel_base) directly, and with an unresolved root each of
+        # them raises ValueError, which lint_file reports as LINT_RULE_ERROR.
+        # (Repo-level rules may crash here for unrelated reasons: the copy is not a git repo.)
+        crashed = [f["title"] for f in out["findings"]
+                   if f["rule_id"] == "LINT_RULE_ERROR" and f["file"] != "(repo-level)"]
+        assert crashed == [], crashed
+        files = {f["file"] for f in out["findings"]}
+        assert not any(":" in f or f.startswith(("/", "\\")) for f in files - {"(repo-level)", "(lint-config)"}), files

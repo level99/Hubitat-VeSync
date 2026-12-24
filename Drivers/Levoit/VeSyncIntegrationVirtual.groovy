@@ -241,7 +241,7 @@ import groovy.transform.Field
 //   waterLacksState, waterTankLifted, autoStopSwitch, autoStopState, screenSwitch,
 //   screenState, scheduleCount, timerRemain, errorCode, dryingMode.{dryingLevel,
 //   autoDryingSwitch, dryingState, dryingRemain}, autoPreference, childLockSwitch,
-//   filterLifePercent, temperature.
+//   filterLifePercent, temperature, waterShortageDryingSwitch (Superior 6000S only).
 @Field static final Map V2_HUMIDIFIER_DEFAULT_STATE = [
     powerSwitch    : 1,
     workMode       : "manual",
@@ -262,7 +262,8 @@ import groovy.transform.Field
     autoPreference : 1,
     childLockSwitch: 0,
     filterLifePercent: 85,
-    temperature    : 700
+    temperature    : 700,
+    waterShortageDryingSwitch: 0
 ].asImmutable()
 
 // fan seed: LTF-F422S device_on_normal_speed5
@@ -402,22 +403,23 @@ import groovy.transform.Field
         [methodName: "setHumidityMode",      dataKeys: ["workMode"] as Set],
         [methodName: "setTargetHumidity",    dataKeys: ["targetHumidity"] as Set],
         [methodName: "setVirtualLevel",      dataKeys: ["levelIdx", "levelType", "virtualLevel"] as Set],
+        [methodName: "setLightStatus",       dataKeys: ["brightness", "colorTemperature", "nightLightSwitch"] as Set],
         [methodName: "setSwitch",            dataKeys: ["powerSwitch", "switchIdx"] as Set],
         [methodName: "setAutoStopSwitch",    dataKeys: ["autoStopSwitch"] as Set],
         [methodName: "setDisplay",           dataKeys: ["screenSwitch"] as Set],
-        [methodName: "getHumidifierStatus",  dataKeys: [] as Set],
-        // pyvesync vendored LEH-B381S.yaml omits setLightStatus — the SproutNightlight nightlight command is a driver-side v2.x addition (LevoitSproutHumidifier.setNightlight sends {brightness, colorTemperature, nightLightSwitch}). Not in pyvesync's canonical LEH-B381S fixture.
-        [methodName: "setLightStatus",       dataKeys: ["brightness", "colorTemperature", "nightLightSwitch"] as Set]
+        [methodName: "getHumidifierStatus",  dataKeys: [] as Set]
     ],
     "LEH-S601S": [
-        [methodName: "setHumidityMode",      dataKeys: ["workMode"] as Set],
-        [methodName: "setTargetHumidity",    dataKeys: ["targetHumidity"] as Set],
-        [methodName: "setVirtualLevel",      dataKeys: ["levelIdx", "levelType", "virtualLevel"] as Set],
-        [methodName: "setSwitch",            dataKeys: ["powerSwitch", "switchIdx"] as Set],
-        [methodName: "setAutoStopSwitch",    dataKeys: ["autoStopSwitch"] as Set],
-        [methodName: "setDisplay",           dataKeys: ["screenSwitch"] as Set],
-        [methodName: "setDryingMode",        dataKeys: ["autoDryingSwitch"] as Set],
-        [methodName: "getHumidifierStatus",  dataKeys: [] as Set]
+        [methodName: "setHumidityMode",         dataKeys: ["workMode"] as Set],
+        [methodName: "setTargetHumidity",       dataKeys: ["targetHumidity"] as Set],
+        [methodName: "setVirtualLevel",         dataKeys: ["levelIdx", "levelType", "virtualLevel"] as Set],
+        [methodName: "setSwitch",               dataKeys: ["powerSwitch", "switchIdx"] as Set],
+        [methodName: "setAutoStopSwitch",       dataKeys: ["autoStopSwitch"] as Set],
+        [methodName: "setDisplay",              dataKeys: ["screenSwitch"] as Set],
+        [methodName: "setDryingMode",           dataKeyVariants: [["autoDryingSwitch"] as Set, ["dryingLevel"] as Set, ["dryingLevel", "exitDryState"] as Set]],
+        [methodName: "getHumidifierStatus",     dataKeys: [] as Set],
+        // pyvesync vendored LEH-S601S.yaml has setDryingMode only with autoDryingSwitch (Dry Mode: Power Off). The drying-cycle start {dryingLevel} and stop {dryingLevel, exitDryState} payloads were live-verified on an LEH-S601S-WUS on 2026-12-13 (every request replied code 0); the setDryingMode entry keeps all three key-sets valid. setWaterShortageDrying {waterShortageDryingSwitch: bool} (Dry Mode: Water Shortage) follows the VeSync app's request (not in pyvesync) and was live-verified on 2026-12-20.
+        [methodName: "setWaterShortageDrying",  dataKeys: ["waterShortageDryingSwitch"] as Set]
     ],
     "LPF-R423S": [
         [methodName: "setLevel",              dataKeys: ["levelIdx", "levelType", "manualSpeedLevel"] as Set],
@@ -459,7 +461,7 @@ import groovy.transform.Field
     "LUH-M101S-WUS": [
         [methodName: "setHumidityMode",      dataKeys: ["workMode"] as Set],
         [methodName: "setTargetHumidity",    dataKeys: ["targetHumidity"] as Set],
-        [methodName: "virtualLevel",         dataKeys: ["levelIdx", "levelType", "virtualLevel"] as Set],
+        [methodName: "setVirtualLevel",      dataKeys: ["levelIdx", "levelType", "virtualLevel"] as Set],
         [methodName: "setSwitch",            dataKeys: ["powerSwitch", "switchIdx"] as Set],
         [methodName: "setAutoStopSwitch",    dataKeys: ["autoStopSwitch"] as Set],
         [methodName: "setDisplay",           dataKeys: ["screenSwitch"] as Set],
@@ -469,12 +471,11 @@ import groovy.transform.Field
         [methodName: "setHumidityMode",      dataKeys: ["mode"] as Set],
         [methodName: "setTargetHumidity",    dataKeys: ["target_humidity"] as Set],
         [methodName: "setVirtualLevel",      dataKeys: ["id", "level", "type"] as Set],
+        [methodName: "setLightStatus",       dataKeys: ["action", "blue", "brightness", "colorMode", "colorSliderLocation", "green", "red", "speed"] as Set],
         [methodName: "setSwitch",            dataKeys: ["enabled", "id"] as Set],
         [methodName: "setAutomaticStop",     dataKeys: ["enabled"] as Set],
         [methodName: "setDisplay",           dataKeys: ["state"] as Set],
-        [methodName: "getHumidifierStatus",  dataKeys: [] as Set],
-        // EU/RGB variant. pyvesync vendored fixture (no LUH-O451S-WEU.yaml upstream; based on PR #502, OPEN) omits setLightStatus — the RGB nightlight command is a driver-side v2.x addition (LevoitOasisMist450S.setNightlightSwitch/setColor send {action, brightness, red, green, blue, colorMode, speed, colorSliderLocation}). RGB hardware is LUH-O451S-WEU only; runtime-gated on state.deviceType in the driver.
-        [methodName: "setLightStatus",       dataKeys: ["action", "blue", "brightness", "colorMode", "colorSliderLocation", "green", "red", "speed"] as Set]
+        [methodName: "getHumidifierStatus",  dataKeys: [] as Set]
     ],
     "LUH-O451S-WUS": [
         [methodName: "setHumidityMode",      dataKeys: ["mode"] as Set],
@@ -591,15 +592,25 @@ import groovy.transform.Field
             if (data?.containsKey("green"))      snap.rgbNightLight.green      = data.green
             if (data?.containsKey("blue"))       snap.rgbNightLight.blue       = data.blue
             if (data?.containsKey("colorMode"))  snap.rgbNightLight.colorMode  = data.colorMode
+            if (data?.containsKey("speed"))      snap.rgbNightLight.speed      = data.speed
+            if (data?.containsKey("colorSliderLocation")) snap.rgbNightLight.colorSliderLocation = data.colorSliderLocation
         }
     ],
 
     "v2_humidifier": [
+        // LEH-S601S (live-verified 2026-12-14): a power-off or a mode write during a drying cycle
+        // pauses it (dryingState 1 -> 2, remain frozen); a power-on leaves it running.
         "setSwitch": { Map snap, Map data ->
-            if (data?.containsKey("powerSwitch")) snap.powerSwitch = data.powerSwitch
+            if (data?.containsKey("powerSwitch")) {
+                snap.powerSwitch = data.powerSwitch
+                if (data.powerSwitch == 0 && snap.dryingMode?.dryingState == 1) snap.dryingMode.dryingState = 2
+            }
         },
         "setHumidityMode": { Map snap, Map data ->
-            if (data?.containsKey("workMode")) snap.workMode = data.workMode
+            if (data?.containsKey("workMode")) {
+                snap.workMode = data.workMode
+                if (snap.dryingMode?.dryingState == 1) snap.dryingMode.dryingState = 2
+            }
         },
         "setVirtualLevel": { Map snap, Map data ->
             if (data?.containsKey("virtualLevel")) {
@@ -621,6 +632,30 @@ import groovy.transform.Field
                 snap.dryingMode = snap.dryingMode ?: [:]
                 snap.dryingMode.autoDryingSwitch = data.autoDryingSwitch
             }
+            // LEH-S601S drying cycle (live-verified 2026-12-13/14): {dryingLevel:1|2} starts a cycle and
+            // the unit powers itself on; {dryingLevel:0, exitDryState:1} pauses a running cycle, and
+            // the unit ends off. With no cycle running the stop still turns the unit off and leaves
+            // the drying state as it was.
+            if (data?.containsKey("dryingLevel")) {
+                snap.dryingMode = snap.dryingMode ?: [:]
+                if (data.exitDryState == 1 || data.dryingLevel == 0) {
+                    if (snap.dryingMode.dryingState == 1) snap.dryingMode.dryingState = 2   // paused; remain frozen
+                    snap.powerSwitch = 0
+                } else {
+                    snap.dryingMode.dryingState = 1
+                    snap.dryingMode.dryingLevel = data.dryingLevel
+                    snap.dryingMode.dryingRemain = (data.dryingLevel == 1) ? 7200 : 1800
+                    snap.powerSwitch = 1
+                }
+            }
+        },
+        // LEH-S601S Dry Mode: Water Shortage: the request carries a boolean; the status reports a
+        // top-level 0/1 waterShortageDryingSwitch.
+        "setWaterShortageDrying": { Map snap, Map data ->
+            if (data?.containsKey("waterShortageDryingSwitch")) {
+                def w = data.waterShortageDryingSwitch
+                snap.waterShortageDryingSwitch = (w == true || w == 1) ? 1 : 0
+            }
         },
         // LEH-B381S (Sprout) nightlight: {brightness, colorTemperature, nightLightSwitch}
         "setLightStatus": { Map snap, Map data ->
@@ -632,13 +667,6 @@ import groovy.transform.Field
         // LUH-A603S-WUS warm mist (uses 'setLevel', not 'setVirtualLevel')
         "setLevel": { Map snap, Map data ->
             if (data?.containsKey("warmLevel")) snap.warmLevel = data.warmLevel
-        },
-        // OasisMist 1000S mist level (uses 'virtualLevel' method, not 'setVirtualLevel')
-        "virtualLevel": { Map snap, Map data ->
-            if (data?.containsKey("virtualLevel")) {
-                snap.virtualLevel = data.virtualLevel
-                snap.mistLevel = data.virtualLevel
-            }
         }
     ],
 
@@ -683,7 +711,7 @@ metadata {
         importUrl: "https://raw.githubusercontent.com/level99/Hubitat-VeSync/main/Drivers/Levoit/VeSyncIntegrationVirtual.groovy",
         documentationLink: "https://github.com/level99/Hubitat-VeSync/blob/main/CONTRIBUTING.md",
         singleThreaded: true,
-        version: "2.10"
+        version: "2.11"
     ) {
         capability "Refresh"
 
@@ -1215,6 +1243,8 @@ private Map canonicalDefaultState(String fixtureName) {
             copy = new HashMap(V2_HUMIDIFIER_DEFAULT_STATE)
             // Deep-copy dryingMode sub-map (present in LEH-S601S seed)
             copy.dryingMode = new HashMap(V2_HUMIDIFIER_DEFAULT_STATE.dryingMode ?: [:])
+            // Dry Mode: Water Shortage is a Superior 6000S setting; no other model reports it.
+            if (fixtureName != "LEH-S601S") copy.remove("waterShortageDryingSwitch")
             // LEH-B381S override: Sprout Humidifier (mist 1-2; nightlight; dual filter)
             if (fixtureName == "LEH-B381S") {
                 copy.mistLevel = 2

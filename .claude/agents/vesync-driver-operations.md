@@ -62,7 +62,7 @@ The orchestrator dispatches you in one of two modes. The mode is named explicitl
 
 ### Mode A1: Real-hardware verification (canonical path)
 
-Used when the maintainer owns hardware for the driver under test. Dispatch prompt names the real `VeSync Integration` parent app-id, the child driverId, and real device-ids (e.g. live Vital 200S 1847, Superior 6000S 1848).
+Used when the maintainer owns hardware for the driver under test. Dispatch prompt names the real `VeSync Integration` parent app-id, the child driverId, and real device-ids (e.g. the live Vital 200S and Superior 6000S device ids).
 
 Verify path:
 - Real parent → real VeSync cloud → real device → real status responses

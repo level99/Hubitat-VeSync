@@ -1,11 +1,7 @@
 # pyvesync canonical request fixtures — LUH-O451S-WEU (OasisMist 450S Humidifier, EU/RGB variant)
 # Source: https://github.com/webdjoe/pyvesync
-# Tag: 3.4.2 (commit 01196b9 — 2026-04-16)
-# Original path: src/tests/api/vesynchumidifier/LUH-O451S-WUS.yaml
-# Note: upstream pyvesync (dev) now ships a separate LUH-O451S-WEU fixture; its payload shapes
-#   are identical to the WUS (the WEU/EU 4.5L shares the WUS v1-humidifier command shapes). The
-#   RGB-nightlight setLightStatus op (LUH-O451S-WEU only, per pyvesync PR #502) is a driver-side
-#   addition supplied via tools/virtual_parent_extensions.json.
+# Tag: 3.5.1 (commit 6ce2ae4 — 2026-11-08)
+# Original path: src/tests/api/vesynchumidifier/LUH-O451S-WEU.yaml
 
 set_auto_mode:
   json_object:
@@ -36,9 +32,24 @@ set_mist_level:
     payload:
       data:
         id: 0
-        level: 3
+        level: 2
         type: mist
       method: setVirtualLevel
+      source: APP
+
+set_rgb_nightlight:
+  json_object:
+    payload:
+      data:
+        action: 'on'
+        blue: 0
+        brightness: 100
+        colorMode: color
+        colorSliderLocation: 0
+        green: 50
+        red: 252
+        speed: 0
+      method: setLightStatus
       source: APP
 
 turn_off:

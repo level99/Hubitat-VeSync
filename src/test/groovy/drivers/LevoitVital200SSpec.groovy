@@ -740,6 +740,25 @@ class LevoitVital200SSpec extends HubitatSpec {
         testLog.warns.any { it.contains("setSpeed") }
     }
 
+    def "setSpeed('sleep') does NOT emit speed 'on' when the sleep-mode write fails (BP29 write-gated)"() {
+        // The sleep branch delegates to setMode('sleep') and previously emitted speed:'on'
+        // UNCONDITIONALLY -- a failed mode write reported the device in sleep when it never got
+        // there. Now the emit is gated on setMode's success (same as the manual branch + the V2-Air lib).
+        given: "device on; the cloud rejects the sleep-mode write (inner -1)"
+        settings.descriptionTextEnable = false
+        testDevice.events.add([name: "switch", value: "on"])
+        testParent.cannedResponse = TestParent.innerErrorResponse()
+
+        when: "setSpeed('sleep') is called but the setPurifierMode write fails"
+        driver.setSpeed("sleep")
+
+        then: "the mode write was attempted"
+        testParent.allRequests.find { it.method == "setPurifierMode" } != null
+
+        and: "speed was NOT optimistically emitted as 'on' for a device that never entered sleep"
+        lastEventValue("speed") != "on"
+    }
+
     // -------------------------------------------------------------------------
     // C3: state-change gate — setChildLock and setDisplay
     // -------------------------------------------------------------------------
@@ -1571,5 +1590,151 @@ class LevoitVital200SSpec extends HubitatSpec {
 
         and: "no unknown-mode error was logged"
         !testLog.errors.any { it.toLowerCase().contains("unknown mode") }
+    }
+
+    // -------------------------------------------------------------------------
+    // A refusal carried only in the outer bypassV2 code (data.code non-zero, result null) on the
+    // self-fetch status read. The read has no else branch after httpOk, so httpOk itself must
+    // report it: exactly one ERROR + one record from httpOk, and no "No status returned" line
+    // (httpOk returns false, so the status-parse branch never runs).
+    // -------------------------------------------------------------------------
+
+    def "update() self-fetch refused in the outer code (result null) logs exactly one ERROR and one record"() {
+        given:
+        state.remove("errorHistory")
+        testParent.requestResponses = [[status: 200, data: [code: -11300030, msg: "device offline", result: null, traceId: "t"]]]
+
+        when:
+        driver.update()
+
+        then: "the status read was attempted"
+        testParent.allRequests*.method == ["getPurifierStatus"]
+
+        and: "one ERROR naming the outer code; no msg text, no 'No status returned' second line"
+        testLog.errors*.toString() == ["HTTP 200, outer code -11300030"]
+
+        and: "one diagnostics record from httpOk"
+        def recs = ((state.errorHistory ?: [:]) as Map).values().flatten()
+        recs.size() == 1
+        recs[0].msg.toString() == "HTTP 200, outer code -11300030"
+        recs[0].ctx?.method == "httpOk"
+    }
+
+    def "update() self-fetch outer-code refusal during a known network outage is DEBUG only (BP22)"() {
+        given:
+        settings.debugOutput = true
+        state.remove("errorHistory")
+        testParent.networkUnreachable = true
+        testParent.requestResponses = [[status: 200, data: [code: -11300030, result: null, traceId: "t"]]]
+
+        when:
+        driver.update()
+
+        then:
+        testLog.errors.isEmpty()
+        ((state.errorHistory ?: [:]) as Map).values().flatten().isEmpty()
+        testLog.debugs.any { it.contains("outer code -11300030") && it.contains("known network outage") }
+    }
+
+    // BP30 cross-slot (shared LevoitVitalPurifier lib): a speed write also sets manual mode and a
+    // mode change sets the speed the purifier runs at, so within the 2 s dedup window a command
+    // repeated after a different one in between is a change, not a duplicate.
+    private List<String> vitalWrites() {
+        testParent.allRequests.findAll { it.method in ["setLevel", "setPurifierMode"] }.collect {
+            it.method == "setLevel" ? "speed:${it.data.manualSpeedLevel}" : "mode:${it.data.workMode}"
+        }
+    }
+
+    def "#seq within the dedup window sends #expected"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        state.speed = "low"; state.mode = "manual"
+        testParent.allRequests.clear()
+
+        when:
+        seq.each { cmd ->
+            if (cmd.startsWith("level")) driver.setLevel(cmd.substring(5) as Integer)
+            else if (cmd in ["low", "medium", "high", "max"]) driver.setSpeed(cmd)
+            else driver.setMode(cmd)
+        }
+
+        then:
+        vitalWrites() == expected
+
+        where: "Vital 200S fan levels: low 2, high 4 (level 1 is the setLevel(25) band)"
+        seq                              | expected
+        ["low", "auto", "low"]           | ["speed:2", "mode:auto", "speed:2"]
+        ["auto", "low", "auto"]          | ["mode:auto", "speed:2", "mode:auto"]
+        ["level25", "auto", "level25"]   | ["speed:1", "mode:auto", "speed:1"]
+        ["high", "level25", "high"]      | ["speed:4", "speed:1", "speed:4"]
+        ["low", "low"]                   | ["speed:2"]
+        ["auto", "auto"]                 | ["mode:auto"]
+    }
+
+    // A poll in sleep mode leaves state.speed "sleep", which is not a manual speed: a manual mode
+    // write must not keep the "speed" slot on it, or a setSpeed("sleep") right after is dropped.
+    def "setSpeed('sleep') -> (poll: speed sleep) -> setMode('manual') -> setSpeed('sleep') sends the second sleep write"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        state.mode = "manual"; state.speed = "low"
+        testParent.allRequests.clear()
+
+        when:
+        driver.setSpeed("sleep")
+        state.speed = "sleep"
+        driver.setMode("manual")
+        driver.setSpeed("sleep")
+
+        then:
+        testParent.allRequests.findAll { it.method == "setPurifierMode" }*.data*.workMode == ["sleep", "sleep"]
+        lastEventValue("mode") == "sleep"
+    }
+
+    def "setMode('sleep') then setSpeed('sleep') reports speed on although the mode write is a storm duplicate"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        driver.setMode("sleep")
+        testParent.allRequests.clear()
+        int speedEventsBefore = testDevice.allEvents("speed").size()
+
+        when:
+        driver.setSpeed("sleep")
+
+        then:
+        !testParent.allRequests.any { it.method == "setPurifierMode" }
+        testDevice.allEvents("speed").size() == speedEventsBefore + 1
+        lastEventValue("speed") == "on"
+    }
+
+    def "setSpeed returns true on success and for a repeated identical write, false for a refused write"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+
+        when:
+        def first = driver.setSpeed("medium")
+        def dup = driver.setSpeed("medium")
+        testParent.cannedResponse = TestParent.innerErrorResponse()
+        def refused = driver.setSpeed("high")
+
+        then:
+        first == true
+        dup == true
+        refused == false
+    }
+
+    def "setMode returns true for a storm duplicate and false for a refused write"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+
+        when:
+        def first = driver.setMode("auto")
+        def dup = driver.setMode("auto")
+        testParent.cannedResponse = TestParent.innerErrorResponse()
+        def refused = driver.setMode("sleep")
+
+        then:
+        first == true
+        dup == true
+        refused == false
     }
 }

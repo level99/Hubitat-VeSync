@@ -75,7 +75,7 @@ metadata {
         namespace: "NiklasGustafsson",
         author: "Dan Cox (community fork)",
         description: "[PREVIEW v2.2] Levoit Dual 200S (LUH-D301S-WUSR/-WJP/-WEU/-KEUR + 'Dual200S' literal) -- mist 1-2 (2-level only), target humidity 30-80%, auto/manual modes, auto-stop, display; canonical pyvesync VeSyncHumid200300S payloads. No night-light command (feature flag absent); no sleep mode (not in device_map.py mist_modes). Night-light brightness read passively if API returns it.",
-        version: "2.10",
+        version: "2.11",
         documentationLink: "https://github.com/level99/Hubitat-VeSync")
     {
         capability "Switch"
@@ -153,6 +153,10 @@ metadata {
 // Humidifier switch payload: {enabled: bool, id: 0}
 // NOT purifier shape {powerSwitch: int, switchIdx: 0}
 Map powerPayload(boolean on){ [enabled: on, id: 0] }
+// LevoitHumidifier hook: state keys kept across Save Preferences (updated() clears the rest).
+List preservedStateKeys(){ [] }
+// LevoitHumidifier hook after a successful power write: nothing else changes with power here.
+void afterPowerWrite(boolean on){ }
 
 // ---------- Mode ----------
 // CROSS-CHECK [pyvesync Dual200S.yaml (commit c98729c) / device_map.py LUH-D301S entry]:
@@ -189,10 +193,7 @@ def setMode(mode){
     // out-of-window re-request always fires, so a drifted cloud state stays correctable from
     // Hubitat (see isDuplicateWrite). The turningOn/powerOnPending guard keeps an in-flight
     // power-on's establishment write from being suppressed. Layers 1+2 are the primary storm fix.
-    if (!state.turningOn && !state.powerOnPending && isDuplicateWrite("mode", m)) {
-        logDebug "setMode: identical mode write within dedup window (storm duplicate); skipping"
-        return false
-    }
+    if (stormDuplicate("mode", m, "setMode")) return false
     if (m == "auto") {
         // Multi-firmware try-canonical-then-fallback with cache (same as LV600S -- PR #505 risk)
         String preferred = (state.firmwareVariant == "alt") ? "humidity" : "auto"
@@ -218,13 +219,8 @@ def setMode(mode){
 // isRetry      -- true when this is the alternate-payload retry (prevents infinite recursion).
 private boolean sendModeRequest(String payloadValue, String userMode, boolean isRetry){
     def resp = hubBypass("setHumidityMode", [mode: payloadValue], "setHumidityMode(${payloadValue})")
-    // Type-guard before the .result read: a non-JSON error body makes resp.data a String, and
-    // resp?.data?.result?.code would then throw MissingPropertyException. A non-Map body is not
-    // a success -> bodyIsMap gates ok to false (clean retry/fail, never a raw stack-trace crash).
-    boolean bodyIsMap = resp?.data instanceof Map
-    def innerCode = bodyIsMap ? resp.data.result?.code : null
-    boolean ok = bodyIsMap && (resp?.status in [200,201,204]) && (innerCode == null || innerCode == 0)
-    if (ok) {
+    // httpOk is the shared success check (it also rejects a non-zero top-level code).
+    if (httpOk(resp)) {
         String detectedVariant = (payloadValue == "auto") ? "std" : "alt"
         if (state.firmwareVariant != detectedVariant) {
             state.firmwareVariant = detectedVariant
@@ -234,7 +230,18 @@ private boolean sendModeRequest(String payloadValue, String userMode, boolean is
         device.sendEvent(name:"mode", value: userMode)
         logInfo "Mode: ${userMode}"
         return true
-    } else if (!isRetry) {
+    }
+    // Only a device-level refusal of the mode value (inner code, e.g. 11000000 "Mode value
+    // invalid") says which firmware variant this is. A refused request (non-zero top-level code),
+    // an HTTP failure, a non-JSON body or a device-off refusal (11005000, BYPASS_DEVICE_IS_OFF)
+    // says nothing about it: report it, with no retry of the alternate value and no variant cached.
+    Map verdict = bypassVerdict(resp)
+    def innerCode = verdict.inner
+    if (verdict.kind != "inner" || isDeviceOffResp(resp)) {
+        reportWriteError("Mode write failed: ${userMode}", [method:"setHumidityMode"])
+        return false
+    }
+    if (!isRetry) {
         // Canonical payload rejected -- try alternate once
         String alternate = (payloadValue == "auto") ? "humidity" : "auto"
         logDebug "setMode(${userMode}): payload '${payloadValue}' rejected (inner code: ${innerCode}); trying alternate firmware variant '${alternate}'"

@@ -30,6 +30,7 @@ Scope: ``.groovy`` under ``Drivers/Levoit/``. Severity FAIL.
 import re
 
 from lint_rules._helpers import make_finding
+from lint_rules.groovy_lite import find_matching_brace
 
 
 DRIVER_DIR_FRAGMENT = "Drivers/Levoit/"
@@ -42,7 +43,11 @@ _METHOD_RE = re.compile(
     r'(\w+)\s*\([^)]*\)\s*\{',
     re.MULTILINE,
 )
-_ISDUP_RE = re.compile(r'\bisDuplicateWrite\s*\(')
+# A method "records a dedup slot" either by calling isDuplicateWrite directly OR via the shared
+# stormDuplicate() gate (which records via isDuplicateWrite internally) — both obligate a
+# clearDuplicateWrite on the failure path. Matching both keeps the rule live after the
+# stormDuplicate extraction (RULE13: the rule tracks the shape, not one spelling of it).
+_ISDUP_RE = re.compile(r'\b(?:isDuplicateWrite|stormDuplicate)\s*\(')
 _CLEARDUP_RE = re.compile(r'\bclearDuplicateWrite\s*\(')
 
 
@@ -65,19 +70,6 @@ def _blank_strings(text: str) -> str:
             quote = c; out.append(c); i += 1; continue
         out.append(c); i += 1
     return ''.join(out)
-
-
-def _find_block_end(source: str, brace_start: int) -> int:
-    depth = 0
-    for i in range(brace_start, len(source)):
-        c = source[i]
-        if c == '{':
-            depth += 1
-        elif c == '}':
-            depth -= 1
-            if depth == 0:
-                return i + 1
-    return -1
 
 
 def _exemption_set(config: dict) -> set:
@@ -107,10 +99,16 @@ def check_rule50_dedup_clear_on_failure(path, raw_lines, cleaned_lines, raw_text
 
     for m in _METHOD_RE.finditer(text):
         name = m.group(1)
+        # The stormDuplicate gate itself records via isDuplicateWrite but must NOT clear — that is
+        # the caller's job (each set* method clears on its own write-failure branch). Skip it so the
+        # shared helper is not a false positive.
+        if name == 'stormDuplicate':
+            continue
         brace = text.find('{', m.end() - 1)
         if brace == -1:
             continue
-        end = _find_block_end(text, brace)
+        close = find_matching_brace(text, brace)
+        end = close + 1 if close != -1 else -1
         if end == -1:
             continue
         body = text[brace:end]

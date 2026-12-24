@@ -51,6 +51,7 @@ Exemptions:
 import re
 from pathlib import Path
 from lint_rules._helpers import make_finding
+from lint_rules.groovy_lite import find_matching_brace, line_of
 
 DRIVER_DIR_FRAGMENT = "Drivers/Levoit/"
 
@@ -187,23 +188,6 @@ def _base_of(receiver_str: str) -> str:
     return receiver_str.split('[')[0].split('.')[0].rstrip('?')
 
 
-def _find_method_body_end(source: str, brace_start: int) -> int:
-    depth = 0
-    for i in range(brace_start, len(source)):
-        c = source[i]
-        if c == '{':
-            depth += 1
-        elif c == '}':
-            depth -= 1
-            if depth == 0:
-                return i + 1
-    return -1
-
-
-def _line_of(source: str, pos: int) -> int:
-    return source[:pos].count('\n') + 1
-
-
 def _strip_line_comments(text: str) -> str:
     return re.sub(r'(?m)//[^\n]*', '', text)
 
@@ -265,7 +249,8 @@ def check_rule37_unsafe_int_coercion(
         brace_start = raw_text.find('{', m.end() - 1)
         if brace_start == -1:
             continue
-        body_end = _find_method_body_end(raw_text, brace_start)
+        close_pos = find_matching_brace(raw_text, brace_start)
+        body_end = close_pos + 1 if close_pos != -1 else -1
         if body_end == -1:
             continue
 
@@ -300,7 +285,7 @@ def check_rule37_unsafe_int_coercion(
             fb_m = SAFEINTARG_COERCION_FALLBACK_RE.search(body_clean)
             if fb_m:
                 abs_pos = brace_start + fb_m.start()
-                lineno = _line_of(raw_text, abs_pos)
+                lineno = line_of(raw_text, abs_pos)
                 findings.append(make_finding(
                     severity='FAIL',
                     rule_id='RULE37_unsafe_int_coercion',
@@ -353,7 +338,7 @@ def check_rule37_unsafe_int_coercion(
             matched_name = cast_m.group(1) or cast_m.group(2)
             if matched_name == param_name:
                 abs_pos = brace_start + cast_m.start()
-                lineno = _line_of(raw_text, abs_pos)
+                lineno = line_of(raw_text, abs_pos)
                 findings.append(make_finding(
                     severity='FAIL',
                     rule_id='RULE37_unsafe_int_coercion',
@@ -385,7 +370,7 @@ def check_rule37_unsafe_int_coercion(
             for ti_m in TO_INTEGER_RE.finditer(body_clean):
                 if ti_m.group(1) == param_name:
                     abs_pos = brace_start + ti_m.start()
-                    lineno = _line_of(raw_text, abs_pos)
+                    lineno = line_of(raw_text, abs_pos)
                     findings.append(make_finding(
                         severity='FAIL',
                         rule_id='RULE37_unsafe_int_coercion',
@@ -418,7 +403,7 @@ def check_rule37_unsafe_int_coercion(
                         matched = rel_m.group(1) or rel_m.group(2)
                         if matched == param_name:
                             abs_pos = brace_start + rel_m.start()
-                            lineno = _line_of(raw_text, abs_pos)
+                            lineno = line_of(raw_text, abs_pos)
                             findings.append(make_finding(
                                 severity='FAIL',
                                 rule_id='RULE37_unsafe_int_coercion',
@@ -484,7 +469,8 @@ def check_rule37_unsafe_int_coercion(
         brace_start = raw_text.find('{', m.end() - 1)
         if brace_start == -1:
             continue
-        body_end = _find_method_body_end(raw_text, brace_start)
+        close_pos = find_matching_brace(raw_text, brace_start)
+        body_end = close_pos + 1 if close_pos != -1 else -1
         if body_end == -1:
             continue
 
@@ -510,7 +496,7 @@ def check_rule37_unsafe_int_coercion(
             fb_m = SAFEINTARG_COERCION_FALLBACK_RE.search(body_clean)
             if fb_m:
                 abs_pos = brace_start + fb_m.start()
-                lineno = _line_of(raw_text, abs_pos)
+                lineno = line_of(raw_text, abs_pos)
                 findings.append(make_finding(
                     severity='FAIL',
                     rule_id='RULE37_unsafe_int_coercion',
@@ -558,7 +544,7 @@ def check_rule37_unsafe_int_coercion(
                 if receiver in safeintarg_protected or label in safeintarg_protected:
                     continue
                 abs_pos = brace_start + cast_m.start()
-                lineno = _line_of(raw_text, abs_pos)
+                lineno = line_of(raw_text, abs_pos)
                 findings.append(make_finding(
                     severity='FAIL',
                     rule_id='RULE37_unsafe_int_coercion',
@@ -593,7 +579,7 @@ def check_rule37_unsafe_int_coercion(
                 if receiver in safeintarg_protected:
                     continue
                 abs_pos = brace_start + ti_m.start()
-                lineno = _line_of(raw_text, abs_pos)
+                lineno = line_of(raw_text, abs_pos)
                 findings.append(make_finding(
                     severity='FAIL',
                     rule_id='RULE37_unsafe_int_coercion',
@@ -628,7 +614,7 @@ def check_rule37_unsafe_int_coercion(
                 if original_receiver in safeintarg_protected or alias in safeintarg_protected:
                     continue
                 abs_pos = brace_start + cast_m.start()
-                lineno = _line_of(raw_text, abs_pos)
+                lineno = line_of(raw_text, abs_pos)
                 findings.append(make_finding(
                     severity='FAIL',
                     rule_id='RULE37_unsafe_int_coercion',
@@ -663,7 +649,7 @@ def check_rule37_unsafe_int_coercion(
                 if original_receiver in safeintarg_protected or alias in safeintarg_protected:
                     continue
                 abs_pos = brace_start + ti_m.start()
-                lineno = _line_of(raw_text, abs_pos)
+                lineno = line_of(raw_text, abs_pos)
                 findings.append(make_finding(
                     severity='FAIL',
                     rule_id='RULE37_unsafe_int_coercion',
@@ -697,7 +683,7 @@ def check_rule37_unsafe_int_coercion(
                 if receiver in safeintarg_protected:
                     continue
                 abs_pos = brace_start + pi_m.start()
-                lineno = _line_of(raw_text, abs_pos)
+                lineno = line_of(raw_text, abs_pos)
                 findings.append(make_finding(
                     severity='FAIL',
                     rule_id='RULE37_unsafe_int_coercion',

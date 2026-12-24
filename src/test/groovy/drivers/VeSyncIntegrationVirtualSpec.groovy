@@ -860,6 +860,163 @@ class VeSyncIntegrationVirtualSpec extends HubitatSpec {
         testLog.errors.isEmpty()
     }
 
+    // LEH-S601S drying simulator, matching the live captures (2026-12-13/14). setDryingMode has
+    // three legitimate key-sets: {autoDryingSwitch} (Dry Mode: Power Off), {dryingLevel} (start),
+    // {dryingLevel, exitDryState} (stop). Each must validate without a mismatch ERROR.
+    def "LEH-S601S drying simulator: start, pause by mode / power-off, stop, and all three setDryingMode key-sets validate"() {
+        given:
+        state.realParentDetected = false
+        driver.spawnFromFixture("LEH-S601S", "Dryer")
+        String dni = "VirtualVeSync-LEH-S601S-Dryer"
+        def child = childRegistry[dni]
+        testLog.reset()
+        def send = { String method, Map data -> driver.sendBypassRequest(child, [method: method, source: "APP", data: data], { r -> }) }
+        def dry = { -> state.fixtureSnapshots[dni].dryingMode }
+        def power = { -> state.fixtureSnapshots[dni].powerSwitch }
+
+        when: "Dry Mode: Power Off is turned off ({autoDryingSwitch})"
+        send("setDryingMode", [autoDryingSwitch: 0])
+        then:
+        dry().autoDryingSwitch == 0
+
+        when: "a 2-hour cycle starts from off ({dryingLevel})"
+        send("setSwitch", [powerSwitch: 0, switchIdx: 0])
+        send("setDryingMode", [dryingLevel: 1])
+        then: "it runs and the unit powers itself on"
+        dry().dryingState == 1
+        dry().dryingRemain == 7200
+        power() == 1
+
+        when: "a mode write during the cycle"
+        send("setHumidityMode", [workMode: "manual"])
+        then: "the cycle pauses and the unit stays on"
+        dry().dryingState == 2
+        power() == 1
+
+        when: "a 30-minute cycle starts, then the unit is powered on, then off"
+        send("setDryingMode", [dryingLevel: 2])
+        send("setSwitch", [powerSwitch: 1, switchIdx: 0])
+        def afterOn = dry().dryingState
+        send("setSwitch", [powerSwitch: 0, switchIdx: 0])
+        then: "power-on leaves it running; power-off pauses it"
+        afterOn == 1
+        dry().dryingRemain == 1800
+        dry().dryingState == 2
+        power() == 0
+
+        when: "a stop with no cycle running, unit on ({dryingLevel, exitDryState})"
+        send("setSwitch", [powerSwitch: 1, switchIdx: 0])
+        send("setDryingMode", [dryingLevel: 0, exitDryState: 1])
+        then: "the unit turns off; the drying state is unchanged"
+        power() == 0
+        dry().dryingState == 2
+
+        when: "a stop with a cycle running"
+        send("setDryingMode", [dryingLevel: 1])
+        send("setDryingMode", [dryingLevel: 0, exitDryState: 1])
+        then: "the cycle pauses and the unit ends off"
+        dry().dryingState == 2
+        power() == 0
+
+        and: "every key-set validated: no mismatch ERROR"
+        testLog.errors.isEmpty()
+    }
+
+    def "state.injectInnerCode delivers the live drying-start refusal shape (result code 11017000 under top-level code 0)"() {
+        given:
+        state.realParentDetected = false
+        driver.spawnFromFixture("LEH-S601S", "Refuser")
+        def child = childRegistry["VirtualVeSync-LEH-S601S-Refuser"]
+        state.injectInnerCode = 11017000
+        Map got = null
+
+        when:
+        driver.sendBypassRequest(child, [method: "setDryingMode", source: "APP", data: [dryingLevel: 2]], { r -> got = r.data as Map })
+
+        then:
+        got.code == 0
+        got.result.code == 11017000
+        state.injectInnerCode == null
+    }
+
+    // LEH-S601S Dry Mode: Water Shortage. The request body is a boolean (live-verified
+    // 2026-12-20); the status reports a top-level 0/1 waterShortageDryingSwitch.
+    def "a freshly spawned LEH-S601S reports waterShortageDryingSwitch 0 in its first status"() {
+        given:
+        state.realParentDetected = false
+
+        when:
+        driver.spawnFromFixture("LEH-S601S", "WaterSeed")
+        String dni = "VirtualVeSync-LEH-S601S-WaterSeed"
+
+        then:
+        state.fixtureSnapshots[dni].waterShortageDryingSwitch == 0
+        driver.synthesizeStatusResponse(dni, "LEH-S601S").result.result.waterShortageDryingSwitch == 0
+    }
+
+    @Unroll
+    def "a freshly spawned #fixture has no waterShortageDryingSwitch (Superior 6000S only)"() {
+        given:
+        state.realParentDetected = false
+
+        when:
+        driver.spawnFromFixture(fixture, "NoWater")
+        String dni = "VirtualVeSync-${fixture}-NoWater"
+
+        then:
+        state.fixtureSnapshots[dni] != null
+        !state.fixtureSnapshots[dni].containsKey("waterShortageDryingSwitch")
+        !driver.synthesizeStatusResponse(dni, fixture).result.result.containsKey("waterShortageDryingSwitch")
+
+        where:
+        fixture << ["LEH-B381S", "LUH-A603S-WUS", "LUH-M101S-WUS"]
+    }
+
+    @Unroll
+    def "setWaterShortageDrying {waterShortageDryingSwitch: #sent} sets status #expected and validates"() {
+        given:
+        state.realParentDetected = false
+        driver.spawnFromFixture("LEH-S601S", "Water-${sent}")
+        String dni = "VirtualVeSync-LEH-S601S-Water-${sent}"
+        def child = childRegistry[dni]
+        // start from the opposite value so the write is observable
+        Map snap = new HashMap(state.fixtureSnapshots[dni])
+        snap.waterShortageDryingSwitch = expected == 1 ? 0 : 1
+        state.fixtureSnapshots = new HashMap(state.fixtureSnapshots) + [(dni): snap]
+        testLog.reset()
+
+        when:
+        driver.sendBypassRequest(child, [method: "setWaterShortageDrying", source: "APP",
+                                         data: [waterShortageDryingSwitch: sent]], { r -> })
+
+        then: "the snapshot and the next status carry the 0/1 value"
+        state.fixtureSnapshots[dni].waterShortageDryingSwitch == expected
+        driver.synthesizeStatusResponse(dni, "LEH-S601S").result.result.waterShortageDryingSwitch == expected
+
+        and: "the {waterShortageDryingSwitch} key-set validates: no mismatch ERROR"
+        testLog.errors.isEmpty()
+
+        where:
+        sent  | expected
+        true  | 1
+        false | 0
+    }
+
+    def "setWaterShortageDrying with a wrong key-set logs a mismatch ERROR"() {
+        given:
+        state.realParentDetected = false
+        driver.spawnFromFixture("LEH-S601S", "WaterBadKeys")
+        def child = childRegistry["VirtualVeSync-LEH-S601S-WaterBadKeys"]
+        testLog.reset()
+
+        when: "the 0|1 switch-style key used by other Superior settings is sent instead"
+        driver.sendBypassRequest(child, [method: "setWaterShortageDrying", source: "APP",
+                                         data: [autoDryingSwitch: 1]], { r -> })
+
+        then:
+        testLog.errors.any { it.contains("mismatch") && it.contains("setWaterShortageDrying") }
+    }
+
     // -------------------------------------------------------------------------
     // Test 11: fan — LTF-F422S (Tower Fan)
     // -------------------------------------------------------------------------
@@ -913,8 +1070,8 @@ class VeSyncIntegrationVirtualSpec extends HubitatSpec {
 
     // -------------------------------------------------------------------------
     // Test 11a: v2_humidifier nightlight — LEH-B381S (Sprout Humidifier) setLightStatus
-    // Exercises the SproutNightlight setLightStatus op (driver-side extension, absent
-    // from pyvesync's upstream LEH-B381S.yaml; reachable via virtual_parent_extensions.json).
+    // Exercises the SproutNightlight setLightStatus op (supplied by pyvesync's canonical
+    // LEH-B381S.yaml since pyvesync 3.5.1).
     // Verifies the key-set validates (no mismatch ERROR) and the nightLight sub-object
     // is present in the canned getHumidifierStatus response so a spawned child can read it.
     // -------------------------------------------------------------------------
@@ -973,8 +1130,8 @@ class VeSyncIntegrationVirtualSpec extends HubitatSpec {
 
     // -------------------------------------------------------------------------
     // Test 11b: v1_humidifier RGB nightlight — LUH-O451S-WEU (OasisMist 450S EU variant)
-    // Exercises the RGB-nightlight setLightStatus op (driver-side extension per
-    // pyvesync PR #502, absent from upstream YAML; reachable via virtual_parent_extensions.json).
+    // Exercises the RGB-nightlight setLightStatus op (supplied by pyvesync's canonical
+    // LUH-O451S-WEU.yaml set_rgb_nightlight since pyvesync 3.5.0).
     // The WEU fixture maps to deviceType LUH-O451S-WEU so the driver's runtime RGB gate
     // engages on a real hub; here we verify the parent-side key-set validation + the
     // rgbNightLight sub-object in the canned getHumidifierStatus response.

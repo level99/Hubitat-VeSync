@@ -10,12 +10,17 @@ on:
       - 'CLAUDE.md'
       - 'TODO.md'
       - '.claude/**'
+      - 'tools/**'
       - '.github/workflows/lint.yml'
   push:
     branches:
       - main
       - master
       - 'release/**'
+  # Lets the pyvesync tracker start this workflow on its auto-bump branch: a PR
+  # opened with GITHUB_TOKEN does not trigger pull_request workflows, but a
+  # workflow_dispatch started with GITHUB_TOKEN does run.
+  workflow_dispatch: {}
 
 jobs:
   lint:
@@ -39,10 +44,25 @@ jobs:
         run: PYTHONIOENCODING=utf-8 uv run --python 3.12 --with pytest --with pyyaml -m pytest tests/lint_test.py -q
         # Catches rule-logic regressions: must-catch and must-not-catch fixtures for every rule
 
+      - name: Check virtual parent FIXTURE_OPS is current
+        run: PYTHONIOENCODING=utf-8 uv run --python 3.12 tools/regenerate_virtual_parent.py --check
+        # Exits nonzero if FIXTURE_OPS in VeSyncIntegrationVirtual.groovy no longer matches
+        # tests/pyvesync-fixtures/ + tools/virtual_parent_extensions.json (rerun without --check)
+
+      - name: Run tools LF-write guard
+        run: PYTHONIOENCODING=utf-8 uv run --python 3.12 --with pytest -m pytest tests/test_tools_lf_writes.py -q
+        # Fails if a tool writes a text file without pinning newline= (CRLF on Windows)
+
+      - name: Run pyvesync vendoring guard
+        run: PYTHONIOENCODING=utf-8 uv run --python 3.12 --with pytest --with pyyaml -m pytest tests/test_pyvesync_vendoring.py -q
+        # Fails if a file in tests/pyvesync-fixtures/ is not vendored by the tracker's refresh.py
+        # (or allow-listed with a reason), has a stale tag/path header, or an extension duplicates it
+
       - name: Run outbound-text hygiene guard
         run: PYTHONIOENCODING=utf-8 uv run --python 3.12 --with pytest -m pytest tests/test_no_process_pii_leak.py -q
         # Gates the Spock specs (which lint.py cannot scan) against process-token ("cluster N")
-        # and install-device-id ("device 1132") leaks re-entering shipped source.
+        # leaks, and source, docs, agent defs and workflows against install hub-id leaks
+        # ("device <id>", "dev<id>", "<model> <id>").
 
       - name: Run BP24 classification verifier
         run: uv run --python 3.12 tests/check_bp24_classification.py

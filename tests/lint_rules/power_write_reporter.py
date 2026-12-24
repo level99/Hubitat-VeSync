@@ -54,6 +54,7 @@ Must-NOT-catch (safe by construction):
 
 import re
 from lint_rules._helpers import make_finding
+from lint_rules.groovy_lite import find_matching_brace, line_of
 
 DRIVER_DIR_FRAGMENT = "Drivers/Levoit/"
 
@@ -95,22 +96,9 @@ def _method_body_bounds(text, sig_match):
     if j >= n or text[j] != '{':
         return None
     brace_open = j
-    depth = 0
-    k = brace_open
-    while k < n:
-        c = text[k]
-        if c == '{':
-            depth += 1
-        elif c == '}':
-            depth -= 1
-            if depth == 0:
-                return (brace_open, k + 1)
-        k += 1
-    return None
-
-
-def _line_of(text, pos):
-    return text[:pos].count('\n') + 1
+    close = find_matching_brace(text, brace_open)
+    # body_end is exclusive (one past the closing `}`), so text[brace_open:body_end] includes the brace.
+    return (brace_open, close + 1) if close != -1 else None
 
 
 def check_rule53_power_write_reporter(
@@ -149,7 +137,7 @@ def check_rule53_power_write_reporter(
             if 'reportWrite' in preceding:
                 continue
             abs_pos = brace_open + rm.start()
-            lineno = _line_of(text, abs_pos)
+            lineno = line_of(text, abs_pos)
             findings.append(make_finding(
                 severity='FAIL',
                 rule_id='RULE53_power_write_reporter',

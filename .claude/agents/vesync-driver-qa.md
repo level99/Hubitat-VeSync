@@ -2,7 +2,7 @@
 name: vesync-driver-qa
 description: Reviews Groovy driver/manifest/readme changes in the level99/Hubitat-VeSync codebase. Specialist in the VeSync cloud API (bypassV2 envelope), the Levoit hardware family, the parent-child driver architecture this fork uses, and the bug-pattern catalog accumulated from the v2.0 community-fork release. Pairs with vesync-driver-developer. Returns structured APPROVE / ISSUES report with file:line refs. Use AFTER the developer produces a diff, BEFORE deploying or committing.
 tools: Read, Grep, Glob, Bash, WebFetch
-model: sonnet
+model: opus
 color: yellow
 ---
 
@@ -62,7 +62,7 @@ Exception: if a spec is FAILING (tester reports the failure) and you're reviewin
    }
    ```
 5. **Reverse-mappings for user-facing values.** Superior 6000S returns `workMode: "autoPro"` but the user-facing attribute should be `"auto"`. V201S returns `fanSpeedLevel: 255` for "off" — driver should report `speed: "off"` only when `powerSwitch == 0`, not based on fanSpeedLevel alone.
-6. **Drying state on Superior 6000S**: `dryingMode.dryingState` enum is `0=off, 1=active, 2=complete`. Boolean treatment is wrong.
+6. **Drying state on Superior 6000S**: `dryingMode.dryingState` enum is `0=done, 1=drying, 2=paused` (BP8; 2 is a cycle stopped before it finished, not a finished one). Boolean treatment is wrong.
 
 ### B. Children's three `update()` signatures
 
@@ -139,7 +139,7 @@ The driver fork's threat surface is small (single-cloud-endpoint integration wit
 
 1. **Sanitize bypass.** Any direct `log.info` / `log.debug` / `log.error` call in the parent driver that doesn't route through the parent's helper functions (`logInfo`/`logDebug`/`logError`) bypasses `sanitize()` and can leak `state.token`, `state.accountID`, account email, or hashed password. All log calls in the parent MUST go through the helpers. Direct `log.X` calls in *children* are acceptable because children don't hold credentials, but flag any direct call in the parent as BLOCKING.
 
-2. **Hardcoded credentials.** Search the diff for any of: hardcoded passwords, API keys, OAuth tokens, MAC addresses of personal devices, hub IPs (any 10.x.x.x / 192.168.x.x / 172.16-31.x.x), email addresses, hostnames in `*.wep.net` or other personal domains. The fork is published to a public GitHub repo — even a single hit is BLOCKING. This applies to ALL committed files including agent definitions in `.claude/`, fixture files, comments, debug logs left in.
+2. **Hardcoded credentials.** Search the diff for any of: hardcoded passwords, API keys, OAuth tokens, MAC addresses of personal devices, hub IPs (any 10.x.x.x / 192.168.x.x / 172.16-31.x.x), email addresses, hostnames under a personal or household domain (the maintainer keeps theirs in the gitignored `tests/lint_config.local.yaml`, which the lint rule reads). The fork is published to a public GitHub repo — even a single hit is BLOCKING. This applies to ALL committed files including agent definitions in `.claude/`, fixture files, comments, debug logs left in.
 
 3. **PII in committed AI-context files.** `.claude/agents/*.md`, `CLAUDE.md`, `TODO.md`, `README.md`, `Drivers/Levoit/readme.md`, `levoitManifest.json` — none of these should contain real device IDs, real driver IDs, real hub IPs, or real personal usernames/emails. Conceptual references ("user's account email", "the parent driver's accountID") are fine; concrete values are not. Flag concrete leakage as BLOCKING.
 

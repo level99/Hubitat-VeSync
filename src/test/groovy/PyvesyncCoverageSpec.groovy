@@ -25,16 +25,22 @@
  *   - The intersection (present in both) is what is asserted.
  *
  * Vendored fixtures:
- *   tests/pyvesync-fixtures/ contains fixture files pinned at pyvesync tag 3.4.2
- *   (commit 01196b9, 2026-04-16). Refresh protocol: see tests/pyvesync-fixtures/README.md.
+ *   tests/pyvesync-fixtures/ contains fixture files pinned at the pyvesync tag recorded in
+ *   tests/pyvesync-fixtures/README.md ("pyvesync tag:" line) and in each file's "# Tag:"
+ *   header. Refresh protocol: see that README. Each test name carries the tag read from the
+ *   vendored file's own "# Tag:" header (see readPyvesyncTag), so it can't go stale on a
+ *   refresh.
+ *
+ * Scope note: this spec proves parity between OUR FIXTURE and pyvesync's fixture. It does
+ * not exercise driver code, and parity is not correctness -- pyvesync itself can be wrong
+ * (pyvesync <=3.4.2 recorded a cloud-rejected mist-level method for the OasisMist 1000S).
+ * Each driver's own spec is what guards the bytes the driver actually sends.
  *
  * Expected test count: one iteration per (driver, operation) pair where the operation
  * name appears in both our fixture's 'requests:' section AND pyvesync's vendored fixture.
  * Drivers where our fixture uses different naming conventions (e.g. EverestAir 'display_on'
  * vs pyvesync 'turn_on_display') will have a smaller intersection than the total operation
  * count of either fixture. Run './gradlew test --tests PyvesyncCoverageSpec' to see the count.
- *
- * pyvesync tag: 3.4.2 (commit 01196b9 — 2026-04-16)
  */
 
 import org.yaml.snakeyaml.Yaml
@@ -83,6 +89,7 @@ class PyvesyncCoverageSpec extends Specification {
         [label: "Dual200S",        ourFile: "LUH-D301S.yaml",      pyFile: "Dual200S.yaml"],
         [label: "LV600S",          ourFile: "LUH-A602S.yaml",      pyFile: "LUH-A602S-WUS.yaml"],
         [label: "OasisMist450S",   ourFile: "LUH-O451S-WUS.yaml",  pyFile: "LUH-O451S-WUS.yaml"],
+        [label: "OasisMist450S-WEU", ourFile: "LUH-O451S-WEU.yaml", pyFile: "LUH-O451S-WEU.yaml"],
 
         // ----- Fans -----
         [label: "TowerFan",        ourFile: "LTF-F422S.yaml",      pyFile: "LTF-F422S.yaml"],
@@ -149,10 +156,20 @@ class PyvesyncCoverageSpec extends Specification {
     }
 
     /**
-     * Build the flat list of (driverLabel, opName, ourFile, pyFile) tuples for the
+     * Read the pinned pyvesync tag from a vendored fixture's "# Tag: <tag> (...)" header
+     * line (written by the pyvesync tracker refresh). Returns "unknown-tag" if absent, so a
+     * header-less file is visible in the test name rather than silently mislabeled.
+     */
+    static String readPyvesyncTag(String fixtureText) {
+        def m = (fixtureText =~ /(?m)^#\s*Tag:\s*(\S+)/)
+        return m.find() ? m.group(1) : "unknown-tag"
+    }
+
+    /**
+     * Build the flat list of (driverLabel, opName, ourFile, pyFile, pyTag) tuples for the
      * @Unroll where: block.  Only operations present in BOTH fixtures are included.
      *
-     * Each returned entry is a List: [label, opName, ourFile, pyFile]
+     * Each returned entry is a List: [label, opName, ourFile, pyFile, pyTag]
      */
     @Shared
     List<List<Object>> coverageRows = buildCoverageRows()
@@ -173,12 +190,14 @@ class PyvesyncCoverageSpec extends Specification {
                 // Missing file: the file-existence assertion in loadOurFixture /
                 // loadPyFixture will fire as a test failure when the spec runs.
                 // Add a sentinel row so we get at least one test per missing pair.
-                rows << [label, "__MISSING__", ourFile, pyFile]
+                rows << [label, "__MISSING__", ourFile, pyFile, "unknown-tag"]
                 continue
             }
 
+            String pyText  = pyF.text
+            String pyTag   = readPyvesyncTag(pyText)
             Map ourFixture = y.load(ourF.text) as Map
-            Map pyFixture  = y.load(pyF.text) as Map
+            Map pyFixture  = y.load(pyText) as Map
 
             Set<String> ourOps = (ourFixture?.requests as Map)?.keySet() ?: [] as Set
             Set<String> pyOps  = pyFixture?.findAll { k, v ->
@@ -188,12 +207,12 @@ class PyvesyncCoverageSpec extends Specification {
             Set<String> intersection = ourOps.intersect(pyOps)
             if (intersection.isEmpty()) {
                 // No shared operations: add sentinel so the driver is not silently skipped.
-                rows << [label, "__NO_OVERLAP__", ourFile, pyFile]
+                rows << [label, "__NO_OVERLAP__", ourFile, pyFile, pyTag]
                 continue
             }
 
             for (String op in intersection.sort()) {
-                rows << [label, op, ourFile, pyFile]
+                rows << [label, op, ourFile, pyFile, pyTag]
             }
         }
 
@@ -205,7 +224,7 @@ class PyvesyncCoverageSpec extends Specification {
     // -------------------------------------------------------------------------
 
     @Unroll
-    def "#driverLabel: operation '#opName' — payload method and data keys match pyvesync v3.4.2"() {
+    def "#driverLabel: operation '#opName' — payload method and data keys match pyvesync #pyTag"() {
         given: "both fixture files exist and have the operation"
         // Sentinel operations indicate a setup problem, not a real API mismatch.
         // Fail with a clear message rather than a null-pointer cascade.
@@ -256,6 +275,6 @@ class PyvesyncCoverageSpec extends Specification {
             "  Pyvesync:    tests/pyvesync-fixtures/${pyFile}"
 
         where:
-        [driverLabel, opName, ourFile, pyFile] << coverageRows
+        [driverLabel, opName, ourFile, pyFile, pyTag] << coverageRows
     }
 }

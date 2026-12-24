@@ -86,9 +86,8 @@ def updated() {
     // state (the id an active device timer must reference to be cancelled). Wiping it on every Save
     // Preferences would leave cancelTimer() unable to cancel a running timer (silent no-op). Mirrors
     // how the parent preserves state.terminalId across its own state.clear().
-    def savedTimerId = state.timerId
-    state.clear(); unschedule(); initialize()
-    if (savedTimerId != null) state.timerId = savedTimerId
+    clearStatePreserving(["timerId"])
+    unschedule(); initialize()
     runIn(3, "refresh")
     // Turn off debug log in 30 minutes (happy path — no hub reboot)
     if (settings?.debugOutput) {
@@ -232,8 +231,8 @@ def setLevel(val) {
     // state.turningOn re-entrance guard is inside ensureSwitchOn().
     ensureSwitchOn()
     Integer lvl = levelFromPercent(pct)
-    // SwitchLevel spec requires emitting the level event immediately
-    sendEvent(name:"level", value: pct)
+    // BP29: no level emit before the write. sendLevel emits speed and the banded level only when
+    // the write succeeds, so a refused write leaves the level tile as it was.
     sendLevel(lvl)
 }
 
@@ -253,13 +252,10 @@ private boolean sendLevel(Integer level) {
     // out-of-window re-request always fires, so a drifted cloud state stays correctable from
     // Hubitat (see isDuplicateWrite). The turningOn/powerOnPending guard keeps an in-flight
     // power-on's establishment write from being suppressed. Layers 1+2 are the primary storm fix.
-    if (!state.turningOn && !state.powerOnPending && isDuplicateWrite("fanLevel", level)) {
-        logDebug "sendLevel: identical fanLevel write within dedup window (storm duplicate); skipping"
-        // dedup-suppress: write handled (already at target). Private helper whose callers discard
-        // the return — so it deliberately returns true ("at target"), NOT the public-setter
-        // false=did-nothing convention the other dedup-skips use.
-        return true
-    }
+    // A skipped repeat returns true: an identical write was sent within the window (it succeeded,
+    // or is still in flight; a failed one clears the slot). Same as the mode setters (see
+    // stormDuplicate in LevoitChildBase).
+    if (stormDuplicate("fanLevel", level, "sendLevel")) return true
     def resp = hubBypass("setLevel", [levelIdx: 0, levelType: "wind", manualSpeedLevel: level], "setLevel{levelIdx,levelType,manualSpeedLevel=${level}}")
     if (httpOk(resp)) {
         state.fanLevel = level
@@ -267,12 +263,25 @@ private boolean sendLevel(Integer level) {
         device.sendEvent(name:"speed", value: enumVal)
         device.sendEvent(name:"level", value: percentFromLevel(level))
         logInfo "Speed: L${level} (${enumVal})"
+        // BP30 cross-slot: a level write can take the fan out of turbo / auto / sleep, so a following
+        // setMode is a change, not a duplicate of an earlier one. Which mode the fan is left in is
+        // unverified, so no mode value is kept (null): at worst one repeated identical mode write.
+        clearDuplicateWriteUnless("mode", null)
         return true
     } else {
         clearDuplicateWrite("fanLevel")   // B1: failed write must not suppress an immediate retry
         reportWriteError("Speed write failed for level ${level}", [method:"setLevel"])
         return false
     }
+}
+
+// BP30: the "fanLevel" dedup-slot value that still matches the fan's speed after a successful
+// setMode(m): in normal mode the fan runs at its last manual level (state.fanLevel); in any other
+// mode (turbo, auto, sleep, eco) the firmware sets the speed, so no recorded level is in effect.
+// The mode setters pass this to clearDuplicateWriteUnless, so setSpeed(5) -> setMode("turbo") ->
+// setSpeed(5) within the dedup window sends the third write instead of dropping it.
+def fanLevelSlotAfterMode(String m) {
+    return (m == "normal") ? state.fanLevel : null
 }
 
 // Map raw fan level 1-12 to Hubitat FanControl capability speed enum.

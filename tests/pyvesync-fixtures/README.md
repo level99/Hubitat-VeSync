@@ -5,9 +5,9 @@ payload field-name parity between our driver fixtures and pyvesync's canonical r
 
 ## Pinned version
 
-**pyvesync tag: 3.4.2 (commit 01196b9 — 2026-04-16)**
+**pyvesync tag: 3.5.1 (commit 6ce2ae4 — 2026-11-08)**
 
-Source: https://github.com/webdjoe/pyvesync/tree/3.4.2/src/tests/api/
+Source: https://github.com/webdjoe/pyvesync/tree/3.5.1/src/tests/api/
 
 ## Format
 
@@ -30,11 +30,15 @@ Each file preserves the original pyvesync YAML schema exactly:
 ## Refresh protocol
 
 When pyvesync releases a new version:
-1. Bump the pinned tag in this README.
-2. Download updated YAMLs from the pyvesync repo at the new tag.
-3. Run `./gradlew test` — any payload field-name changes will cause `PyvesyncCoverageSpec` failures.
-4. Investigate each failure: is the pyvesync change a confirmed API change, or a pyvesync bug fix?
-5. Update our `tests/fixtures/*.yaml` driver fixtures and drivers to match confirmed changes.
+1. Run `uv run --python 3.12 tools/pyvesync-tracker/refresh.py <new_tag>` (the weekly
+   tracker workflow does this). It re-vendors every file in the table below, bumps the
+   pinned tag here, and regenerates the virtual parent's `FIXTURE_OPS`. Never hand-edit a
+   fixture body here; to vendor a new file, add it to `FIXTURES` in `refresh.py` and to the
+   table below, then run the refresh. `tests/test_pyvesync_vendoring.py` fails if a file
+   here is not vendored that way.
+2. Run `./gradlew test` — any payload field-name changes will cause `PyvesyncCoverageSpec` failures.
+3. Investigate each failure: is the pyvesync change a confirmed API change, or a pyvesync bug fix?
+4. Update our `tests/fixtures/*.yaml` driver fixtures and drivers to match confirmed changes.
 
 ## File mapping (pyvesync path -> this directory)
 
@@ -54,6 +58,7 @@ When pyvesync releases a new version:
 | `src/tests/api/vesynchumidifier/LUH-A602S-WUS.yaml` | `LUH-A602S-WUS.yaml` |
 | `src/tests/api/vesynchumidifier/LUH-A603S-WUS.yaml` | `LUH-A603S-WUS.yaml` |
 | `src/tests/api/vesynchumidifier/LUH-O451S-WUS.yaml` | `LUH-O451S-WUS.yaml` |
+| `src/tests/api/vesynchumidifier/LUH-O451S-WEU.yaml` | `LUH-O451S-WEU.yaml` |
 | `src/tests/api/vesynchumidifier/LUH-M101S-WUS.yaml` | `LUH-M101S-WUS.yaml` |
 | `src/tests/api/vesynchumidifier/LEH-B381S.yaml` | `LEH-B381S.yaml` |
 | `src/tests/api/vesynchumidifier/LEH-S601S.yaml` | `LEH-S601S.yaml` |

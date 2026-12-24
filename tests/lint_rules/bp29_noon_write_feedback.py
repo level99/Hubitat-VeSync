@@ -44,6 +44,7 @@ Out of scope (correctly not flagged):
 
 import re
 from lint_rules._helpers import make_finding_for_path
+from lint_rules.groovy_lite import find_matching_brace
 
 
 DRIVER_DIR_FRAGMENT = "Drivers/Levoit/"
@@ -69,24 +70,6 @@ _HUBBYPASS_RE = re.compile(r'\bhubBypass\s*\(')
 # D2: accept any variable name passed to httpOk(...), not just the hardcoded `resp`.
 _HTTPOK_CHECK_RE = re.compile(r'\bif\s*\(\s*httpOk\s*\(\s*\w+\s*\)\s*\)')
 _REPORT_WRITE_FAILURE_RE = re.compile(r'\breportWriteFailure\s*\(')
-
-
-def _find_method_body_end(source: str, brace_start: int) -> int:
-    """
-    Walk forward from ``brace_start`` (the opening ``{`` of a method body)
-    counting brace depth; return the index just past the matching ``}``.
-    Returns -1 if the body is unterminated.
-    """
-    depth = 0
-    for i in range(brace_start, len(source)):
-        c = source[i]
-        if c == '{':
-            depth += 1
-        elif c == '}':
-            depth -= 1
-            if depth == 0:
-                return i + 1
-    return -1
 
 
 def _preceded_by_noon_marker(raw_lines, def_line_idx) -> bool:
@@ -146,7 +129,8 @@ def check_rule46_noon_write_feedback(
             continue
 
         brace_start = m.end() - 1  # last char of match is '{'
-        body_end = _find_method_body_end(raw_text, brace_start)
+        close_pos = find_matching_brace(raw_text, brace_start)
+        body_end = close_pos + 1 if close_pos != -1 else -1  # position after the closing `}`
         if body_end == -1:
             continue  # malformed; skip
         body = raw_text[brace_start:body_end]

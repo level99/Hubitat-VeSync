@@ -51,6 +51,8 @@ library(
 //
 // Per-driver methods retained (intentional family divergence):
 //   powerPayload(boolean) hook (Classic {enabled,id} vs V2 {powerSwitch,switchIdx}),
+//   preservedStateKeys() hook (List of state keys updated() keeps; [] when none),
+//   afterPowerWrite(boolean) hook (runs after a successful on()/off() write; empty when unused),
 //   setMode (5 wire-value variants),
 //   setMistLevel (range + payload varies), setWarmMistLevel (3 drivers, 2 shapes),
 //   setChildLock/setDryingMode (Sprout+Sup6000S only),
@@ -73,7 +75,11 @@ def installed() {
 
 def updated() {
     logDebug "Updated ${settings}"
-    state.clear(); unschedule(); initialize()
+    // Keep the state each driver lists in its preservedStateKeys() hook across the clear (e.g.
+    // the nightlight level a plain "on" returns to, the 450S nightlight color). Everything else
+    // is reset, including state.firmwareVariant, so a firmware update is re-detected.
+    clearStatePreserving(preservedStateKeys())
+    unschedule(); initialize()
     runIn(3, "refresh")
     // Turn off debug log in 30 minutes (happy path — no hub reboot)
     if (settings?.debugOutput) {
@@ -108,7 +114,9 @@ def refresh() {
 // accurate per-family without a second hook (the tag is a log string only; specs assert req.data,
 // not the tag). state.turningOn re-entrance guard on on() prevents the
 // ensureSwitchOn() -> on() -> setMistLevel() -> ensureSwitchOn() recursion.
-// Each driver MUST declare: Map powerPayload(boolean on) { ... }
+// Each driver MUST declare: Map powerPayload(boolean on) { ... }, List preservedStateKeys() { ... }
+// and void afterPowerWrite(boolean on) { ... } (run after a successful power write; empty when
+// nothing else changes with power, as on every driver but the Superior 6000S).
 def on(){
     logDebug "on()"
     if (state.turningOn) { logDebug "Already turning on, skipping re-entrant call"; return }
@@ -119,7 +127,7 @@ def on(){
     try {
         Map payload = powerPayload(true)
         def resp = hubBypass("setSwitch", payload, "setSwitch(${payload})")
-        if (httpOk(resp)) { logInfo "Power on"; state.lastSwitchSet = "on"; device.sendEvent(name:"switch", value:"on") }
+        if (httpOk(resp)) { logInfo "Power on"; state.lastSwitchSet = "on"; device.sendEvent(name:"switch", value:"on"); afterPowerWrite(true) }
         else { clearPowerOnWindow(); reportWriteError("Power on failed", [method:"setSwitch"]) }
     } finally {
         state.remove('turningOn')
@@ -136,7 +144,7 @@ def off(){
         clearPowerOnWindow()
         Map payload = powerPayload(false)
         def resp = hubBypass("setSwitch", payload, "setSwitch(${payload})")
-        if (httpOk(resp)) { logInfo "Power off"; state.lastSwitchSet = "off"; device.sendEvent(name:"switch", value:"off") }
+        if (httpOk(resp)) { logInfo "Power off"; state.lastSwitchSet = "off"; device.sendEvent(name:"switch", value:"off"); afterPowerWrite(false) }
         else { reportWriteError("Power off failed", [method:"setSwitch"]) }
     } finally {
         state.remove('turningOff')

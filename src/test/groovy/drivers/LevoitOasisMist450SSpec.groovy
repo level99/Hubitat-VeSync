@@ -1239,10 +1239,10 @@ class LevoitOasisMist450SSpec extends HubitatSpec {
     // -------------------------------------------------------------------------
 
     def "setNightlightSwitch('on') sends correct setLightStatus payload when WEU variant"() {
-        given: "WEU variant; default white (no prior hue/sat state)"
+        given: "WEU variant; no prior hue/sat state (defaults to hue 0 / saturation 100 = red, as before v2.11)"
         settings.descriptionTextEnable = true
         state.deviceType = "LUH-O451S-WEU"
-        // No prior nightlightHue/nightlightSaturation set -- defaults to white
+        // No prior nightlightHue/nightlightSaturation set -- defaults to red (hue 0, saturation 100)
 
         when:
         driver.setNightlightSwitch("on")
@@ -1423,6 +1423,449 @@ class LevoitOasisMist450SSpec extends HubitatSpec {
     }
 
     // -------------------------------------------------------------------------
+    // WEU: stored color follows the device's reported rgbNightLight
+    // (pyvesync _set_rgb_nightlight_state parity), default brightness 40,
+    // colorMode round-trip, full-precision hue.
+    // -------------------------------------------------------------------------
+
+    private Map weuStatusWithRgb(Map rgb) {
+        v2StatusEnvelope(buildBaseDeviceData() + [rgbNightLight: rgb])
+    }
+
+    def "after a poll reports a new color, setNightlightSwitch('on') sends that color (read path stores state)"() {
+        given: "the driver last set red at brightness 80; the app then changed the light to blue at 100"
+        settings.descriptionTextEnable = false
+        state.deviceType = "LUH-O451S-WEU"
+        state.nightlightHue = 0
+        state.nightlightSaturation = 100
+        state.nightlightBrightness = 80
+        driver.applyStatus(weuStatusWithRgb([action: "off", brightness: 100, red: 0, green: 40, blue: 255,
+                                             colorMode: "color", speed: 0, colorSliderLocation: 71]))
+
+        when:
+        driver.setNightlightSwitch("on")
+
+        then: "the payload carries the reported blue, not the stale red"
+        def req = testParent.allRequests.find { it.method == "setLightStatus" }
+        req.data.action == "on"
+        req.data.brightness == 100
+        [req.data.red, req.data.green, req.data.blue] == [0, 40, 255]
+        req.data.colorSliderLocation == 71
+    }
+
+    def "a reported dimmed color is stored as its full-brightness hue/saturation plus the reported brightness"() {
+        given:
+        settings.descriptionTextEnable = false
+        state.deviceType = "LUH-O451S-WEU"
+        // Blue anchor (0,40,255) dimmed to 50% by the app -> HSV V=0.5
+        def dimmed = driver.applyBrightnessToRgb(0, 40, 255, 50)
+        driver.applyStatus(weuStatusWithRgb([action: "on", brightness: 50, red: dimmed[0], green: dimmed[1],
+                                             blue: dimmed[2], colorMode: "color", speed: 0, colorSliderLocation: 71]))
+
+        when:
+        driver.setNightlightSwitch("on")
+
+        then:
+        def req = testParent.allRequests.find { it.method == "setLightStatus" }
+        req.data.brightness == 50
+        [req.data.red, req.data.green, req.data.blue] == dimmed
+        req.data.colorSliderLocation == 71
+    }
+
+    def "a poll inside the 180 s ignore window does not overwrite the stored color, brightness or mode"() {
+        given: "driver wrote red at 80 sixty seconds ago; a stale poll reports blue/marquee at 50"
+        settings.descriptionTextEnable = false
+        state.deviceType = "LUH-O451S-WEU"
+        state.nightlightHue = 0
+        state.nightlightSaturation = 100
+        state.nightlightBrightness = 80
+        state.nightlightColorMode = "color"
+        state.nightlightAction = "on"
+        state.rgbNightlightSetTime = driver.now() - 60_000L
+
+        when:
+        driver.applyStatus(weuStatusWithRgb([action: "off", brightness: 50, red: 0, green: 40, blue: 255,
+                                             colorMode: "marquee", speed: 0, colorSliderLocation: 71]))
+
+        then: "stored values are untouched"
+        state.nightlightHue == 0
+        state.nightlightSaturation == 100
+        state.nightlightBrightness == 80
+        state.nightlightColorMode == "color"
+        state.nightlightAction == "on"
+    }
+
+    def "a poll after the ignore window stores the reported values"() {
+        given:
+        settings.descriptionTextEnable = false
+        state.deviceType = "LUH-O451S-WEU"
+        state.nightlightHue = 0
+        state.nightlightSaturation = 100
+        state.nightlightBrightness = 80
+        state.nightlightColorMode = "color"
+        state.rgbNightlightSetTime = driver.now() - 300_000L
+
+        when:
+        driver.applyStatus(weuStatusWithRgb([action: "off", brightness: 50, red: 0, green: 40, blue: 255,
+                                             colorMode: "marquee", speed: 0, colorSliderLocation: 71]))
+
+        then:
+        Math.abs((state.nightlightHue as double) - driver.rgbToHsv(0, 40, 255)[0] * 360.0d) < 1e-9
+        Math.abs((state.nightlightSaturation as double) - 100.0d) < 1e-9
+        state.nightlightBrightness == 50
+        state.nightlightColorMode == "marquee"
+        state.nightlightAction == "off"
+    }
+
+    def "a reported all-zero RGB keeps the stored color (no hue information)"() {
+        given:
+        settings.descriptionTextEnable = false
+        state.deviceType = "LUH-O451S-WEU"
+        state.nightlightHue = 240
+        state.nightlightSaturation = 100
+
+        when:
+        driver.applyStatus(weuStatusWithRgb([action: "off", brightness: 60, red: 0, green: 0, blue: 0,
+                                             colorMode: "color", speed: 0, colorSliderLocation: 0]))
+
+        then:
+        state.nightlightHue == 240
+        state.nightlightSaturation == 100
+        state.nightlightBrightness == 60
+    }
+
+    def "a reported white light (saturation 0) toggles back as white, not as saturated red"() {
+        given:
+        settings.descriptionTextEnable = false
+        state.deviceType = "LUH-O451S-WEU"
+        driver.applyStatus(weuStatusWithRgb([action: "off", brightness: 100, red: 255, green: 255, blue: 255,
+                                             colorMode: "white", speed: 0, colorSliderLocation: 0]))
+
+        when:
+        driver.setNightlightSwitch("on")
+
+        then:
+        def req = testParent.allRequests.find { it.method == "setLightStatus" }
+        [req.data.red, req.data.green, req.data.blue] == [255, 255, 255]
+        req.data.colorMode == "white"
+    }
+
+    def "with no history, #desc sends brightness 40 (VeSync app / pyvesync default)"() {
+        given:
+        settings.descriptionTextEnable = false
+        state.deviceType = "LUH-O451S-WEU"
+
+        when:
+        invoke.call(driver)
+
+        then:
+        def req = testParent.allRequests.find { it.method == "setLightStatus" }
+        req.data.brightness == 40
+
+        where:
+        desc                        | invoke
+        "setNightlightSwitch('on')" | { d -> d.setNightlightSwitch("on") }
+        "setColor without level"    | { d -> d.setColor([hue: 50, saturation: 100]) }
+        "setHue"                    | { d -> d.setHue(50) }
+        "setSaturation"             | { d -> d.setSaturation(50) }
+    }
+
+    def "setNightlightSwitch('#action') resends the reported colorMode '#mode'"() {
+        given:
+        settings.descriptionTextEnable = false
+        state.deviceType = "LUH-O451S-WEU"
+        driver.applyStatus(weuStatusWithRgb([action: "on", brightness: 100, red: 255, green: 255, blue: 255,
+                                             colorMode: mode, speed: 0, colorSliderLocation: 0]))
+
+        when:
+        driver.setNightlightSwitch(action)
+
+        then:
+        def req = testParent.allRequests.find { it.method == "setLightStatus" }
+        req.data.colorMode == mode
+
+        where:
+        mode      | action
+        "marquee" | "on"
+        "flow"    | "off"
+        "white"   | "on"
+    }
+
+    def "setNightlightSwitch with no reported colorMode sends 'color'"() {
+        given:
+        settings.descriptionTextEnable = false
+        state.deviceType = "LUH-O451S-WEU"
+
+        when:
+        driver.setNightlightSwitch("on")
+
+        then:
+        testParent.allRequests.find { it.method == "setLightStatus" }.data.colorMode == "color"
+    }
+
+    def "#desc picks a color, so it sends colorMode 'color' even when the light is in marquee mode, and stores 'color'"() {
+        given:
+        settings.descriptionTextEnable = false
+        state.deviceType = "LUH-O451S-WEU"
+        driver.applyStatus(weuStatusWithRgb([action: "on", brightness: 100, red: 255, green: 255, blue: 255,
+                                             colorMode: "marquee", speed: 0, colorSliderLocation: 0]))
+        assert state.nightlightColorMode == "marquee"
+
+        when:
+        invoke.call(driver)
+
+        then:
+        testParent.allRequests.find { it.method == "setLightStatus" }.data.colorMode == "color"
+        state.nightlightColorMode == "color"
+
+        where:
+        desc            | invoke
+        "setColor"      | { d -> d.setColor([hue: 20, saturation: 100, level: 70]) }
+        "setHue"        | { d -> d.setHue(20) }
+        "setSaturation" | { d -> d.setSaturation(60) }
+    }
+
+    def "setSaturation after setColor keeps the hue exactly (no rounding drift)"() {
+        given:
+        settings.descriptionTextEnable = false
+        state.deviceType = "LUH-O451S-WEU"
+        driver.setColor([hue: 33, saturation: 100, level: 100])
+        testParent.allRequests.clear()
+
+        when:
+        driver.setSaturation(50)
+
+        then: "hue event is still 33 and the RGB is hue 33 at saturation 50"
+        lastEventValue("hue") == 33
+        def req = testParent.allRequests.find { it.method == "setLightStatus" }
+        [req.data.red, req.data.green, req.data.blue] == driver.hsvToRgb(0.33d, 0.5d, 1.0d)
+    }
+
+    def "a reported white light keeps the stored hue, so a later setSaturation(100) brings the old color back"() {
+        given: "stored blue (hue 240); the device then reports white"
+        settings.descriptionTextEnable = false
+        state.deviceType = "LUH-O451S-WEU"
+        state.nightlightHue = 240
+        state.nightlightSaturation = 100
+        driver.applyStatus(weuStatusWithRgb([action: "on", brightness: 100, red: 255, green: 255, blue: 255,
+                                             colorMode: "white", speed: 0, colorSliderLocation: 0]))
+        assert state.nightlightSaturation == 0
+
+        when:
+        driver.setSaturation(100)
+
+        then: "blue, not red"
+        def req = testParent.allRequests.find { it.method == "setLightStatus" }
+        [req.data.red, req.data.green, req.data.blue] == [0, 0, 255]
+        lastEventValue("hue") == 67
+    }
+
+    def "setHue with a stored saturation of 0 uses full saturation (picking a hue picks a color)"() {
+        given:
+        settings.descriptionTextEnable = false
+        state.deviceType = "LUH-O451S-WEU"
+        state.nightlightSaturation = 0
+        state.nightlightBrightness = 100
+
+        when:
+        driver.setHue(50)
+
+        then:
+        def req = testParent.allRequests.find { it.method == "setLightStatus" }
+        [req.data.red, req.data.green, req.data.blue] == [0, 255, 255]
+        lastEventValue("saturation") == 100
+    }
+
+    def "a color at partial brightness stays exactly the same over repeated poll -> toggle cycles (no re-quantization drift)"() {
+        given: "hue 81, saturation 80, brightness 50 -- re-deriving it from the dimmed RGB drifts"
+        settings.descriptionTextEnable = false
+        state.deviceType = "LUH-O451S-WEU"
+        driver.setColor([hue: 81, saturation: 80, level: 50])
+        def first = testParent.allRequests.find { it.method == "setLightStatus" }.data
+        def firstRgb = [first.red, first.green, first.blue]
+
+        when: "each cycle: the device echoes the last write in a poll outside the ignore window, then a toggle"
+        def sent = []
+        def lastRgb = firstRgb
+        10.times {
+            state.rgbNightlightSetTime = null
+            driver.applyStatus(weuStatusWithRgb([action: "on", brightness: 50, red: lastRgb[0], green: lastRgb[1],
+                                                 blue: lastRgb[2], colorMode: "color", speed: 0,
+                                                 colorSliderLocation: first.colorSliderLocation]))
+            testParent.allRequests.clear()
+            driver.setNightlightSwitch("on")
+            def d = testParent.allRequests.find { it.method == "setLightStatus" }.data
+            lastRgb = [d.red, d.green, d.blue]
+            sent << (lastRgb + [d.colorSliderLocation])
+        }
+
+        then: "every toggle resends the original payload color"
+        sent.every { it == firstRgb + [first.colorSliderLocation] }
+        lastEventValue("hue") == 81
+        lastEventValue("saturation") == 80
+    }
+
+    def "a poll reporting brightness 0 (light off) keeps the remembered brightness"() {
+        given:
+        settings.descriptionTextEnable = false
+        state.deviceType = "LUH-O451S-WEU"
+        state.nightlightHue = 240
+        state.nightlightSaturation = 100
+        state.nightlightBrightness = 70
+        driver.applyStatus(weuStatusWithRgb([action: "off", brightness: 0, red: 0, green: 0, blue: 0,
+                                             colorMode: "color", speed: 0, colorSliderLocation: 71]))
+        assert state.nightlightBrightness == 70
+
+        when:
+        driver.setNightlightSwitch("on")
+
+        then:
+        testParent.allRequests.find { it.method == "setLightStatus" }.data.brightness == 70
+    }
+
+    def "golden payload: setColor([hue:50, saturation:80, level:70]) sends the same bytes as the pre-refactor code"() {
+        // Values computed from the pre-refactor driver's math (HSV -> RGB, V=0.7, slider projection).
+        given:
+        settings.descriptionTextEnable = false
+        state.deviceType = "LUH-O451S-WEU"
+
+        when:
+        driver.setColor([hue: 50, saturation: 80, level: 70])
+
+        then:
+        def d = testParent.allRequests.find { it.method == "setLightStatus" }.data
+        d == [action: "on", brightness: 70, red: 36, green: 179, blue: 179,
+              colorMode: "color", speed: 0, colorSliderLocation: 55]
+    }
+
+    def "a fresh-state all-zero poll emits no hue/saturation event (no invented color)"() {
+        given:
+        settings.descriptionTextEnable = false
+        state.deviceType = "LUH-O451S-WEU"
+        int before = testDevice.events.size()
+
+        when:
+        driver.applyStatus(weuStatusWithRgb([action: "off", brightness: 0, red: 0, green: 0, blue: 0,
+                                             colorMode: "color", speed: 0, colorSliderLocation: 0]))
+
+        then:
+        def newEvents = testDevice.events.drop(before)
+        !newEvents.any { it.name == "hue" }
+        !newEvents.any { it.name == "saturation" }
+        state.nightlightHue == null
+        state.nightlightSaturation == null
+    }
+
+    def "fresh-state setNightlightSwitch('on') sends the pre-v2.11 default color (red: hue 0, saturation 100), now at brightness 40"() {
+        // Pre-diff code: hue ?: 0, saturation ?: 100 -> hsvToRgb(0, 1, 1) = (255,0,0); brightness was 100.
+        // The color default is unchanged; only the brightness default moved to 40.
+        given:
+        settings.descriptionTextEnable = false
+        state.deviceType = "LUH-O451S-WEU"
+
+        when:
+        driver.setNightlightSwitch("on")
+
+        then:
+        def d = testParent.allRequests.find { it.method == "setLightStatus" }.data
+        [d.red, d.green, d.blue] == driver.applyBrightnessToRgb(255, 0, 0, 40)
+        d.colorSliderLocation == driver.colorSliderLocation(255, 0, 0)
+        d.brightness == 40
+    }
+
+    def "an off light reporting brightness 0 shows the remembered level on nightlightBrightness, not 0"() {
+        given:
+        settings.descriptionTextEnable = false
+        state.deviceType = "LUH-O451S-WEU"
+        state.nightlightBrightness = 70
+
+        when:
+        driver.applyStatus(weuStatusWithRgb([action: "off", brightness: 0, red: 0, green: 0, blue: 0,
+                                             colorMode: "color", speed: 0, colorSliderLocation: 0]))
+
+        then:
+        lastEventValue("nightlightBrightness") == 70
+        lastEventValue("nightlightSwitch") == "off"
+    }
+
+    def "an off light reporting brightness 0 with no remembered level shows 40 (the level it comes back at)"() {
+        given:
+        settings.descriptionTextEnable = false
+        state.deviceType = "LUH-O451S-WEU"
+
+        when:
+        driver.applyStatus(weuStatusWithRgb([action: "off", brightness: 0, red: 0, green: 0, blue: 0,
+                                             colorMode: "color", speed: 0, colorSliderLocation: 0]))
+
+        then:
+        lastEventValue("nightlightBrightness") == 40
+    }
+
+    def "a poll echoing the last write with one channel off by 1 keeps the stored hue/saturation (firmware rounding tolerance)"() {
+        given: "hue 81, saturation 80, brightness 50 written"
+        settings.descriptionTextEnable = false
+        state.deviceType = "LUH-O451S-WEU"
+        driver.setColor([hue: 81, saturation: 80, level: 50])
+        def d = testParent.allRequests.find { it.method == "setLightStatus" }.data
+        def storedHue = state.nightlightHue
+        def storedSat = state.nightlightSaturation
+        state.rgbNightlightSetTime = null
+
+        when: "the poll reports the payload with red one higher"
+        driver.applyStatus(weuStatusWithRgb([action: "on", brightness: 50, red: d.red + 1, green: d.green,
+                                             blue: d.blue, colorMode: "color", speed: 0,
+                                             colorSliderLocation: d.colorSliderLocation]))
+
+        then:
+        state.nightlightHue == storedHue
+        state.nightlightSaturation == storedSat
+        lastEventValue("hue") == 81
+        lastEventValue("saturation") == 80
+    }
+
+    def "setColor with a non-numeric level sends brightness 40"() {
+        given:
+        settings.descriptionTextEnable = false
+        state.deviceType = "LUH-O451S-WEU"
+
+        when:
+        driver.setColor([hue: 50, saturation: 80, level: "abc"])
+
+        then:
+        testParent.allRequests.find { it.method == "setLightStatus" }.data.brightness == 40
+    }
+
+    def "the polled hue attribute is rounded like the write path, so setSaturation keeps it"() {
+        given: "(255,0,128) has hue 91.63 on the 0-100 scale"
+        settings.descriptionTextEnable = false
+        state.deviceType = "LUH-O451S-WEU"
+        driver.applyStatus(weuStatusWithRgb([action: "on", brightness: 100, red: 255, green: 0, blue: 128,
+                                             colorMode: "color", speed: 0, colorSliderLocation: 100]))
+        assert lastEventValue("hue") == 92
+
+        when:
+        driver.setSaturation(50)
+
+        then:
+        lastEventValue("hue") == 92
+    }
+
+    def "setSaturation after a reported color keeps the reported hue exactly"() {
+        given: "the device reports the Blue anchor (0,40,255) at full saturation"
+        settings.descriptionTextEnable = false
+        state.deviceType = "LUH-O451S-WEU"
+        driver.applyStatus(weuStatusWithRgb([action: "on", brightness: 100, red: 0, green: 40, blue: 255,
+                                             colorMode: "color", speed: 0, colorSliderLocation: 71]))
+
+        when:
+        driver.setSaturation(100)
+
+        then: "same saturation -> the exact reported RGB comes back"
+        def req = testParent.allRequests.find { it.method == "setLightStatus" }
+        [req.data.red, req.data.green, req.data.blue] == [0, 40, 255]
+    }
+
+    // -------------------------------------------------------------------------
     // HSV math: pure-function tests on rgbToHsv / hsvToRgb round-trip
     // These call the static helpers directly via driver.rgbToHsv / driver.hsvToRgb.
     // -------------------------------------------------------------------------
@@ -1534,8 +1977,24 @@ class LevoitOasisMist450SSpec extends HubitatSpec {
         (b as Integer) == (b2 as Integer)
     }
 
+    @Unroll
+    def "applyBrightnessToRgb(0,0,0,#b) returns black -- guard-first short-circuit before the [40,100] floor"() {
+        // Regression guard for the pyvesync PR #502 max()==0 short-circuit. It must fire BEFORE the
+        // [40,100] brightness clamp: without the guard, (0,0,0) with an s==0 (achromatic) HSV
+        // would return round((b_floored/100)*255) gray on every channel (e.g. ~[102,102,102]
+        // at the 40 floor), never black.
+        expect: "the max==0 guard returns pure black, NOT the gray the brightness-floor substitution would yield"
+        driver.applyBrightnessToRgb(0, 0, 0, b) == [0, 0, 0]
+
+        where:
+        b << [40, 70, 100]
+    }
+
     // -------------------------------------------------------------------------
-    // colorSliderLocation: nearest-point match assertions
+    // colorSliderLocation: nearest-point-on-polyline (segment projection) assertions.
+    // Mirrors pyvesync RGBNightlightColor.rgb_to_color_slider_location (PR #502, merged).
+    // Exact anchors map to round(i*100/7); off-anchor colors INTERPOLATE between anchors
+    // rather than snapping to the nearest anchor.
     // -------------------------------------------------------------------------
 
     @Unroll
@@ -1558,15 +2017,18 @@ class LevoitOasisMist450SSpec extends HubitatSpec {
         "Pink"         | 254 | 0   | 60  || 100
     }
 
-    def "colorSliderLocation for off-anchor pure blue (0,0,255) returns location nearest to Blue anchor"() {
-        // (0,0,255) -- pure blue. Nearest anchor is Blue (0,40,255) at location=71.
-        // Distance to Blue anchor: sqrt((0-0)^2 + (0-40)^2 + (255-255)^2) = 40
-        // Distance to Purple (220,0,255): sqrt(220^2) = 220 -- much further
+    def "colorSliderLocation for off-anchor pure blue (0,0,255) projects onto the Blue->Purple segment just past the Blue anchor"() {
+        // (0,0,255) -- pure blue. The nearest point on the gradient POLYLINE is a hair past
+        // the Blue anchor (0,40,255, position 71.43) along the Blue->Purple segment (fraction
+        // ~0.032), which drops the green error just below the plain-Blue-anchor distance.
+        // Projected position = 5*(100/7) + 0.032*(100/7) ~= 71.89 -> rounds to 72.
+        // (A nearest-ANCHOR implementation would return the Blue anchor's 71; segment
+        // projection interpolates to 72.)
         when:
         int loc = driver.colorSliderLocation(0, 0, 255)
 
         then:
-        loc == 71
+        loc == 72
     }
 
     def "colorSliderLocation for off-anchor pure red (255,0,0) returns location nearest to Red anchor"() {
@@ -1587,6 +2049,26 @@ class LevoitOasisMist450SSpec extends HubitatSpec {
 
         then:
         loc >= 0 && loc <= 100
+    }
+
+    def "colorSliderLocation INTERPOLATES between two anchors (segment projection, NOT nearest-anchor snap)"() {
+        // Regression guard for the pyvesync PR #502 segment-projection reconciliation.
+        // The exact midpoint of the Orange(255,171,2)->Yellow-Green(181,255,0) segment is
+        // (218, 213, 1). It lies ON that segment (distance 0), at fraction 0.5, so the
+        // projected position is 1.5*(100/7) = 21.4286 -> rounds to 21 -- strictly between the
+        // Orange anchor (14) and the Yellow-Green anchor (29).
+        //
+        // A nearest-ANCHOR implementation would snap to an anchor endpoint: (218,213,1) is
+        // EQUIDISTANT from Orange and Yellow-Green (squared dist 3134 to each), and the old
+        // strict-less-than tie-break kept the first-encountered anchor -> 14. So this test
+        // goes RED (returns 14) if anyone reverts colorSliderLocation to nearest-anchor.
+        when:
+        int loc = driver.colorSliderLocation(218, 213, 1)
+
+        then: "interpolated to 21, strictly between the two flanking anchor positions"
+        loc == 21
+        loc > 14
+        loc < 29
     }
 
     // -------------------------------------------------------------------------
@@ -2224,5 +2706,187 @@ class LevoitOasisMist450SSpec extends HubitatSpec {
 
         and: "no setVirtualLevel mist command was sent"
         testParent.allRequests.every { it.method != "setVirtualLevel" }
+    }
+
+    // A refusal carried only in the top-level code (result null, or an inner code 0) is a failed
+    // write, and it says nothing about the firmware variant: no alternate-value retry, no mode,
+    // no cached variant. Only a device-level (inner) rejection of the mode value retries.
+    @Unroll
+    def "setMode('auto') refused for a reason other than the mode value (#label) fails with no retry, no mode and no cached variant"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        settings.descriptionTextEnable = false
+        testParent.requestResponses = [[status: 200, data: body]]
+
+        when:
+        def ok = driver.sendModeRequest("auto", "auto", false)
+
+        then:
+        ok == false
+        testParent.allRequests.findAll { it.method == "setHumidityMode" }*.data*.mode == ["auto"]
+        !eventEmitted("mode", "auto")
+        state.firmwareVariant == null
+        testLog.errors.any { it.contains("Mode write failed: auto") }
+
+        where:
+        label                 | body
+        "result null"         | [code: -11000000, msg: "refused", result: null]
+        "inner code 0"        | [code: -11000000, msg: "refused", result: [code: 0]]
+        "device off"          | [code: 0, msg: "request success", result: [code: 11005000]]
+    }
+
+    def "setMode('auto') with an inner rejection of 'auto' still retries 'humidity' and caches alt"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        testParent.requestResponses = [TestParent.innerErrorResponse()]
+
+        when:
+        driver.setMode("auto")
+
+        then:
+        testParent.allRequests.findAll { it.method == "setHumidityMode" }*.data*.mode == ["auto", "humidity"]
+        state.firmwareVariant == "alt"
+        eventEmitted("mode", "auto")
+    }
+
+    def "probeNightLight: a request refused at the top level is INCONCLUSIVE, not SUCCESS"() {
+        given:
+        testParent.requestResponses = [[status: 200, data: [code: -11000000, msg: "refused", result: [code: 0]]]]
+
+        when:
+        driver.probeNightLight()
+
+        then:
+        testLog.infos.any { it.contains("Nightlight probe INCONCLUSIVE") }
+        !testLog.infos.any { it.contains("Nightlight probe SUCCESS") }
+    }
+
+    def "probeNightLight: an HTTP #status reply carrying result code 0 is INCONCLUSIVE, not SUCCESS"() {
+        given:
+        testParent.requestResponses = [[status: status, data: [code: 0, result: [code: 0]]]]
+
+        when:
+        driver.probeNightLight()
+
+        then:
+        testLog.infos.any { it.contains("Nightlight probe INCONCLUSIVE") }
+        !testLog.infos.any { it.contains("Nightlight probe SUCCESS") }
+
+        where:
+        status << [500, 503]
+    }
+
+    // -------------------------------------------------------------------------
+    // RGB nightlight (WEU): stored color survives Save Preferences; an off-light poll keeps the
+    // stored color; the animation speed and slider position are resent on a switch-only write.
+    // -------------------------------------------------------------------------
+
+    def "Save Preferences keeps the stored nightlight color, level, mode, speed and slider"() {
+        given:
+        state.deviceType = "LUH-O451S-WEU"
+        state.nightlightHue = 291.6
+        state.nightlightSaturation = 80
+        state.nightlightBrightness = 70
+        state.nightlightColorMode = "flow"
+        state.nightlightSpeed = 3
+        state.nightlightSliderLocation = 40
+        state.firmwareVariant = "alt"
+        state.rgbNightlightSetTime = driver.now()
+
+        when:
+        driver.updated()
+
+        then: "the nightlight keys are kept"
+        state.nightlightHue == 291.6
+        state.nightlightSaturation == 80
+        state.nightlightBrightness == 70
+        state.nightlightColorMode == "flow"
+        state.nightlightSpeed == 3
+        state.nightlightSliderLocation == 40
+
+        and: "everything else is cleared, as before"
+        state.firmwareVariant == null
+        state.rgbNightlightSetTime == null
+    }
+
+    def "a toggle after Save Preferences resends the stored color, not the default"() {
+        given:
+        state.deviceType = "LUH-O451S-WEU"
+        state.nightlightHue = 240
+        state.nightlightSaturation = 100
+        state.nightlightBrightness = 70
+        state.nightlightColorMode = "color"
+        driver.updated()
+        state.deviceType = "LUH-O451S-WEU"   // re-seeded by the first poll after Save Preferences
+        testParent.allRequests.clear()
+
+        when:
+        driver.setNightlightSwitch("on")
+
+        then: "blue at 70, not the 40% red default"
+        def d = testParent.allRequests.find { it.method == "setLightStatus" }.data
+        d.brightness == 70
+        [d.red, d.green, d.blue] == driver.applyBrightnessToRgb(0, 0, 255, 70)
+    }
+
+    def "a poll of the off light (brightness 0, the color's RGB) keeps the stored full-precision color"() {
+        given: "setColor sent hue 81 / sat 80 at brightness 50; the 180 s window has passed"
+        settings.descriptionTextEnable = false
+        state.deviceType = "LUH-O451S-WEU"
+        driver.setColor([hue: 81, saturation: 80, level: 50])
+        def sent = testParent.allRequests.find { it.method == "setLightStatus" }.data
+        def hueBefore = state.nightlightHue
+        def satBefore = state.nightlightSaturation
+        state.rgbNightlightSetTime = driver.now() - 300_000L
+
+        when: "the light is switched off: brightness 0 with the RGB it last showed"
+        driver.applyStatus(weuStatusWithRgb([action: "off", brightness: 0, red: sent.red, green: sent.green,
+                                             blue: sent.blue, colorMode: "color", speed: 0,
+                                             colorSliderLocation: sent.colorSliderLocation]))
+
+        then: "hue and saturation are not re-derived from the rounded RGB"
+        state.nightlightHue == hueBefore
+        state.nightlightSaturation == satBefore
+        state.nightlightBrightness == 50
+    }
+
+    def "a switch-only write resends the reported animation speed and slider position"() {
+        given: "the app set a flow animation at speed 3, slider 40"
+        settings.descriptionTextEnable = false
+        state.deviceType = "LUH-O451S-WEU"
+        driver.applyStatus(weuStatusWithRgb([action: "on", brightness: 60, red: 255, green: 0, blue: 0,
+                                             colorMode: "flow", speed: 3, colorSliderLocation: 40]))
+        testParent.allRequests.clear()
+
+        when:
+        driver.setNightlightSwitch("off")
+
+        then:
+        def d = testParent.allRequests.find { it.method == "setLightStatus" }.data
+        d.action == "off"
+        d.colorMode == "flow"
+        d.speed == 3
+        d.colorSliderLocation == 40
+    }
+
+    def "an explicit color pick sends the slider computed from the picked color, speed 0, and stores them"() {
+        given: "a reported flow animation at speed 3, slider 40"
+        settings.descriptionTextEnable = false
+        state.deviceType = "LUH-O451S-WEU"
+        driver.applyStatus(weuStatusWithRgb([action: "on", brightness: 60, red: 255, green: 0, blue: 0,
+                                             colorMode: "flow", speed: 3, colorSliderLocation: 40]))
+        testParent.allRequests.clear()
+
+        when: "a blue (hue 66 = 237.6 degrees) is picked"
+        driver.setColor([hue: 66, saturation: 100, level: 60])
+
+        then:
+        def d = testParent.allRequests.find { it.method == "setLightStatus" }.data
+        d.colorMode == "color"
+        d.speed == 0
+        d.colorSliderLocation == driver.colorSliderLocation(*driver.hsvToRgb(237.6d / 360.0d, 1.0d, 1.0d))
+        d.colorSliderLocation != 40
+        state.nightlightSpeed == 0
+        state.nightlightSliderLocation == d.colorSliderLocation
     }
 }

@@ -52,6 +52,7 @@ Exemptions:
 
 import re
 from lint_rules._helpers import make_finding
+from lint_rules.groovy_lite import find_matching_brace, line_of
 
 DRIVER_DIR_FRAGMENT = "Drivers/Levoit/"
 
@@ -94,23 +95,6 @@ THRESHOLD_OFF_RE = re.compile(
     r'\s*\)\s*\{\s*'
     + OFF_FORM
 )
-
-
-def _find_method_body_end(source: str, brace_start: int) -> int:
-    depth = 0
-    for i in range(brace_start, len(source)):
-        c = source[i]
-        if c == '{':
-            depth += 1
-        elif c == '}':
-            depth -= 1
-            if depth == 0:
-                return i + 1
-    return -1
-
-
-def _line_of(source: str, pos: int) -> int:
-    return source[:pos].count('\n') + 1
 
 
 def _strip_line_comments(text: str) -> str:
@@ -173,7 +157,8 @@ def check_rule40_level_off_ambiguity(
         brace_start = raw_text.find('{', m.end() - 1)
         if brace_start == -1:
             continue
-        body_end = _find_method_body_end(raw_text, brace_start)
+        close_pos = find_matching_brace(raw_text, brace_start)
+        body_end = close_pos + 1 if close_pos != -1 else -1
         if body_end == -1:
             continue
 
@@ -203,7 +188,7 @@ def check_rule40_level_off_ambiguity(
             compared_var = off_m.group(1)
             if compared_var in unsafe_locals:
                 abs_pos = brace_start + off_m.start()
-                lineno = _line_of(raw_text, abs_pos)
+                lineno = line_of(raw_text, abs_pos)
                 findings.append(make_finding(
                     severity='FAIL',
                     rule_id='RULE40_level_off_ambiguity',

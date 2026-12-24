@@ -111,14 +111,23 @@ void ensureSwitchOn() {
 // This is the determinism layer; it is only sound BECAUSE the driver declares
 // singleThreaded:true (BP30 Layer 1) — that serializes command + async-callback
 // execution so these state reads/writes are race-free.
-boolean beginPowerOnWindow() {
-    Long nowMs = now()
+// Single source of truth for "a power-on is still in flight": the pending flag is set AND its
+// window opened less than POWER_ON_WINDOW_MS ago. The elapsed bound means a lost
+// clearPowerOnWindow timer or a hub reboot mid-window (Core declares no Initialize capability
+// to clear persisted state) cannot leave the window wedged open. Both beginPowerOnWindow()
+// (the storm guard) and toggle() (the direction gate) consult THIS so the two can never
+// disagree on what "in flight" means — a divergence would reintroduce the wrong-direction toggle.
+boolean powerOnWindowActive() {
     Long openedAt = (state.powerOnWindowAt ?: 0L) as Long
-    if (state.powerOnPending && (nowMs - openedAt) < POWER_ON_WINDOW_MS) {
+    return state.powerOnPending && (now() - openedAt) < POWER_ON_WINDOW_MS
+}
+
+boolean beginPowerOnWindow() {
+    if (powerOnWindowActive()) {
         return false
     }
     state.powerOnPending = true
-    state.powerOnWindowAt = nowMs
+    state.powerOnWindowAt = now()
     // B3: cancel any prior safety timer before arming a fresh one so timers cannot stack
     // (e.g. when the elapsed-time check reopens a window whose runInMillis is still pending).
     unschedule("clearPowerOnWindow")
@@ -164,8 +173,45 @@ boolean isDuplicateWrite(String slot, value) {
     if (state[valField] == (value as String) && (nowMs - lastAt) < DUP_WRITE_WINDOW_MS) {
         return true
     }
+    recordDuplicateWrite(slot, value)
+    return false
+}
+
+// BP30 Layer 3: record `value` as the slot's most recent write, starting a new dedup window. For a
+// setter whose own slot a nested write cleared before its write was sent (Core setSpeed from sleep:
+// its setMode("manual") aligns the "speed" slot to the old speed); it re-records the slot after its
+// write succeeds, so an identical repeat within the window is still dropped.
+void recordDuplicateWrite(String slot, value) {
+    String valField = "dupWriteVal_${slot}"
+    String atField  = "dupWriteAt_${slot}"
     state[valField] = (value as String)
-    state[atField] = nowMs
+    state[atField] = now()
+}
+
+// BP30 Layer 3 (A1) storm-dedup GATE — the shared predicate the set* command methods use so the
+// identical guard is written once, not copy-pasted ~19 times. Returns true (and logs the standard
+// skip line) when THIS write is a burst-duplicate to suppress; false (and records the write via
+// isDuplicateWrite) otherwise. The turningOn/powerOnPending guard keeps an in-flight power-on's
+// establishment write from being suppressed. Callers keep their own `return` after a true result,
+// and the value differs by setter:
+//   - return TRUE on a skipped repeat (an identical write was sent within the window, and has
+//     succeeded or is still in flight; a failed one clears the slot, so it is never a duplicate):
+//     Core setSpeed / setMode (LevoitCorePurifier), Vital setSpeed / setMode (LevoitVitalPurifier),
+//     V2-Air setMode / setFanSpeed (LevoitV2Air), Superior 6000S setMode, Tower / Pedestal Fan
+//     setMode, and FanLib sendLevel. A caller gates a follow-on write or emit on these (Core
+//     setLevel's level, Vital / V2-Air setSpeed's sleep speed, Superior setMistLevel's sleep exit,
+//     V2-Air setMode("manual") on setFanSpeed), so a skipped repeat must not read as a refusal.
+//   - return FALSE on a skipped repeat (nothing consumes the value as success): the humidifier
+//     setMode on Classic 200S / 300S, Dual 200S, LV600S, LV600S Hub Connect, OasisMist 1000S /
+//     450S and Sprout Humidifier, and the Core 200S Light setNightLight (which calls
+//     isDuplicateWrite directly).
+// A refused write returns false in every setter. methodName + slot only shape the debug line,
+// matching each prior inline message byte-for-byte.
+boolean stormDuplicate(String slot, value, String methodName) {
+    if (!state.turningOn && !state.powerOnPending && isDuplicateWrite(slot, value)) {
+        logDebug "${methodName}: identical ${slot} write within dedup window (storm duplicate); skipping"
+        return true
+    }
     return false
 }
 
@@ -183,6 +229,16 @@ void clearDuplicateWrite(String slot) {
     String atField  = "dupWriteAt_${slot}"
     state.remove(valField)
     state.remove(atField)
+}
+
+// BP30 Layer 3: after a successful write that changes what another slot's last write set (a
+// mode change changes the speed the device runs at), clear that slot unless it already holds the
+// value now in effect. An identical write is then sent again rather than dropped as a duplicate
+// of one the device no longer reflects, while a slot that still matches keeps coalescing.
+void clearDuplicateWriteUnless(String slot, value) {
+    String valField = "dupWriteVal_${slot}"
+    if (value != null && state[valField] == (value as String)) return
+    clearDuplicateWrite(slot)
 }
 
 // BP18 null-guard helper: log a WARN and signal the caller to skip further
@@ -384,27 +440,48 @@ def clampOffLevel(v, boolean powerOn) {
     return (!powerOn && v instanceof Number && v > 0) ? 0 : v
 }
 
-// Single source of truth for emitting the `temperature` attribute from a VeSync
-// "F × 10" reading (e.g. 683 -> 68.3°F). Converts to the hub's configured scale
-// (°F by default; °C on °C hubs / EU-AUS SKUs) and sendEvent's the rounded value
-// with the matching unit. Every TemperatureMeasurement driver routes through here
-// so temperature semantics are identical fork-wide (RULE56 flags any inline
-// temperature emit that bypasses this helper — the hardcoded-°F C5 bug class).
+// Single source of truth for the VeSync "F × 10" -> hub-scale conversion (e.g. 683 ->
+// 68.3°F, or 22.4°C on a °C hub). Returns the rounded display value AND the matching
+// unit for the hub's configured scale (°F by default; °C on °C hubs / EU-AUS SKUs).
+// BOTH emitTemperature() (the attribute emit) and tempTileString() (the info-tile
+// display string) call this, so a driver's info-tile temperature ALWAYS equals its
+// `temperature` attribute value exactly — the two can never disagree. A tile that
+// hardcodes °F while the attribute is hub-scaled is the C5 bug class; funnelling the
+// conversion + the degree-unit literals through this one helper is what closes it.
+private Map hubScaleTemp(rawTempTimesTen) {
+    double tempF = (rawTempTimesTen as Integer) / 10.0
+    if (location?.temperatureScale == "C") {
+        double tempC = (tempF - 32) * 5.0 / 9.0
+        return [value: Math.round(tempC * 10) / 10.0, unit: "°C"]
+    }
+    return [value: Math.round(tempF * 10) / 10.0, unit: "°F"]
+}
+
+// Emit the `temperature` attribute from a VeSync "F × 10" reading. Converts to the
+// hub's configured scale via hubScaleTemp() and sendEvent's the rounded value with the
+// matching unit. Every TemperatureMeasurement driver routes through here so temperature
+// semantics are identical fork-wide (RULE56 flags any inline temperature emit OR any
+// hardcoded °F/°C display string that bypasses this helper — the hardcoded-°F C5 class).
 //
 // The caller supplies the raw F×10 value and OWNS the presence/zero guard: a null
 // or 0 raw reading is an uninitialized/absent sensor and must not be emitted, so
 // each caller wraps this in its existing `r.temperature != null` / `raw != 0` /
-// `raw > 0` guard. Centralizing the emit here collapses the four hand-inlined
-// temperature blocks (and their four ° unit literals) to a single site, which is
-// the whole point of RULE56 — one sanctioned degree-sign emit, not four.
+// `raw > 0` guard.
 void emitTemperature(rawTempTimesTen) {
-    double tempF = (rawTempTimesTen as Integer) / 10.0
-    if (location?.temperatureScale == "C") {
-        double tempC = (tempF - 32) * 5.0 / 9.0
-        device.sendEvent(name:"temperature", value: Math.round(tempC * 10) / 10.0, unit:"°C")
-    } else {
-        device.sendEvent(name:"temperature", value: Math.round(tempF * 10) / 10.0, unit:"°F")
-    }
+    Map t = hubScaleTemp(rawTempTimesTen)
+    device.sendEvent(name:"temperature", value: t.value, unit: t.unit)
+}
+
+// Info-tile temperature DISPLAY STRING (value + unit, e.g. "72.5°F" / "22.5°C") in the
+// hub's configured scale. Uses the SAME hubScaleTemp() conversion + rounding as
+// emitTemperature(), so the tile string equals the `temperature` attribute value
+// exactly. Callers own the presence/zero guard just as they do for emitTemperature().
+// This is the sanctioned home for a temperature display string that carries a degree
+// unit — a driver building "Temp: ${x}°F" inline (hardcoded °F on a °C hub) is the C5
+// bug and fails RULE56; routing the tile through here keeps the unit hub-scaled.
+String tempTileString(rawTempTimesTen) {
+    Map t = hubScaleTemp(rawTempTimesTen)
+    return "${t.value}${t.unit}"
 }
 
 // Total, never-throwing boolean coercion for VeSync flag fields (enabled, water_lacks,
@@ -453,6 +530,17 @@ boolean asBool(raw) {
 String canonOnOff(v) {
     if (v == null) return "off"
     return ((v.toString().trim().toLowerCase()) in ["on","true","1","yes"]) ? "on" : "off"
+}
+
+// state.clear() for Save Preferences (updated()), keeping the listed keys. A kept key is
+// restored only when it held a non-null value, so an absent key stays absent. Used for state
+// that must outlive a settings save: the id a running device timer is cancelled by, the
+// nightlight level a plain "on" returns to, the 450S nightlight color.
+void clearStatePreserving(List keys) {
+    Map kept = [:]
+    (keys ?: []).each { k -> if (state[k as String] != null) kept[k as String] = state[k as String] }
+    state.clear()
+    kept.each { k, v -> state[k] = v }
 }
 
 // BP12: seed pref defaults at first poll method invocation.
@@ -522,36 +610,84 @@ private hubBypass(method, Map data=[:], tag=null, cb=null) {
         // 502/504 with a raw HTML body) resp.data is a non-null String. The ?. operator
         // guards null but NOT wrong-type, so a bare resp?.data?.result?.code would do a
         // property access on a String and throw MissingPropertyException inside this
-        // async callback. inner is null on a non-Map body (no inner code to report).
-        def inner = (resp?.data instanceof Map) ? resp.data.result?.code : null
+        // async callback. The same holds one level down: a JSON body whose result is a String.
+        // inner is null on a non-Map body or result (no inner code to report).
+        def inner = (resp?.data instanceof Map && resp.data.result instanceof Map) ? resp.data.result.code : null
         if (tag) logDebug "${tag} -> HTTP ${resp?.status}, inner ${inner}"
         if (cb) cb(resp)
     }
     return rspObj
 }
 
+// The single classifier of a bypassV2 reply; it never logs. Every success or refusal decision
+// about a reply goes through here (httpOk below, and the few callers that must react to HOW a
+// reply failed, e.g. a firmware-variant retry or a wrong-family probe), so no driver hand-rolls
+// its own predicate. kind is one of:
+//   "none"  - no reply object at all
+//   "http"  - HTTP status other than 200/201/204
+//   "body"  - a 2xx reply whose body is not a JSON object (CDN/gateway HTML page), or whose
+//             result is present but not a JSON object (e.g. a String), with no outer refusal.
+//             No known success reply carries a non-object result (checked 2026-12-14 against
+//             tests/fixtures, tests/pyvesync-fixtures and the virtual parent's canned replies).
+//   "outer" - refused at the request level: the top-level bypassV2 code is present and non-zero
+//             (it can arrive as {code:<non-zero>, result:null}, where a null inner code alone
+//             would read as success)
+//   "inner" - accepted at the request level, refused by the device: a non-zero inner code
+//   "ok"    - outer code absent or 0 AND inner code absent or 0
+// status / outer / inner carry the raw values for diagnostics (null when absent). Each level
+// is instanceof-Map-guarded: on a non-JSON body resp.data (or result) is a String, and a bare
+// property read on it would throw MissingPropertyException.
+private Map bypassVerdict(resp) {
+    if (!resp) return [kind: "none", status: null, outer: null, inner: null]
+    Integer st = resp.status as Integer
+    def body = resp.data
+    def outer = (body instanceof Map) ? body.code : null
+    def inner = (body instanceof Map && body.result instanceof Map) ? body.result.code : null
+    String kind
+    if (!(st in [200,201,204]))                      kind = "http"
+    else if (!(body instanceof Map))                 kind = "body"
+    else if (outer != null && outer.toString() != "0") kind = "outer"
+    else if (body.result != null && !(body.result instanceof Map)) kind = "body"
+    else if (inner == null || inner == 0)            kind = "ok"
+    else                                             kind = "inner"
+    return [kind: kind, status: st, outer: outer, inner: inner]
+}
+
 private boolean httpOk(resp) {
-    if (!resp) return false
-    def st = resp.status as Integer
-    if (st in [200,201,204]) {
-        // Type-guard before the .result read: on a non-JSON body (a CDN/gateway HTTP 200
-        // with an HTML interstitial, or a proxy error page) resp.data is a non-null String.
-        // A bare resp?.data?.result?.code would then do a property access on a String and
-        // throw MissingPropertyException, aborting the caller's command with a raw sandbox
-        // stack trace. A non-Map body is not a valid success -> return false (mirrors the
-        // hubBypass / isDeviceOffResp instanceof-Map guards elsewhere in this lib).
-        if (!(resp.data instanceof Map)) {
-            logDebug "HTTP ${st} with non-Map body (${resp.data instanceof String ? 'String' : 'non-Map'}); treating as failure"
+    Map v = bypassVerdict(resp)
+    if (v.kind == "none") return false
+    if (v.kind == "ok") return true
+    def st = v.status
+    if (v.kind == "body") {
+        // A non-JSON body (a CDN/gateway HTTP 200 with an HTML interstitial, or a proxy error
+        // page), or a JSON body whose result is not an object, is not a valid success.
+        String where = (resp.data instanceof Map) ? "result" : "body"
+        def bad = (resp.data instanceof Map) ? resp.data.result : resp.data
+        logDebug "HTTP ${st} with non-Map ${where} (${bad instanceof String ? 'String' : 'non-Map'}); treating as failure"
+        return false
+    }
+    if (v.kind == "outer") {
+        // The outer bypassV2 code is the request-level verdict: when non-zero, VeSync refused the
+        // request whatever the inner code says. Auth failures are re-authenticated by the parent
+        // before this callback runs, so this only sees one that survived re-auth or the cooldown.
+        // Reported here like the non-2xx branch below (outage-aware DEBUG, else ERROR + record):
+        // status reads call httpOk with no else branch, so a silent false would hide the refusal.
+        // The message carries the numeric code only (a non-numeric value is not echoed).
+        String oc = (v.outer.toString() ==~ /-?\d+/) ? v.outer.toString() : "non-numeric"
+        if (networkOutageKnown()) {
+            logDebug "HTTP ${st}, outer code ${oc} suppressed during known network outage (BP22)"
             return false
         }
-        def inner = resp.data.result?.code
-        if (inner == null || inner == 0) return true
+        logError "HTTP ${st}, outer code ${oc}"; recordError("HTTP ${st}, outer code ${oc}", [method:"httpOk"])
+        return false
+    }
+    if (v.kind == "inner") {
         // BP29: device-off (inner 11005000) is an EXPECTED rejection, not a fault. httpOk()
         // simply returns false; the caller's failure branch decides how to report it.
         // Branches routed through reportWriteFailure() emit one WARN (no ERROR/record) for
         // device-off — the classification is stateless (re-inspects the same resp), so it
         // cannot leak into a later unrelated error. (DEBUG note kept for trace fidelity.)
-        logDebug "HTTP 200, innerCode ${inner}"
+        logDebug "HTTP 200, innerCode ${v.inner}"
         return false
     }
     // BP22 child-side dedup: during a known network outage, parent.sendBypassRequest never

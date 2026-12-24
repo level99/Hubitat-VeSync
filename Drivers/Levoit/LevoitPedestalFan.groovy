@@ -145,7 +145,7 @@ metadata {
         namespace: "NiklasGustafsson",
         author: "Dan Cox (community fork)",
         description: "Levoit Pedestal Fan (LPF-R432S-AEU/AUS/AUK) — power, fan speed 1-12, modes (normal/turbo/eco/sleep), 2-axis oscillation with range control, mute, display, child lock, smart cleaning reminder, ambient temperature",
-        version: "2.10",
+        version: "2.11",
         documentationLink: "https://github.com/level99/Hubitat-VeSync")
     {
         capability "Switch"
@@ -317,10 +317,9 @@ def setMode(mode){
     // out-of-window re-request always fires, so a drifted cloud state stays correctable from
     // Hubitat (see isDuplicateWrite). The turningOn/powerOnPending guard keeps an in-flight
     // power-on's establishment write from being suppressed. Layers 1+2 are the primary storm fix.
-    if (!state.turningOn && !state.powerOnPending && isDuplicateWrite("mode", m)) {
-        logDebug "setMode: identical mode write within dedup window (storm duplicate); skipping"
-        return false
-    }
+    // Returns true: an identical mode write was sent within the window (succeeded, or is still in
+    // flight; a failed one clears the slot).
+    if (stormDuplicate("mode", m, "setMode")) return true
     // Map user-facing "sleep" to API "advancedSleep" (pyvesync device_map.py + HA finding #d)
     String apiMode = (m == "sleep") ? "advancedSleep" : m
     def resp = hubBypass("setFanMode", [workMode: apiMode], "setFanMode(${apiMode})")
@@ -328,9 +327,14 @@ def setMode(mode){
         state.mode = m   // store user-facing label, not API literal
         device.sendEvent(name:"mode", value: m)
         logInfo "Mode: ${m}"
+        // BP30: a mode change changes the speed the fan runs at, so a level write recorded before
+        // it must not dedup the next identical one (FanLib fanLevelSlotAfterMode).
+        clearDuplicateWriteUnless("fanLevel", fanLevelSlotAfterMode(m))
+        return true
     } else {
         clearDuplicateWrite("mode")   // B1: failed write must not suppress an immediate retry
         reportWriteError("Mode write failed: ${m}", [method:"setFanMode"])
+        return false
     }
 }
 
@@ -697,8 +701,7 @@ def applyStatus(status){
     parts << "V-Osc: ${vOscOn ? 'on' : 'off'}"
     parts << "Mute: ${muteState == 1 ? 'on' : 'off'}"
     if (r.temperature != null && (r.temperature as Integer) > 0) {
-        Float tf = (r.temperature as Integer) / 10.0f
-        parts << "Temp: ${tf}°F"
+        parts << "Temp: ${tempTileString(r.temperature as Integer)}"
     }
     if (r.timerRemain != null && (r.timerRemain as Integer) > 0) {
         parts << "Timer: ${r.timerRemain as Integer}s"

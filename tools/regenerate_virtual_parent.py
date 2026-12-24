@@ -111,11 +111,12 @@ def merge_extensions(
     visual ordering hint in the generated output (pyvesync first, extensions
     after).
 
-    Extension entries in virtual_parent_extensions.json use a single `dataKeys`
-    list (no extension method currently has caller-varying key-sets). We
-    normalize that to the internal one-variant `dataKeyVariants` shape so the
-    renderer sees a uniform structure. If an extension ever needs multiple
-    variants, it may supply `dataKeyVariants` (list of key lists) directly.
+    Extension entries in virtual_parent_extensions.json usually give a single
+    `dataKeys` list, which we normalize to the internal one-variant
+    `dataKeyVariants` shape so the renderer sees a uniform structure. An
+    extension whose key-set varies by caller supplies `dataKeyVariants` (a list
+    of key lists) directly, e.g. LEH-S601S setDryingMode: [autoDryingSwitch],
+    [dryingLevel] and [dryingLevel, exitDryState].
     """
     def to_variants(ext: dict) -> list[list[str]]:
         if "dataKeyVariants" in ext:
@@ -158,8 +159,9 @@ def render_groovy_block(fixture_to_methods: dict[str, list[dict]]) -> str:
 
     A method with a single legitimate key-set emits the established
     `dataKeys: [...] as Set` shape (the validator does an exact-match against
-    it). A method whose key-set legitimately varies by caller (currently only
-    setOscillationStatus on LPF-R423S) emits a `dataKeyVariants` list of Sets;
+    it). A method whose key-set legitimately varies by caller (currently
+    setOscillationStatus on LPF-R423S, from pyvesync, and setDryingMode on
+    LEH-S601S, from the extensions JSON) emits a `dataKeyVariants` list of Sets;
     the validator passes if the caller's keys match ANY listed variant.
     """
     def keys_set_literal(keys: list[str]) -> str:
@@ -237,8 +239,10 @@ def patch_driver(driver_source: str, generated_block: str) -> str:
     return pattern.sub(replacement, driver_source, count=1)
 
 
-def main() -> int:
-    check_only = "--check" in sys.argv
+def main(argv=None) -> int:
+    # argv defaults to this process's own arguments; a caller that imports this
+    # module (refresh.py) passes its own list so its arguments are not misread.
+    check_only = "--check" in (sys.argv[1:] if argv is None else argv)
 
     if not PYVESYNC_FIXTURES_DIR.is_dir():
         raise SystemExit(f"fixtures dir not found: {PYVESYNC_FIXTURES_DIR}")
@@ -296,7 +300,9 @@ def main() -> int:
         print(generated_block)
         return 1  # non-zero so CI/precommit can detect uncommitted regen
 
-    DRIVER_FILE.write_text(new_source, encoding="utf-8")
+    # newline="\n": the repo stores LF (.gitattributes); the platform default
+    # would rewrite every line as CRLF on Windows.
+    DRIVER_FILE.write_text(new_source, encoding="utf-8", newline="\n")
     print(f"{DRIVER_FILE.name}: regenerated FIXTURE_OPS — "
           f"{len(fixture_to_methods)} fixtures, "
           f"{sum(len(m) for m in fixture_to_methods.values())} ops total")

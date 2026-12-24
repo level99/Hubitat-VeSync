@@ -1491,6 +1491,63 @@ class VeSyncIntegrationSpec extends HubitatSpec {
         !state.deviceList.containsKey("vsaqGhost-nl")
     }
 
+    def "getDevices() poll-list (state.deviceList) membership is derived from DTYPE_REGISTRY (registry SSOT)"() {
+        // Finding 3 regression guard: the poll-tracking map (newList -> state.deviceList) is built
+        // by testing `DTYPE_REGISTRY.containsKey(dtype)`, NOT a parallel hardcoded dtype allowlist.
+        // Any dtype that is a DTYPE_REGISTRY key must land in state.deviceList (so it is polled);
+        // the 200S night-light COMPOSITE (base + "-nl") and the GENERIC-but-climate fallback remain
+        // explicit exceptions that must still populate.
+        //
+        // Non-vacuity (orchestrator both-ways): if the fold breaks so a registry dtype is dropped
+        // from the poll-list (e.g. reverting to a hardcoded allowlist that omits one), the
+        // corresponding "reg-*" cid below is absent from state.deviceList -> this goes RED.
+        given: "VeSync returns two registry-dtype devices, a 200S composite, and a GENERIC-climate device"
+        settings.descriptionTextEnable = true
+        settings.debugOutput = false
+        settings.refreshInterval = 30
+        state.token     = "tok-f3"
+        state.accountID = "acc-f3"
+        state.prefsSeeded = true
+
+        driver.metaClass.httpPost = { Map params, Closure callback ->
+            def r = new Expando()
+            r.status = 200
+            r.data = [
+                code: 0,
+                result: [
+                    code: 0,
+                    list: [
+                        [deviceType: "LEH-S601S-WUS", deviceName: "Sup 6000S", cid: "reg-v601s",
+                         configModule: "cfg-v601s", uuid: "uuid-v601s", macID: "AA:00:00:00:00:01"],
+                        [deviceType: "LAP-V201S-WUS", deviceName: "Vital 200S", cid: "reg-v200s",
+                         configModule: "cfg-v200s", uuid: "uuid-v200s", macID: "AA:00:00:00:00:02"],
+                        [deviceType: "LAP-C201S-WUSR", deviceName: "Core 200S", cid: "core-200s",
+                         configModule: "cfg-200s", uuid: "uuid-200s", macID: "AA:00:00:00:00:03"],
+                        [deviceType: "LAP-BAY-MAX01S", deviceName: "Mystery Levoit", cid: "generic-climate",
+                         configModule: "cfg-generic", uuid: "uuid-generic", macID: "AA:00:00:00:00:04"]
+                    ],
+                    total: 4
+                ],
+                traceId: "test-trace"
+            ]
+            callback(r)
+        }
+
+        when:
+        driver.getDevices()
+
+        then: "both registry-dtype devices are tracked for polling"
+        state.deviceList.containsKey("reg-v601s")   // V601S is a DTYPE_REGISTRY key
+        state.deviceList.containsKey("reg-v200s")   // V200S is a DTYPE_REGISTRY key
+
+        and: "the 200S night-light composite populates both its base and its -nl companion"
+        state.deviceList.containsKey("core-200s")
+        state.deviceList.containsKey("core-200s-nl")
+
+        and: "the GENERIC-but-climate device still populates"
+        state.deviceList.containsKey("generic-climate")
+    }
+
     // -------------------------------------------------------------------------
     // F: deviceType() — v2.1 new model codes
     //
@@ -3436,6 +3493,160 @@ class VeSyncIntegrationSpec extends HubitatSpec {
 
         and: "a single WARN explains why removal was skipped"
         testLog.warns.any { it.contains("empty/degenerate device list") }
+    }
+
+    // The same guard keeps the poll list: storing the empty list made updateDevices() poll no
+    // child at all until a good discovery response arrived.
+    def "getDevices() with an empty device list keeps the previous state.deviceList (polling continues)"() {
+        given: "two children exist and are on the poll list; the cloud then returns an empty list"
+        settings.descriptionTextEnable = true
+        settings.debugOutput = false
+        settings.refreshInterval = 30
+        state.token     = "tok-h2b"
+        state.accountID = "acc-h2b"
+        state.prefsSeeded = true
+        Map previous = ["cid-h2-a": "cm-a", "cid-h2-b": "cm-b"]
+        state.deviceList = previous.clone()
+
+        def child1 = new TestDevice(); child1.deviceNetworkId = "cid-h2-a"
+        def child2 = new TestDevice(); child2.deviceNetworkId = "cid-h2-b"
+        childDevices["cid-h2-a"] = child1
+        childDevices["cid-h2-b"] = child2
+        driver.metaClass.getChildDevice  = { String dni -> childDevices[dni] }
+        driver.metaClass.getChildDevices = { -> childDevices.values() as List }
+        driver.metaClass.deleteChildDevice = { String dni -> }
+        driver.metaClass.httpPost = { Map params, Closure callback ->
+            callback(getDevicesWithDevices([]))
+        }
+
+        when:
+        driver.getDevices()
+
+        then:
+        state.deviceList == previous
+    }
+
+    def "getDevices() with an empty device list and no children stores the empty list"() {
+        given:
+        settings.descriptionTextEnable = true
+        settings.debugOutput = false
+        settings.refreshInterval = 30
+        state.token     = "tok-h2c"
+        state.accountID = "acc-h2c"
+        state.prefsSeeded = true
+        state.deviceList = ["stale-cid": "cm"]
+        driver.metaClass.getChildDevice  = { String dni -> null }
+        driver.metaClass.getChildDevices = { -> [] }
+        driver.metaClass.httpPost = { Map params, Closure callback ->
+            callback(getDevicesWithDevices([]))
+        }
+
+        when:
+        driver.getDevices()
+
+        then:
+        state.deviceList == [:]
+    }
+
+    // -------------------------------------------------------------------------
+    // Malformed getDevices response: the early-return branches keep the cloud's own
+    // code / msg / traceId beside our classification (pyvesync 3.5.1 keeps them too),
+    // in the error log AND the captureDiagnostics error ring, and still delete no child.
+    // -------------------------------------------------------------------------
+
+    def "getDevices() with #label logs and records the cloud code/msg/traceId and deletes no child"() {
+        given: "a child exists and the cloud returns a malformed discovery response"
+        settings.descriptionTextEnable = true
+        settings.debugOutput = false
+        settings.refreshInterval = 30
+        state.token     = "tok-shape"
+        state.accountID = "acc-shape"
+        state.prefsSeeded = true
+
+        def child = new TestDevice(); child.deviceNetworkId = "cid-shape"
+        childDevices["cid-shape"] = child
+
+        List<String> deletedDnis = []
+        driver.metaClass.getChildDevice  = { String dni -> childDevices[dni] }
+        driver.metaClass.getChildDevices = { -> childDevices.values() as List }
+        driver.metaClass.deleteChildDevice = { String dni -> deletedDnis << dni }
+
+        def resp = new Expando()
+        resp.status = 200
+        resp.data = [code: -11300030, msg: "device list unavailable", result: result, traceId: "trace-shape-1"]
+        driver.metaClass.httpPost = { Map params, Closure callback -> callback(resp) }
+
+        when:
+        def ok = driver.getDevices()
+
+        then: "the error log carries our classification AND the cloud's code, msg and traceId verbatim"
+        noExceptionThrown()
+        testLog.errors.any {
+            it.contains(classification) && it.contains("code=-11300030") &&
+                it.contains("msg='device list unavailable'") && it.contains("traceId=trace-shape-1")
+        }
+
+        and: "the same detail reaches the diagnostics error ring"
+        def recorded = ((state.errorHistory ?: [:]) as Map).values().flatten()
+        recorded.any {
+            it.msg.contains(classification) && it.msg.contains("code=-11300030") &&
+                it.msg.contains("msg='device list unavailable'") && it.ctx?.method == "getDevices"
+        }
+
+        and: "no child was deleted and discovery reports failure"
+        deletedDnis.isEmpty()
+        !ok
+
+        where:
+        label                 | result                 | classification
+        "result: null"        | null                   | "No result in response data"
+        "result.list == null" | [code: 0, total: 0]    | "No list in response result"
+        "result a String"     | "unavailable"          | "No result in response data"
+        "result a List"       | [[cid: "cid-other"]]   | "No result in response data"
+        "result.list a String" | [list: "none"]        | "No list in response result"
+    }
+
+    def "getDevices() with #label logs 'No data in response' without throwing and deletes no child"() {
+        given: "a child exists and the discovery response carries no usable JSON body"
+        settings.descriptionTextEnable = true
+        settings.debugOutput = false
+        settings.refreshInterval = 30
+        state.token     = "tok-nodata"
+        state.accountID = "acc-nodata"
+        state.prefsSeeded = true
+
+        def child = new TestDevice(); child.deviceNetworkId = "cid-nodata"
+        childDevices["cid-nodata"] = child
+
+        List<String> deletedDnis = []
+        driver.metaClass.getChildDevice  = { String dni -> childDevices[dni] }
+        driver.metaClass.getChildDevices = { -> childDevices.values() as List }
+        driver.metaClass.deleteChildDevice = { String dni -> deletedDnis << dni }
+
+        def resp = new Expando()
+        resp.status = 200
+        resp.data = body
+        driver.metaClass.httpPost = { Map params, Closure callback -> callback(resp) }
+
+        when:
+        def ok = driver.getDevices()
+
+        then:
+        noExceptionThrown()
+        testLog.errors.any {
+            it.contains("getDevices: No data in response") && it.contains("no code/msg in response")
+        }
+        ((state.errorHistory ?: [:]) as Map).values().flatten().any {
+            it.msg.contains("No data in response") && it.ctx?.method == "getDevices"
+        }
+        deletedDnis.isEmpty()
+        !ok
+
+        where:
+        label                  | body
+        "data null"            | null
+        "data empty map"       | [:]
+        "data a non-Map body"  | "<html>Service Unavailable</html>"
     }
 
     // -------------------------------------------------------------------------

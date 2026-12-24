@@ -101,6 +101,59 @@ requests:
       method: setDryingMode
       source: APP
 
+  # Not in pyvesync's LEH-S601S test YAML, so PyvesyncCoverageSpec skips them as driver-only
+  # operations. "humidity" itself is a pyvesync mode for this model (device_map.py lists
+  # autoPro/sleep/humidity/manual); the drying-cycle payloads are in neither. Live-verified on an
+  # LEH-S601S-WUS on 2026-12-13: every request below replied code 0.
+  set_humidity_mode:
+    payload:
+      data:
+        workMode: humidity
+      method: setHumidityMode
+      source: APP
+
+  # Drying cycle start: dryingLevel 1 runs ~7200 s, 2 ~1800 s (3 is accepted but runs as 2).
+  start_drying_2_hours:
+    payload:
+      data:
+        dryingLevel: 1
+      method: setDryingMode
+      source: APP
+
+  start_drying_30_minutes:
+    payload:
+      data:
+        dryingLevel: 2
+      method: setDryingMode
+      source: APP
+
+  # Drying cycle stop: dryingState becomes 2 (paused, remain frozen) and the unit ends off.
+  stop_drying:
+    payload:
+      data:
+        dryingLevel: 0
+        exitDryState: 1
+      method: setDryingMode
+      source: APP
+
+  # Dry Mode: Water Shortage (dry the wick when the tank runs out). Not in pyvesync; follows the
+  # VeSync app's request shape (a BOOLEAN body, unlike the 0/1 of the other switches).
+  # Live-verified 2026-12-20 on an LEH-S601S-WUS (unit off, tank empty): on and off both returned
+  # code 0, and the next status read back waterShortageDryingSwitch 1, then 0.
+  turn_on_water_shortage_drying:
+    payload:
+      data:
+        waterShortageDryingSwitch: true
+      method: setWaterShortageDrying
+      source: APP
+
+  turn_off_water_shortage_drying:
+    payload:
+      data:
+        waterShortageDryingSwitch: false
+      method: setWaterShortageDrying
+      source: APP
+
   update:
     payload:
       data: {}
@@ -261,8 +314,10 @@ responses:
       remainTime: 0
       totalTime: 3600
 
+  # Live-verified shape (2026-12-13): while drying the unit reports powerSwitch 1, dryingState 1,
+  # a counting-down dryingRemain, and its workMode unchanged.
   device_drying_active:
-    powerSwitch: 0
+    powerSwitch: 1
     workMode: manual
     humidity: 50
     targetHumidity: 55
@@ -289,7 +344,9 @@ responses:
       remainTime: 0
       totalTime: 3600
 
-  device_drying_complete:
+  # dryingState 2 = PAUSE (VeSync app and pyvesync const.py): a cycle stopped before it finished.
+  # Live-verified after a stop (2026-12-13): powerSwitch 0, dryingRemain frozen.
+  device_drying_paused:
     powerSwitch: 0
     workMode: manual
     humidity: 50
@@ -311,8 +368,65 @@ responses:
       dryingState: 2
       autoDryingSwitch: 1
       dryingLevel: 1
-      dryingRemain: 0
+      dryingRemain: 5400
     waterPump:
       cleanStatus: 0
       remainTime: 0
       totalTime: 3600
+
+  # Live capture from an LEH-S601S-WUS (2026-12-20, unit off, app showing Dry Mode: Water Shortage
+  # off). Carries the full current field set, including fields the driver does not read.
+  # waterShortageDryingSwitch is top-level (a sibling of waterLacksState), not inside dryingMode.
+  device_off_live_2026_12_20:
+    screenState: 0
+    autoStopState: 0
+    workMode: manual
+    totalWorkTime: 27118020
+    autoStopSwitch: 1
+    autoPreference: 1
+    errorCode: 0
+    sensorContent:
+      sensorStatus: noDevices
+    scheduleCount: 4
+    maxLevelNotify: 0
+    virtualLevel: 6
+    filterLifePercent: 94
+    dryingMode:
+      dryingLevel: 1
+      autoDryingSwitch: 1
+      dryingRemain: 7200
+      dryingState: 2
+    waterTankLifted: 0
+    waterLacksState: 1
+    screenSwitch: 1
+    supportCalibrationSensors: [humidity]
+    temperature: 707
+    humidity: 30
+    childLockSwitch: 1
+    targetHumidity: 30
+    timerRemain: 0
+    waterPump:
+      cleanStatus: 0
+      totalTime: 65
+      remainTime: 0
+    humidityPreference: 1
+    powerSwitch: 0
+    afterDryLastHumidityTime: 1797332705
+    lastDryingCompletedTime: 1797330606
+    waterShortageDryingSwitch: 0
+    isSupportSensor: 1
+    mistLevel: 2
+
+# Full bypassV2 replies (before the envelope peel) for refusal shapes the driver must treat as a
+# failed command, not a success.
+replies:
+  # Live-verified 2026-12-14: a drying start refused after a cycle had been paused by a mode write.
+  # HTTP 200, top-level code 0 and msg "request success"; only result.code carries the refusal.
+  # A check of the HTTP status and top-level code alone would read it as success.
+  start_drying_refused:
+    code: 0
+    msg: request success
+    result:
+      code: 11017000
+      traceId: test-trace
+    traceId: test-trace

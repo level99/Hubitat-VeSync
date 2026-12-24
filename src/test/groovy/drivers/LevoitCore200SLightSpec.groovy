@@ -343,4 +343,59 @@ class LevoitCore200SLightSpec extends HubitatSpec {
         then: "a mode event was emitted reflecting night_light"
         eventEmitted("mode", "dim")
     }
+
+    // -------------------------------------------------------------------------
+    // setNightLight decides success from VeSync's inner result code (data.result.code), not the
+    // HTTP status: a refusal (HTTP 200 + non-zero inner code) must not be applied.
+    // -------------------------------------------------------------------------
+
+    def "setNightLight refused by VeSync (HTTP 200, inner -1) returns false, emits nothing and records the error"() {
+        given:
+        settings.descriptionTextEnable = true
+        state.mode = "off"
+        testParent.requestResponses = [[status: 200, data: [code: 0, msg: "request success",
+                                                            result: [code: -1, traceId: "t-inner"], traceId: "t-outer"]]]
+
+        when:
+        def ok = driver.setNightLight("on")
+
+        then:
+        testParent.allRequests*.method == ["setNightLight"]
+        ok == false
+        state.mode == "off"
+        !testDevice.events.any { it.name in ["mode", "level", "switch"] }
+        testLog.errors.any { it.contains("Night light write failed: on") }
+        ((state.errorHistory ?: [:]) as Map).values().flatten().any {
+            it.msg.contains("Night light write failed: on") && it.ctx?.method == "setNightLight"
+        }
+    }
+
+    def "setNightLight device-off refusal (inner 11005000) is one WARN, not an ERROR"() {
+        given:
+        testParent.requestResponses = [[status: 200, data: [code: 0, result: [code: 11005000, traceId: "t"], traceId: "t"]]]
+
+        when:
+        def ok = driver.setNightLight("dim")
+
+        then:
+        ok == false
+        !testDevice.events.any { it.name == "mode" }
+        testLog.warns.any { it.toLowerCase().contains("device is off") }
+        testLog.errors.isEmpty()
+    }
+
+    def "setNightLight with the live success reply shape applies the change"() {
+        given:
+        testParent.requestResponses = [[status: 200, data: [traceId: "t-outer", msg: "request success",
+                                                            result: [traceId: "t-inner", code: 0], code: 0]]]
+
+        when:
+        def ok = driver.setNightLight("dim")
+
+        then:
+        ok == true
+        state.mode == "dim"
+        eventEmitted("mode", "dim")
+        testLog.errors.isEmpty()
+    }
 }

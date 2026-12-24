@@ -21,7 +21,8 @@ import support.TestParent
  *                   -- setMode("manual") sends {workMode:'manual'}
  *                   -- field name is 'workMode' NOT 'mode' (VeSyncHumid200300S class difference)
  *   Mode read-path  -- 'auto' passes through; 'humidity'/'autoPro' normalize to 'auto'
- *   Mist API method -- setMistLevel(5) sends API method 'virtualLevel' NOT 'setVirtualLevel'
+ *   Mist API method -- setMistLevel(5) sends API method 'setVirtualLevel' NOT 'virtualLevel'
+ *                   -- (pyvesync <=3.4.2 used 'virtualLevel', which the cloud rejects)
  *   Mist payload    -- payload is {levelIdx:0, virtualLevel:5, levelType:'mist'}
  *                   -- NOT {id:0, level:5, type:'mist'} (VeSyncHumid200300S difference)
  *   Target humidity -- setHumidity(55) sends {targetHumidity:55} camelCase top-level
@@ -372,18 +373,30 @@ class LevoitOasisMist1000SSpec extends HubitatSpec {
     }
 
     // -------------------------------------------------------------------------
-    // Mist level: API method 'virtualLevel', payload {levelIdx, virtualLevel, levelType}
+    // Mist level: API method 'setVirtualLevel', payload {levelIdx, virtualLevel, levelType}.
+    // pyvesync <=3.4.2 sent method 'virtualLevel', which the VeSync cloud rejects (every
+    // mist-level write failed); fixed upstream in pyvesync 3.5.1. 'virtualLevel' remains the
+    // correct payload FIELD name.
+    // NON-VACUITY (proved both ways): reverting the hubBypass method in setMistLevel to
+    // "virtualLevel" turns this test RED at `allRequests[0].method == "setVirtualLevel"`
+    // (actual: 'virtualLevel'). The exact-payload map equality goes RED if any payload
+    // key/value changes.
     // -------------------------------------------------------------------------
 
-    def "setMistLevel sends API method 'virtualLevel' (NOT 'setVirtualLevel')"() {
+    def "setMistLevel sends API method 'setVirtualLevel' (NOT 'virtualLevel') with the unchanged payload"() {
+        given: "device is on so ensureSwitchOn is a no-op and the mist write is the only request"
+        testDevice.events.add([name: "switch", value: "on"])
+
         when:
         driver.setMistLevel(5)
 
-        then:
-        def call = testParent.allRequests.find { it.method == "virtualLevel" }
-        call != null
-        // Confirm there is no call to 'setVirtualLevel' (that's VeSyncHumid200300S / A603S method)
-        testParent.allRequests.find { it.method == "setVirtualLevel" } == null
+        then: "exactly one request, method setVirtualLevel, exact payload"
+        testParent.allRequests.size() == 1
+        testParent.allRequests[0].method == "setVirtualLevel"
+        testParent.allRequests[0].data == [levelIdx: 0, virtualLevel: 5, levelType: "mist"]
+
+        and: "the cloud-rejected method name 'virtualLevel' is never sent"
+        testParent.allRequests.every { it.method != "virtualLevel" }
     }
 
     def "setMistLevel(5) sends {levelIdx:0, virtualLevel:5, levelType:'mist'}"() {
@@ -391,7 +404,7 @@ class LevoitOasisMist1000SSpec extends HubitatSpec {
         driver.setMistLevel(5)
 
         then:
-        def call = testParent.allRequests.find { it.method == "virtualLevel" }
+        def call = testParent.allRequests.find { it.method == "setVirtualLevel" }
         call != null
         call.data.levelIdx     == 0
         call.data.virtualLevel == 5
@@ -405,8 +418,14 @@ class LevoitOasisMist1000SSpec extends HubitatSpec {
         when:
         driver.setMistLevel(0)
 
-        then: "setSwitch off was sent, no virtualLevel call"
-        testParent.allRequests.findAll { it.method == "virtualLevel" }.isEmpty()
+        then: "off() sent the power-off write (powerPayload(false) = {powerSwitch:0, switchIdx:0})"
+        testParent.allRequests.any { it.method == "setSwitch" && it.data == [powerSwitch: 0, switchIdx: 0] }
+
+        and: "no setVirtualLevel call"
+        testParent.allRequests.findAll { it.method == "setVirtualLevel" }.isEmpty()
+
+        and: "no mist write under ANY method name (method-agnostic: no request carries the mist payload)"
+        testParent.allRequests.every { !(it.data instanceof Map && it.data.containsKey("virtualLevel")) }
     }
 
     def "setMistLevel(1) passes through as the minimum valid level (OasisMist 1000S floor)"() {
@@ -417,7 +436,7 @@ class LevoitOasisMist1000SSpec extends HubitatSpec {
         driver.setMistLevel(1)
 
         then:
-        def calls = testParent.allRequests.findAll { it.method == "virtualLevel" }
+        def calls = testParent.allRequests.findAll { it.method == "setVirtualLevel" }
         calls.size() == 1
         calls[0].data.virtualLevel == 1
     }
@@ -430,7 +449,7 @@ class LevoitOasisMist1000SSpec extends HubitatSpec {
         driver.setMistLevel(10)   // above max → 9
 
         then:
-        def calls = testParent.allRequests.findAll { it.method == "virtualLevel" }
+        def calls = testParent.allRequests.findAll { it.method == "setVirtualLevel" }
         calls.size() == 1
         calls[0].data.virtualLevel == 9
     }
@@ -709,6 +728,31 @@ class LevoitOasisMist1000SSpec extends HubitatSpec {
         testParent.allRequests.find { it.method == "setNightLightStatus" } == null
     }
 
+    // WI-4 (BP25): the brightness path must canonicalize the on/off arg the same way the toggle
+    // path does. A truthy-variant / garbage OFF arg ("false", "0", "no", "disable") with a positive
+    // brightness must NOT invert into an ON write. The toggle path already uses canonOnOff(); the
+    // brightness path previously used a literal `nl == "off"` check that only matched the exact
+    // string "off", so any other off-form turned the nightlight ON.
+    // NON-VACUITY: reverting to `if (nl == "off") br = 0` leaves br positive for these inputs,
+    // so nightLightSwitch becomes 1 (ON) and the assertions go RED.
+    @Unroll
+    def "WI-4: setNightlight('#offArg', 70) canonicalizes to OFF (brightness 0, nightLightSwitch 0), not an inverted ON"() {
+        given:
+        state.deviceType = "LUH-M101S-WEUR"
+
+        when: "a truthy-variant/garbage off arg arrives with a positive brightness"
+        driver.setNightlight(offArg, 70)
+
+        then: "brightness path forces brightness 0 + nightLightSwitch 0 (OFF), never an ON write"
+        def call = testParent.allRequests.find { it.method == "setLightStatus" }
+        call != null
+        call.data.brightness       == 0
+        call.data.nightLightSwitch == 0
+
+        where:
+        offArg << ["false", "0", "no", "disable"]
+    }
+
     // -------------------------------------------------------------------------
     // No warm mist: driver has no setWarmMistLevel command
     // -------------------------------------------------------------------------
@@ -850,9 +894,10 @@ class LevoitOasisMist1000SSpec extends HubitatSpec {
     // BP26: safe numeric coercion — setMistLevel with non-numeric inputs
     // -----------------------------------------------------------------------
 
-    def "BP26: setMistLevel('#badInput') does not throw and does not make a virtualLevel API call (OasisMist 1000S)"() {
-        // safeIntArg() maps non-numeric inputs to 0; 0 triggers the lvl<=0 guard → off() path.
-        // OasisMist 1000S uses API method name 'virtualLevel' (not 'setVirtualLevel').
+    def "BP26: setMistLevel('#badInput') does not throw and does not make a setVirtualLevel API call (OasisMist 1000S)"() {
+        // parseLevelOrNull() returns null for non-numeric inputs ("abc", "", true); setMistLevel
+        // then logs a warning and returns without calling off() or sending anything (BP28: garbage
+        // is ignored, the device is left unchanged). Mist-level API method is 'setVirtualLevel'.
         given: "device is on so the auto-on guard doesn't confuse the assertion"
         settings.descriptionTextEnable = false
         testDevice.events.add([name: "switch", value: "on"])
@@ -863,16 +908,22 @@ class LevoitOasisMist1000SSpec extends HubitatSpec {
         then: "no exception thrown"
         noExceptionThrown()
 
-        and: "no virtualLevel API call — 0 coercion routes to off() path"
-        testParent.allRequests.findAll { it.method == "virtualLevel" }.isEmpty()
+        and: "nothing was sent to the cloud (no mist write, no off())"
+        testParent.allRequests.isEmpty()
+
+        and: "no setVirtualLevel API call"
+        testParent.allRequests.findAll { it.method == "setVirtualLevel" }.isEmpty()
+
+        and: "no mist write under ANY method name (method-agnostic: no request carries the mist payload)"
+        testParent.allRequests.every { !(it.data instanceof Map && it.data.containsKey("virtualLevel")) }
 
         where:
         badInput << ["abc", "", true]
     }
 
-    def "BP26: setMistLevel('5.7') does not throw and makes a virtualLevel API call with truncated value (5) (OasisMist 1000S)"() {
+    def "BP26: setMistLevel('5.7') does not throw and makes a setVirtualLevel API call with truncated value (5) (OasisMist 1000S)"() {
         // safeIntArg("5.7") → 5 (truncation). Math.max(1, Math.min(9, 5)) = 5 → cloud call made.
-        // OasisMist 1000S uses API method 'virtualLevel', payload {levelIdx, virtualLevel, levelType}.
+        // OasisMist 1000S uses API method 'setVirtualLevel', payload {levelIdx, virtualLevel, levelType}.
         given: "device is on"
         settings.descriptionTextEnable = false
         testDevice.events.add([name: "switch", value: "on"])
@@ -883,8 +934,8 @@ class LevoitOasisMist1000SSpec extends HubitatSpec {
         then: "no exception thrown"
         noExceptionThrown()
 
-        and: "a virtualLevel API call was made with virtualLevel=5 (truncated from 5.7)"
-        def req = testParent.allRequests.find { it.method == "virtualLevel" }
+        and: "a setVirtualLevel API call was made with virtualLevel=5 (truncated from 5.7)"
+        def req = testParent.allRequests.find { it.method == "setVirtualLevel" }
         req != null
         req.data.virtualLevel == 5
     }
@@ -1019,8 +1070,11 @@ class LevoitOasisMist1000SSpec extends HubitatSpec {
         then: "off() (setSwitch) was sent"
         testParent.allRequests.find { it.method == "setSwitch" } != null
 
-        and: "no virtualLevel mist command was sent"
-        testParent.allRequests.every { it.method != "virtualLevel" }
+        and: "no setVirtualLevel mist command was sent"
+        testParent.allRequests.every { it.method != "setVirtualLevel" }
+
+        and: "no mist write under ANY method name (method-agnostic: no request carries the mist payload)"
+        testParent.allRequests.every { !(it.data instanceof Map && it.data.containsKey("virtualLevel")) }
     }
 
     // -------------------------------------------------------------------------

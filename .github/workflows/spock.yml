@@ -18,6 +18,8 @@ on:
       - main
       - master
       - 'release/**'
+  # Lets the pyvesync tracker start this workflow on its auto-bump branch (see lint.yml).
+  workflow_dispatch: {}
 
 jobs:
   spock:

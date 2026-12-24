@@ -1,6 +1,7 @@
 package drivers
 
 import spock.lang.Unroll
+import spock.lang.Shared
 import support.HubitatSpec
 
 /**
@@ -26,7 +27,8 @@ import support.HubitatSpec
  *   setLevel(value, dur) — 2-arg overload delegates to per-driver 1-arg
  *
  * Group 1 dispatch-to-host helpers (load-bearing for Phase 2c):
- *   toggle()             — reads currentValue("switch") + dispatches on/off
+ *   toggle()             — resolves the switch direction (BP30 power-on intent gate, else
+ *                          currentValue("switch")) + dispatches on/off
  *   handleSpeed(speed)   — calls host's mapSpeedToInteger; sendBypassRequest
  *   handleMode(mode)     — sends setPurifierMode with raw mode string
  *   handlePower(on)      — sends setSwitch with enabled bool
@@ -59,6 +61,14 @@ class LevoitCorePurifierLibSpec extends HubitatSpec {
     Map defaultSettings() {
         return [descriptionTextEnable: true, debugOutput: false]
     }
+
+    // Parsing a driver + its libraries via GroovyClassLoader is ~1.4s; the 3-band /
+    // no-auto helpers below are called from dozens of feature methods, so the parsed
+    // CLASS is memoized once per spec (@Shared) and only a fresh INSTANCE is made per
+    // call (state isolation is per-instance, not per-parse). Without this the two
+    // helpers re-parsed on every call and dominated the whole suite's execution time.
+    @Shared Class band3DriverClass
+    @Shared Class noAutoDriverClass
 
     // -------------------------------------------------------------------------
     // Group 1: on() re-entrance guard (Phase 2a)
@@ -226,7 +236,7 @@ class LevoitCorePurifierLibSpec extends HubitatSpec {
     }
 
     // -------------------------------------------------------------------------
-    // Group 1: toggle() — currentValue("switch") dispatch
+    // Group 1: toggle() — resolves switch direction (BP30 intent gate / currentValue) + dispatches
     // -------------------------------------------------------------------------
 
     def "toggle() when switch is on dispatches to off()"() {
@@ -250,6 +260,460 @@ class LevoitCorePurifierLibSpec extends HubitatSpec {
 
         then: "setSwitch enabled=true sent (on() path)"
         testParent.allRequests.any { it.method == "setSwitch" && it.data.enabled == true }
+    }
+
+    // WI-1: toggle() must decide direction from the freshest available state, never the
+    // request-cached device.currentValue("switch"). The canonical bug: a 1st tap from off calls
+    // on() (opening the BP30 power-on window); the switch attribute is still async-stale "off"; a
+    // 2nd rapid tap read that stale "off" via currentValue and called on() AGAIN, which the storm
+    // window then swallowed — leaving the device stuck ON when the 2nd tap meant OFF. The fix
+    // treats an in-flight power-on intent (state.turningOn / state.powerOnPending) as "on" so the
+    // 2nd tap turns the device off.
+    // NON-VACUITY: reverting to `device.currentValue("switch")` makes the read return the stale
+    // "off"; on() is then re-invoked and the open storm window suppresses it, so NO power-off is
+    // issued — the first assertion goes RED.
+    def "toggle() with an in-flight power-on (BP30 window open) turns OFF, not a swallowed 2nd on (WI-1)"() {
+        given: "a power-on is in flight (window open) while the switch attribute still reads stale 'off'"
+        testDevice.events.add([name: "switch", value: "off"])
+        state.powerOnPending = true
+        state.powerOnWindowAt = 1745000000000L   // now() in-harness -> window is open
+        state.remove("turningOn")
+        state.remove("turningOff")
+        testParent.allRequests.clear()
+
+        when: "a 2nd rapid tap arrives"
+        driver.toggle()
+
+        then: "toggle resolves the direction from the pending intent and issues a power-OFF"
+        testParent.allRequests.any { it.method == "setSwitch" && it.data.enabled == false }
+
+        and: "no redundant power-ON is issued (the cached-read bug would call on(), swallowed by the window -> stuck on)"
+        !testParent.allRequests.any { it.method == "setSwitch" && it.data.enabled == true }
+    }
+
+    def "toggle() ignores a STALE powerOnPending (window elapsed) and toggles from the real switch state (WI-1)"() {
+        given: "powerOnPending is left true but its window opened longer ago than POWER_ON_WINDOW_MS"
+        // Repro: the clearPowerOnWindow timer was lost (async boundary) or the hub rebooted mid-window
+        // (Core has no Initialize capability to clear persisted state); the device was then turned OFF
+        // externally, which never clears the flag. The switch attribute now correctly reads 'off'.
+        testDevice.events.add([name: "switch", value: "off"])
+        state.powerOnPending = true
+        state.powerOnWindowAt = 1745000000000L - 5000L   // opened 5s ago — stale (> POWER_ON_WINDOW_MS = 4000ms)
+        state.remove("turningOn")
+        state.remove("turningOff")
+        testParent.allRequests.clear()
+
+        when: "the user taps toggle intending ON"
+        driver.toggle()
+
+        then: "the stale pending is disregarded (bounded like beginPowerOnWindow) -> direction from switch='off' -> power-ON"
+        testParent.allRequests.any { it.method == "setSwitch" && it.data.enabled == true }
+
+        and: "no wrong-direction power-OFF is issued (the unbounded gate would have read 'on' and called off())"
+        !testParent.allRequests.any { it.method == "setSwitch" && it.data.enabled == false }
+    }
+
+    // toggle() reads state.lastSwitchSet first, like every other family: on()/off() set it on a
+    // successful write, so a 2nd quick tap sees the 1st tap's result even when
+    // device.currentValue("switch") still returns the previous value.
+    def "two quick toggles from ON with a stale switch read end ON (off, then on)"() {
+        given: "the device is on"
+        testDevice.events.add([name: "switch", value: "on"])
+        state.mode = "manual"; state.speed = "low"
+        state.remove("turningOn"); state.remove("turningOff")
+        testParent.allRequests.clear()
+
+        when: "tap 1 turns it off, but the switch attribute read still returns the old 'on'; then tap 2"
+        driver.toggle()
+        testDevice.events.add([name: "switch", value: "on"])   // stale read before the event lands
+        driver.toggle()
+
+        then: "tap 1 sent power off and tap 2 sent power on, in that order"
+        def power = testParent.allRequests.findAll { it.method == "setSwitch" }*.data*.enabled
+        power == [false, true]
+    }
+
+    def "on() and off() record lastSwitchSet on a successful write only"() {
+        given: "a known mode and speed, so on() re-asserts them rather than polling"
+        state.remove("turningOn"); state.remove("turningOff")
+        state.mode = "manual"; state.speed = "low"
+        testDevice.events.add([name: "switch", value: "off"])
+        if (fail) testParent.requestResponses = [support.TestParent.innerErrorResponse()]
+
+        when:
+        if (command == "on") driver.on() else driver.off()
+
+        then:
+        state.lastSwitchSet == expected
+
+        where:
+        command | fail  | expected
+        "on"    | false | "on"
+        "off"   | false | "off"
+        "on"    | true  | null
+        "off"   | true  | null
+    }
+
+    def "a poll syncs lastSwitchSet, so toggle follows a power change made outside Hubitat (RULE54)"() {
+        given: "Hubitat last turned it on; the poll then reports it off (turned off in the VeSync app)"
+        state.lastSwitchSet = "on"
+        def status = loadYamlFixture("Core400S.yaml").responses.device_on_manual_speed2 as Map
+        def offStatus = [result: (status.result as Map) + [enabled: false]]
+        driver.update(offStatus, null)
+        state.remove("turningOn")
+        testParent.allRequests.clear()
+
+        when:
+        driver.toggle()
+
+        then:
+        state.lastSwitchSet == "on"
+        testParent.allRequests.findAll { it.method == "setSwitch" }*.data*.enabled == [true]
+    }
+
+    // -------------------------------------------------------------------------
+    // setLevel / setMode / setSpeed dedup consistency (BP30 Layer 3)
+    // -------------------------------------------------------------------------
+
+    private List<Integer> speedWrites() {
+        testParent.allRequests.findAll { it.method == "setLevel" }*.data*.level
+    }
+
+    def "setLevel within the dedup window still writes the speed when a poll has overwritten state.mode"() {
+        given: "on, manual; setLevel(60) wrote manual + high"
+        testDevice.events.add([name: "switch", value: "on"])
+        state.mode = "manual"; state.speed = "low"
+        driver.setLevel(60)
+        assert speedWrites() == [3]
+
+        and: "a poll inside the window reports the device's previous mode"
+        state.mode = "auto"
+        testParent.allRequests.clear()
+
+        when: "setLevel(30): its manual write is a storm duplicate of the one just sent"
+        driver.setLevel(30)
+
+        then: "the speed for 30% (band 2) is still written and the level reported"
+        speedWrites() == [2]
+        lastEventValue("level") == 30
+    }
+
+    def "setLevel(60) -> setMode('sleep') -> setLevel(55) re-asserts the speed after the mode change"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        state.mode = "manual"; state.speed = "low"
+        testParent.allRequests.clear()
+
+        when:
+        driver.setLevel(60)
+        driver.setMode("sleep")
+        driver.setLevel(55)
+
+        then: "both level commands wrote speed 3 (high); the second is not a 'duplicate' of the first"
+        speedWrites() == [3, 3]
+        lastEventValue("level") == 55
+    }
+
+    def "setLevel(60) -> setAutoMode('default') -> setLevel(55) re-asserts manual mode and the speed"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        state.mode = "manual"; state.speed = "low"
+        testParent.allRequests.clear()
+
+        when:
+        driver.setLevel(60)
+        driver.setAutoMode("default")
+        driver.setLevel(55)
+
+        then:
+        speedWrites() == [3, 3]
+        testParent.allRequests.findAll { it.method == "setPurifierMode" }*.data*.mode == ["manual", "auto", "manual"]
+    }
+
+    def "consecutive same-band level commands still coalesce to one speed write"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        state.mode = "manual"; state.speed = "low"
+        testParent.allRequests.clear()
+
+        when:
+        driver.setLevel(60)
+        driver.setLevel(55)
+
+        then: "one manual write and one speed write; the level event follows the latest command"
+        speedWrites() == [3]
+        testParent.allRequests.findAll { it.method == "setPurifierMode" }.size() == 1
+        lastEventValue("level") == 55
+    }
+
+    def "setMode returns true for a storm duplicate and false for a refusal"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+
+        when:
+        def first = driver.setMode("sleep")
+        def dup = driver.setMode("sleep")
+        testParent.requestResponses = [support.TestParent.innerErrorResponse()]
+        def refused = driver.setMode("auto")
+
+        then:
+        first == true
+        dup == true
+        refused == false
+        testParent.allRequests.findAll { it.method == "setPurifierMode" }*.data*.mode == ["sleep", "auto"]
+    }
+
+    def "setLevel stops when its manual mode write is refused"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        state.mode = "sleep"
+        testParent.requestResponses = [support.TestParent.innerErrorResponse()]
+
+        when:
+        driver.setLevel(60)
+
+        then:
+        speedWrites().isEmpty()
+        lastEventValue("level") == null
+    }
+
+    // After setSpeed("auto"), state.speed holds "auto", which is not a manual speed: a manual mode
+    // write must not keep the "speed" slot on it, or a setSpeed("auto") right after is dropped.
+    def "setSpeed('auto') -> setMode('manual') -> setSpeed('auto') sends the second auto write"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        state.mode = "manual"; state.speed = "low"
+        state.remove("turningOn")
+        testParent.allRequests.clear()
+
+        when:
+        driver.setSpeed("auto")
+        driver.setMode("manual")
+        driver.setSpeed("auto")
+
+        then:
+        testParent.allRequests.findAll { it.method == "setPurifierMode" }*.data*.mode == ["auto", "manual", "auto"]
+        lastEventValue("mode") == "auto"
+    }
+
+    // setSpeed's recovery branch (state.mode not manual/sleep, e.g. auto) writes manual mode
+    // directly (handleMode, bypassing setMode's dedup). It aligns the "mode" slot, so a setMode
+    // back to auto right after is a change, not a duplicate of the first.
+    def "setMode('auto') -> setSpeed('low') -> setMode('auto') sends all three mode writes"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        state.speed = "low"
+        state.remove("turningOn")
+        testParent.allRequests.clear()
+
+        when:
+        driver.setMode("auto")
+        driver.setSpeed("low")
+        driver.setMode("auto")
+
+        then:
+        testParent.allRequests.findAll { it.method == "setPurifierMode" }*.data*.mode == ["auto", "manual", "auto"]
+        speedWrites() == [1]
+        lastEventValue("mode") == "auto"
+    }
+
+    // -------------------------------------------------------------------------
+    // WI-3: Core NO-ON setters detect device-off inner rejections (BP29)
+    //
+    // checkHttpResponse() inspected HTTP status only, so a device-off inner code (11005000)
+    // arriving as HTTP 200 was treated as SUCCESS — the setter emitted the attribute and logged
+    // success for a write the device actually rejected. The NO-ON setters now use httpOk() +
+    // reportWriteFailure(), matching the blessed Vital pattern: device-off -> one WARN, no ERROR,
+    // and NO attribute emit.
+    // NON-VACUITY: reverting setChildLock to the checkHttpResponse form makes the HTTP-200
+    // device-off response read as success -> childLock='on' IS emitted and no WARN fires -> both
+    // the no-emit and the WARN assertions go RED.
+    // -------------------------------------------------------------------------
+
+    private Map deviceOffResponse() {
+        // HTTP 200 + inner result.code == BYPASS_DEVICE_IS_OFF (11005000)
+        return [status: 200, data: [code: 0, result: [code: 11005000, result: [:], traceId: "t"], traceId: "t"]]
+    }
+
+    def "setChildLock device-off rejection (inner 11005000) does NOT emit childLock and WARNs, not ERRORs (WI-3 BP29)"() {
+        given: "childLock currently off; the cloud will reject with BYPASS_DEVICE_IS_OFF"
+        settings.descriptionTextEnable = true
+        testDevice.events.add([name: "childLock", value: "off"])
+        testParent.cannedResponse = deviceOffResponse()
+        testParent.allRequests.clear()
+
+        when:
+        driver.setChildLock("on")
+
+        then: "the write was attempted"
+        testParent.allRequests.any { it.method == "setChildLock" }
+
+        and: "no childLock='on' event emitted — a device-off rejection is NOT a success"
+        !testDevice.events.any { it.name == "childLock" && it.value == "on" }
+
+        and: "exactly the BP29 device-off signalling: one WARN, no ERROR"
+        testLog.warns.any { it.toLowerCase().contains("device is off") }
+        testLog.errors.isEmpty()
+    }
+
+    def "setChildLock success still emits childLock and logs info (WI-3 happy path unchanged)"() {
+        given: "childLock off; default OK response"
+        settings.descriptionTextEnable = true
+        testDevice.events.add([name: "childLock", value: "off"])
+        testParent.allRequests.clear()
+
+        when:
+        driver.setChildLock("on")
+
+        then: "the attribute is emitted on a genuine success"
+        testDevice.events.any { it.name == "childLock" && it.value == "on" }
+        testLog.errors.isEmpty()
+    }
+
+    // Per-site device-off regression guards for the OTHER 4 migrated NO-ON setters (handleDisplayOn,
+    // setTimer, cancelTimer, resetFilter) — the whole point of the WI-3 migration was that
+    // checkHttpResponse (HTTP-status-only) treated a device-off inner rejection (11005000, arriving
+    // as HTTP 200) as SUCCESS. Each pair proves: (device-off) NO state/attribute change + one WARN
+    // "device is off" + no ERROR; (success) the state/attribute change fires + no ERROR.
+    // NON-VACUITY: each device-off test goes RED if its setter is reverted to the checkHttpResponse
+    // form — HTTP 200 would then read as success, so the emit/state-change would happen and no WARN
+    // would fire.
+
+    def "handleDisplayOn device-off rejection does NOT emit display and WARNs, not ERRORs (WI-3 BP29)"() {
+        given:
+        settings.descriptionTextEnable = true
+        testParent.cannedResponse = deviceOffResponse()
+        testParent.allRequests.clear()
+
+        when:
+        driver.handleDisplayOn("on")
+
+        then: "the setDisplay write was attempted"
+        testParent.allRequests.any { it.method == "setDisplay" }
+
+        and: "no display event emitted — device-off is not a success"
+        !testDevice.events.any { it.name == "display" }
+
+        and: "one WARN (device off), no ERROR"
+        testLog.warns.any { it.toLowerCase().contains("device is off") }
+        testLog.errors.isEmpty()
+    }
+
+    def "handleDisplayOn success emits display and logs info (WI-3 happy path)"() {
+        given:
+        settings.descriptionTextEnable = true
+        testParent.allRequests.clear()
+
+        when:
+        driver.handleDisplayOn("on")
+
+        then:
+        testDevice.events.any { it.name == "display" && it.value == "on" }
+        testLog.errors.isEmpty()
+    }
+
+    def "setTimer device-off rejection does NOT set state.timerId and WARNs, not ERRORs (WI-3 BP29)"() {
+        given:
+        settings.descriptionTextEnable = true
+        state.remove("timerId")
+        testParent.cannedResponse = deviceOffResponse()
+        testParent.allRequests.clear()
+
+        when:
+        driver.setTimer(300)
+
+        then: "the addTimer write was attempted"
+        testParent.allRequests.any { it.method == "addTimer" }
+
+        and: "state.timerId was NOT set — device-off is not a success"
+        state.timerId == null
+
+        and: "one WARN (device off), no ERROR"
+        testLog.warns.any { it.toLowerCase().contains("device is off") }
+        testLog.errors.isEmpty()
+    }
+
+    def "setTimer success sets state.timerId and logs info (WI-3 happy path)"() {
+        given: "success envelope carrying a timer id at data.result.id (Core single-wrap shape)"
+        settings.descriptionTextEnable = true
+        state.remove("timerId")
+        testParent.cannedResponse = [status: 200, data: [code: 0, result: [code: 0, id: 42, result: [:], traceId: "t"], traceId: "t"]]
+        testParent.allRequests.clear()
+
+        when:
+        driver.setTimer(300)
+
+        then:
+        state.timerId == 42
+        testLog.errors.isEmpty()
+    }
+
+    def "cancelTimer device-off rejection retains state.timerId and WARNs, not ERRORs (WI-3 BP29)"() {
+        given: "an active timer to cancel"
+        settings.descriptionTextEnable = true
+        state.timerId = 99
+        testParent.cannedResponse = deviceOffResponse()
+        testParent.allRequests.clear()
+
+        when:
+        driver.cancelTimer()
+
+        then: "the delTimer write was attempted"
+        testParent.allRequests.any { it.method == "delTimer" }
+
+        and: "state.timerId is retained — device-off is not a success"
+        state.timerId == 99
+
+        and: "one WARN (device off), no ERROR"
+        testLog.warns.any { it.toLowerCase().contains("device is off") }
+        testLog.errors.isEmpty()
+    }
+
+    def "cancelTimer success removes state.timerId (WI-3 happy path)"() {
+        given:
+        settings.descriptionTextEnable = true
+        state.timerId = 99
+        testParent.allRequests.clear()
+
+        when:
+        driver.cancelTimer()
+
+        then:
+        state.timerId == null
+        testLog.errors.isEmpty()
+    }
+
+    def "resetFilter device-off rejection does NOT log success and WARNs, not ERRORs (WI-3 BP29)"() {
+        given:
+        settings.descriptionTextEnable = true
+        testParent.cannedResponse = deviceOffResponse()
+        testParent.allRequests.clear()
+
+        when:
+        driver.resetFilter()
+
+        then: "the resetFilter write was attempted"
+        testParent.allRequests.any { it.method == "resetFilter" }
+
+        and: "no success info logged — device-off is not a success"
+        !testLog.infos.any { it.contains("Filter life reset") }
+
+        and: "one WARN (device off), no ERROR"
+        testLog.warns.any { it.toLowerCase().contains("device is off") }
+        testLog.errors.isEmpty()
+    }
+
+    def "resetFilter success logs 'Filter life reset' (WI-3 happy path)"() {
+        given:
+        settings.descriptionTextEnable = true
+        testParent.allRequests.clear()
+
+        when:
+        driver.resetFilter()
+
+        then:
+        testLog.infos.any { it.contains("Filter life reset") }
+        testLog.errors.isEmpty()
     }
 
     // -------------------------------------------------------------------------
@@ -324,15 +788,24 @@ class LevoitCorePurifierLibSpec extends HubitatSpec {
         req?.data?.room_size == 500
     }
 
-    def "setAutoMode('default', size) routes to 1-arg handleAutoMode (mode only — no room_size)"() {
-        when:
-        driver.setAutoMode("default", 500)
+    // pyvesync set_auto_preference always sends {type, room_size}; a non-efficient preference
+    // used to send {type} only.
+    def "setAutoMode('#mode', #size) sends room_size #expected with every preference type (pyvesync parity)"() {
+        given:
+        if (stored != null) state.room_size = stored else state.remove("room_size")
 
-        then: "non-efficient modes call the 1-arg handler — room_size is NOT included in payload"
+        when:
+        if (size == null) driver.setAutoMode(mode) else driver.setAutoMode(mode, size)
+
+        then:
         def req = testParent.allRequests.find { it.method == "setAutoPreference" }
-        req?.data?.type == "default"
-        // 1-arg handleAutoMode payload: [type: mode] (no room_size key)
-        !req?.data?.containsKey("room_size")
+        req?.data == [type: mode, room_size: expected]
+
+        where:
+        mode      | size | stored | expected
+        "default" | 500  | null   | 500
+        "quiet"   | null | 350    | 350
+        "default" | null | null   | 800
     }
 
     def "Phase 2b-cleanup: setAutoMode has no 200S typeName guard (relocated to AQ-only lib; 200S can't reach it)"() {
@@ -553,8 +1026,8 @@ class LevoitCorePurifierLibSpec extends HubitatSpec {
 
     // Lazily-loaded, sandbox-wired Core 300S instance for 3-band assertions.
     private def band3Driver() {
-        def cls = loadDriverClass("Drivers/Levoit/LevoitCore300S.groovy")
-        def d = cls.getDeclaredConstructor().newInstance()
+        if (band3DriverClass == null) band3DriverClass = loadDriverClass("Drivers/Levoit/LevoitCore300S.groovy")
+        def d = band3DriverClass.getDeclaredConstructor().newInstance()
         wireSandbox(d)
         return d
     }
@@ -721,8 +1194,8 @@ class LevoitCorePurifierLibSpec extends HubitatSpec {
 
     // Lazily-loaded, sandbox-wired Core 200S instance for no-auto assertions.
     private def noAutoDriver() {
-        def cls = loadDriverClass("Drivers/Levoit/LevoitCore200S.groovy")
-        def d = cls.getDeclaredConstructor().newInstance()
+        if (noAutoDriverClass == null) noAutoDriverClass = loadDriverClass("Drivers/Levoit/LevoitCore200S.groovy")
+        def d = noAutoDriverClass.getDeclaredConstructor().newInstance()
         wireSandbox(d)
         return d
     }
@@ -1116,5 +1589,473 @@ class LevoitCorePurifierLibSpec extends HubitatSpec {
         "high"   | 1   // 3-band wraps high -> low
         "max"    | 1   // 'max' not in 3-band table -> wraps to first
         null     | 1
+    }
+
+    // -------------------------------------------------------------------------
+    // Core write paths decide success from VeSync's inner result code, not the HTTP status.
+    //
+    // VeSync refuses a change with HTTP 200 + a non-zero inner code at data.result.code. The power,
+    // speed, mode and auto-preference writes used an HTTP-status-only check, so a refusal was
+    // committed to state, emitted as an event and logged as applied. Each pair below: (refusal)
+    // no state commit, no event, an ERROR plus a diagnostics record; (success, the live Core 200S
+    // reply shape) the change is applied.
+    // -------------------------------------------------------------------------
+
+    /** HTTP 200 whose inner result code is a refusal. */
+    private static Map innerRefusal(int innerCode = -1) {
+        return [status: 200, data: [code: 0, msg: "request success",
+                                    result: [code: innerCode, traceId: "t-inner"], traceId: "t-outer"]]
+    }
+
+    /** The success reply captured live from a Core 200S setPurifierMode: inner code at data.result.code. */
+    private static Map liveSuccess() {
+        return [status: 200, data: [traceId: "t-outer", msg: "request success",
+                                    result: [traceId: "t-inner", code: 0], code: 0]]
+    }
+
+    private boolean errorRecorded(String fragment, String method) {
+        ((state.errorHistory ?: [:]) as Map).values().flatten().any {
+            it.msg.contains(fragment) && it.ctx?.method == method
+        }
+    }
+
+    def "setMode('sleep') refused by VeSync (HTTP 200, inner -1) returns false, keeps mode, emits nothing, records the error"() {
+        given: "device on in manual mode"
+        testDevice.events.add([name: "switch", value: "on"])
+        state.mode = "manual"
+        testParent.requestResponses = [innerRefusal()]
+
+        when:
+        def ok = driver.setMode("sleep")
+
+        then: "the write was sent and reported as failed"
+        testParent.allRequests*.method == ["setPurifierMode"]
+        ok == false
+
+        and: "no state commit and no mode/speed event"
+        state.mode == "manual"
+        !testDevice.events.any { it.name == "mode" }
+        !testDevice.events.any { it.name == "speed" }
+
+        and: "an ERROR and a diagnostics record"
+        testLog.errors.any { it.contains("Mode write failed: sleep") }
+        errorRecorded("Mode write failed: sleep", "setMode")
+    }
+
+    def "setMode('auto') on an auto-capable model refused by VeSync returns false and keeps mode"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        state.mode = "manual"
+        testParent.requestResponses = [innerRefusal(-11000000)]
+
+        when:
+        def ok = driver.setMode("auto")
+
+        then:
+        ok == false
+        state.mode == "manual"
+        !testDevice.events.any { it.name == "mode" }
+        testLog.errors.any { it.contains("Mode write failed: auto") }
+        errorRecorded("Mode write failed: auto", "setMode")
+    }
+
+    def "setMode('#mode') with the live success shape commits the mode"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        state.mode = "manual"
+        testParent.requestResponses = [liveSuccess()]
+
+        when:
+        def ok = driver.setMode(mode)
+
+        then:
+        ok == true
+        state.mode == mode
+        testDevice.events.any { it.name == "mode" && it.value == mode }
+        testLog.errors.isEmpty()
+
+        where:
+        mode << ["sleep", "auto"]
+    }
+
+    // BP29: setMode / setSpeed are SHOULD-ON (ensureSwitchOn runs first), so a device-off refusal
+    // after that is a genuine failure: ERROR + record, reported once, not the NO-ON single WARN.
+
+    def "setMode device-off refusal (inner 11005000) is an ERROR + record, reported once, and commits nothing"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        state.mode = "manual"
+        testParent.requestResponses = [innerRefusal(11005000)]
+
+        when:
+        def ok = driver.setMode("sleep")
+
+        then:
+        ok == false
+        state.mode == "manual"
+        !testLog.warns.any { it.toLowerCase().contains("device is off") }
+        testLog.errors.findAll { it.contains("Mode write failed: sleep") }.size() == 1
+        ((state.errorHistory ?: [:]) as Map).values().flatten()
+            .findAll { it.msg.contains("Mode write failed: sleep") && it.ctx?.method == "setMode" }.size() == 1
+    }
+
+    def "setSpeed device-off refusal (inner 11005000) is an ERROR + record, reported once, and keeps the speed"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        state.mode = "manual"
+        state.speed = "low"
+        testParent.requestResponses = [innerRefusal(11005000)]
+
+        when:
+        driver.setSpeed("high")
+
+        then:
+        state.speed == "low"
+        !testDevice.events.any { it.name == "speed" }
+        !testLog.warns.any { it.toLowerCase().contains("device is off") }
+        testLog.errors.findAll { it.contains("Speed write failed: high") }.size() == 1
+        ((state.errorHistory ?: [:]) as Map).values().flatten()
+            .findAll { it.msg.contains("Speed write failed: high") && it.ctx?.method == "setSpeed" }.size() == 1
+    }
+
+    def "setAutoMode device-off on the auto-preference leg is an ERROR + record, reported once (SHOULD-ON)"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        state.auto_mode = "default"
+        testParent.requestResponses = [innerRefusal(11005000), liveSuccess()]
+
+        when:
+        driver.setAutoMode("quiet")
+
+        then:
+        state.auto_mode == "default"
+        !testLog.warns.any { it.toLowerCase().contains("device is off") }
+        testLog.errors.findAll { it.contains("Auto preference write failed: quiet") }.size() == 1
+        ((state.errorHistory ?: [:]) as Map).values().flatten()
+            .findAll { it.msg.contains("Auto preference write failed: quiet") && it.ctx?.method == "setAutoMode" }.size() == 1
+    }
+
+    def "setSpeed in manual mode: a refused speed write keeps state.speed and emits no speed"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        state.mode = "manual"
+        state.speed = "low"
+        testParent.requestResponses = [innerRefusal()]
+
+        when:
+        driver.setSpeed("medium")
+
+        then:
+        testParent.allRequests*.method == ["setLevel"]
+        state.speed == "low"
+        !testDevice.events.any { it.name == "speed" }
+        testLog.errors.any { it.contains("Speed write failed: medium") }
+        errorRecorded("Speed write failed: medium", "setSpeed")
+    }
+
+    def "setSpeed in manual mode with the live success shape commits the speed"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        state.mode = "manual"
+        state.speed = "low"
+        testParent.requestResponses = [liveSuccess()]
+
+        when:
+        driver.setSpeed("medium")
+
+        then:
+        state.speed == "medium"
+        testDevice.events.any { it.name == "speed" && it.value == "medium" }
+        testLog.errors.isEmpty()
+    }
+
+    def "setSpeed from sleep: a refused sleep->manual mode write sends no speed and commits nothing"() {
+        given: "device on in sleep mode"
+        testDevice.events.add([name: "switch", value: "on"])
+        state.mode = "sleep"
+        state.speed = "low"
+        testParent.requestResponses = [innerRefusal()]
+
+        when:
+        driver.setSpeed("high")
+
+        then: "only the mode write was attempted; the speed write is gated on it"
+        testParent.allRequests*.method == ["setPurifierMode"]
+        testParent.allRequests[0].data.mode == "manual"
+
+        and: "mode stays sleep, speed unchanged, no events"
+        state.mode == "sleep"
+        state.speed == "low"
+        !testDevice.events.any { it.name == "mode" || it.name == "speed" }
+        testLog.errors.any { it.contains("Mode write failed: manual") }
+        errorRecorded("Mode write failed: manual", "setMode")
+    }
+
+    def "setSpeed from sleep with the live success shape switches to manual and commits the speed"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        state.mode = "sleep"
+        state.speed = "low"
+        testParent.requestResponses = [liveSuccess(), liveSuccess()]
+
+        when:
+        driver.setSpeed("high")
+
+        then:
+        testParent.allRequests*.method == ["setPurifierMode", "setLevel"]
+        state.mode == "manual"
+        state.speed == "high"
+        testDevice.events.any { it.name == "speed" && it.value == "high" }
+        testLog.errors.isEmpty()
+    }
+
+    // BP30: the sleep -> manual transition inside setSpeed must not leave the "speed" slot cleared.
+    // setMode("manual") aligns the slot to the old manual speed ("low"), clearing the "high" this
+    // call recorded; setSpeed records it again after its write, so the repeat is dropped.
+    def "setSpeed from sleep then the same setSpeed within the window sends one speed write"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        state.mode = "sleep"
+        state.speed = "low"
+        testParent.requestResponses = [liveSuccess(), liveSuccess(), liveSuccess()]
+
+        when:
+        def first = driver.setSpeed("high")
+        def second = driver.setSpeed("high")
+
+        then: "one mode write and one speed write; the repeat is a storm duplicate"
+        first == true
+        second == true
+        testParent.allRequests*.method == ["setPurifierMode", "setLevel"]
+        testParent.allRequests.count { it.method == "setLevel" } == 1
+        state.speed == "high"
+    }
+
+    def "setLevel from sleep: a refused sleep->manual write is one mode write, one ERROR, one record, no level/speed event"() {
+        given: "device on in sleep mode"
+        testDevice.events.add([name: "switch", value: "on"])
+        state.mode = "sleep"
+        state.speed = "low"
+        testParent.requestResponses = [innerRefusal()]
+
+        when:
+        driver.setLevel(60)
+
+        then: "exactly one mode write; setSpeed never re-attempted it and no speed write went out"
+        testParent.allRequests*.method == ["setPurifierMode"]
+
+        and: "mode, speed and level untouched"
+        state.mode == "sleep"
+        state.speed == "low"
+        !testDevice.events.any { it.name in ["mode", "speed", "level"] }
+
+        and: "reported exactly once"
+        testLog.errors.findAll { it.contains("Mode write failed: manual") }.size() == 1
+        ((state.errorHistory ?: [:]) as Map).values().flatten()
+            .findAll { it.msg.contains("Mode write failed: manual") }.size() == 1
+    }
+
+    def "setLevel in manual: a refused speed write emits no level event"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        state.mode = "manual"
+        state.speed = "low"
+        testParent.requestResponses = [liveSuccess(), innerRefusal()]
+
+        when:
+        driver.setLevel(60)
+
+        then:
+        testParent.allRequests*.method == ["setPurifierMode", "setLevel"]
+        state.speed == "low"
+        !testDevice.events.any { it.name == "level" }
+        // the accepted setMode("manual") re-emits the unchanged speed ("low"); the refused "high" never appears
+        !testDevice.events.any { it.name == "speed" && it.value == "high" }
+        testLog.errors.findAll { it.contains("Speed write failed") }.size() == 1
+    }
+
+    def "setLevel from sleep with the live success shape switches to manual, sets the speed and emits level"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        state.mode = "sleep"
+        state.speed = "low"
+        testParent.requestResponses = [liveSuccess(), liveSuccess()]
+
+        when:
+        driver.setLevel(60)
+
+        then:
+        testParent.allRequests*.method == ["setPurifierMode", "setLevel"]
+        state.mode == "manual"
+        state.speed == "high"
+        testDevice.events.any { it.name == "level" && it.value == 60 }
+        testLog.errors.isEmpty()
+    }
+
+    def "setLevel twice on the same band inside the dedup window: one speed write, level still emitted the second time"() {
+        given: "device on in manual mode"
+        testDevice.events.add([name: "switch", value: "on"])
+        state.mode = "manual"
+        state.speed = "low"
+
+        when: "60 then 55 — both map to band 3 ('high') on the 4-band 400S"
+        driver.setLevel(60)
+        driver.setLevel(55)
+
+        then: "the second call's mode and speed writes are storm duplicates: one setLevel request in total"
+        testParent.allRequests.findAll { it.method == "setLevel" }.size() == 1
+        testParent.allRequests.findAll { it.method == "setPurifierMode" }.size() == 1
+
+        and: "setSpeed's duplicate returns true, so the second level is still emitted"
+        testDevice.events.findAll { it.name == "level" }*.value == [60, 55]
+        testLog.errors.isEmpty()
+    }
+
+    def "setSpeed('off') returns #expected and passes off()'s result through (#label)"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        testParent.requestResponses = [resp]
+
+        when:
+        def ok = driver.setSpeed("off")
+
+        then:
+        ok == expected
+        testParent.allRequests*.method == ["setSwitch"]
+        testDevice.events.any { it.name == "switch" && it.value == "off" } == expected
+
+        where:
+        label              | resp            | expected
+        "power-off OK"     | liveSuccess()   | true
+        "power-off refused"| innerRefusal()  | false
+    }
+
+    def "a write refused in the outer code logs the same two lines as a non-2xx failure"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        state.mode = "manual"
+        testParent.requestResponses = [[status: 200, data: [code: -11300030, result: null, traceId: "t"]]]
+
+        when:
+        def ok = driver.setMode("sleep")
+
+        then: "httpOk's transport line, then the command's own line"
+        ok == false
+        state.mode == "manual"
+        testLog.errors*.toString() == ["HTTP 200, outer code -11300030", "Mode write failed: sleep"]
+    }
+
+    def "setSpeed with unknown mode: a refused manual-mode establishment does not commit mode"() {
+        given: "fresh device: state.mode unknown"
+        testDevice.events.add([name: "switch", value: "on"])
+        state.remove("mode")
+        testParent.requestResponses = [innerRefusal(), liveSuccess()]
+
+        when:
+        driver.setSpeed("low")
+
+        then:
+        testParent.allRequests*.method == ["setPurifierMode", "setLevel"]
+        state.mode == null
+        !testDevice.events.any { it.name == "mode" }
+        testLog.errors.any { it.contains("Mode write failed: manual") }
+        errorRecorded("Mode write failed: manual", "setSpeed")
+    }
+
+    def "on() refused by VeSync (HTTP 200, inner -1) does not report the switch on and records the error"() {
+        given:
+        testDevice.events.add([name: "switch", value: "off"])
+        state.mode = "manual"
+        state.speed = "low"
+        testParent.requestResponses = [innerRefusal()]
+
+        when:
+        driver.on()
+
+        then: "only the power write was sent; no speed/mode burst followed a refused power-on"
+        testParent.allRequests*.method == ["setSwitch"]
+        !testDevice.events.any { it.name == "switch" && it.value == "on" }
+        testLog.errors.any { it.contains("Failed to turn on device") }
+        errorRecorded("Failed to turn on device", "on")
+        state.powerOnPending == null
+    }
+
+    def "off() refused by VeSync does not report the switch off"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        testParent.requestResponses = [innerRefusal()]
+
+        when:
+        driver.off()
+
+        then:
+        !testDevice.events.any { it.name == "switch" && it.value == "off" }
+        !testDevice.events.any { it.name == "speed" && it.value == "off" }
+        testLog.errors.any { it.contains("Failed to turn off device") }
+        errorRecorded("Failed to turn off device", "off")
+    }
+
+    def "handlePower returns #expected for #label"() {
+        given:
+        testParent.requestResponses = [resp]
+
+        expect:
+        driver.handlePower(true) == expected
+
+        where:
+        label              | resp             | expected
+        "an inner refusal" | innerRefusal()   | false
+        "the live success" | liveSuccess()    | true
+    }
+
+    def "setAutoMode: a refused auto-preference write does not commit auto_mode; the accepted mode leg still applies"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        state.mode = "manual"
+        state.auto_mode = "default"
+        testParent.requestResponses = [innerRefusal(), liveSuccess()]
+
+        when:
+        driver.setAutoMode("quiet")
+
+        then:
+        testParent.allRequests*.method == ["setAutoPreference", "setPurifierMode"]
+        state.auto_mode == "default"
+        !testDevice.events.any { it.name == "auto_mode" }
+        testLog.errors.any { it.contains("Auto preference write failed: quiet") }
+        errorRecorded("Auto preference write failed: quiet", "setAutoMode")
+        state.mode == "auto"
+    }
+
+    def "setAutoMode: a refused auto-mode write does not commit mode"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        state.mode = "manual"
+        testParent.requestResponses = [liveSuccess(), innerRefusal()]
+
+        when:
+        driver.setAutoMode("quiet")
+
+        then:
+        state.auto_mode == "quiet"
+        state.mode == "manual"
+        !testDevice.events.any { it.name == "mode" }
+        testLog.errors.any { it.contains("Auto mode write failed: quiet") }
+        errorRecorded("Auto mode write failed: quiet", "setAutoMode")
+    }
+
+    def "setAutoMode('efficient', 600): a refused room-size preference write does not commit room_size"() {
+        given:
+        testDevice.events.add([name: "switch", value: "on"])
+        state.room_size = 800
+        testParent.requestResponses = [innerRefusal(), liveSuccess()]
+
+        when:
+        driver.setAutoMode("efficient", 600)
+
+        then:
+        testParent.allRequests[0].data.room_size == 600
+        state.room_size == 800
+        testLog.errors.any { it.contains("Auto preference write failed: efficient") }
     }
 }

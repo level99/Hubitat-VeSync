@@ -162,6 +162,35 @@ class LevoitClassic300SSpec extends HubitatSpec {
     }
 
     // -------------------------------------------------------------------------
+    // Read-path mode normalization: firmware auto aliases -> "auto" (family parity)
+    // -------------------------------------------------------------------------
+
+    def "applyStatus normalizes firmware mode '#raw' to '#expected' on the mode attribute and state"() {
+        given:
+        settings.descriptionTextEnable = true
+        def fixture = loadYamlFixture("Classic300S.yaml")
+        def deviceData = new LinkedHashMap(fixture.responses.device_on_manual_speed5 as Map)
+        deviceData.mode = raw
+        def status = v2StatusEnvelope(deviceData)
+
+        when:
+        driver.applyStatus(status)
+
+        then:
+        lastEventValue("mode") == expected
+        state.mode == expected
+        (lastEventValue("info") as String).contains("Mode: ${expected}")
+
+        where:
+        raw        | expected
+        "humidity" | "auto"
+        "autoPro"  | "auto"
+        "auto"     | "auto"
+        "sleep"    | "sleep"
+        "manual"   | "manual"
+    }
+
+    // -------------------------------------------------------------------------
     // Happy path: full applyStatus from fixture
     // -------------------------------------------------------------------------
 

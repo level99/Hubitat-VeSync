@@ -136,8 +136,90 @@ def _apply_exemptions(findings: list, exemption_set: set, repo_root: Path) -> tu
 # Load config
 # ---------------------------------------------------------------------------
 
+# Keys a gitignored local overlay may contribute. An overlay may only ADD to
+# privacy enforcement lists, so a local run is stricter than CI (it enforces
+# private values CI never sees) and never looser. It may not add exemptions,
+# allow-patterns, or change any other rule's configuration; any other key is
+# warned about and ignored.
+OVERLAY_MERGE_KEYS = ('blocked_domains', 'blocked_terms')
+
+
+def local_overlay_path(config_path: Path) -> Path:
+    """Sibling overlay for a config file: lint_config.yaml -> lint_config.local.yaml."""
+    return config_path.with_name(f"{config_path.stem}.local{config_path.suffix}")
+
+
 def load_config(config_path: Path) -> dict:
-    """Load YAML config, falling back to empty dict if pyyaml unavailable."""
+    """Load the public config, then merge the gitignored local overlay if present.
+
+    The overlay (``<stem>.local.yaml`` beside the config) holds values that must
+    be enforced locally but never published, such as the maintainer's private
+    domains. Only keys in OVERLAY_MERGE_KEYS are merged (list union, public
+    entries first); any other overlay key is reported on stderr and ignored. A
+    missing overlay is the normal case for a contributor clone.
+
+    An overlay that exists but cannot be used (YAML parse error, not a mapping,
+    empty, or a merge key that is not a list of non-empty strings) exits lint
+    non-zero naming the file: carrying on would silently drop the local
+    enforcement the file exists to provide.
+    """
+    config = _load_yaml_file(config_path)
+    # Rules that validate a public value name the file it came from.
+    config['_config_path'] = str(config_path)
+    overlay_path = local_overlay_path(config_path)
+    if overlay_path.exists():
+        # Lets a rule tell "no overlay" (silent) from "overlay with nothing for me" (WARN).
+        config['_local_overlay'] = str(overlay_path)
+        overlay = _load_overlay_strict(overlay_path)
+        # The overlay's own top-level keys (merged or not), so a rule can tell a
+        # misspelled key for it from an overlay that never meant to configure it.
+        config['_local_overlay_keys'] = [str(k) for k in overlay.keys()]
+        for key, value in overlay.items():
+            if key not in OVERLAY_MERGE_KEYS:
+                print(f"[WARN] {overlay_path.name}: key {key!r} is not overlay-mergeable; ignored",
+                      file=sys.stderr)
+                continue
+            if not isinstance(value, list) or not all(isinstance(v, str) and v.strip() for v in value):
+                _overlay_fail(overlay_path, f"{key!r} must be a list of non-empty strings, "
+                                            f"got {type(value).__name__}: {value!r}")
+            public = config.get(key)
+            if public is not None and not isinstance(public, list):
+                # A malformed public value (e.g. a bare string, which list() would split
+                # into letters) is left as-is for the owning rule to report as a FAIL.
+                continue
+            merged = list(public or [])
+            for item in value:
+                if item not in merged:
+                    merged.append(item)
+            config[key] = merged
+    return config
+
+
+def _overlay_fail(overlay_path: Path, problem: str):
+    raise SystemExit(
+        f"[ERROR] local lint overlay {overlay_path}: {problem}. Fix or delete the file; "
+        f"lint will not run with its private entries silently dropped."
+    )
+
+
+def _load_overlay_strict(overlay_path: Path) -> dict:
+    """Parse the local overlay, exiting non-zero on any problem instead of returning {}."""
+    try:
+        import yaml
+    except ImportError:
+        _overlay_fail(overlay_path, "pyyaml is not available to read it")
+    try:
+        with open(overlay_path, encoding='utf-8') as f:
+            overlay = yaml.safe_load(f)
+    except (OSError, yaml.YAMLError) as e:
+        _overlay_fail(overlay_path, f"cannot be read or parsed ({e})")
+    if not isinstance(overlay, dict) or not overlay:
+        _overlay_fail(overlay_path, "must be a non-empty YAML mapping (e.g. blocked_domains: [...])")
+    return overlay
+
+
+def _load_yaml_file(config_path: Path) -> dict:
+    """Load one YAML config file, falling back to empty dict if pyyaml unavailable."""
     if not config_path.exists():
         return {}
     try:
@@ -190,6 +272,8 @@ def _collect_per_file_rules():
         bare_bool_flag_eq,
         temperature_scale_emit,
         sandbox_forbidden_calls,
+        lib_hook_contract,
+        bp29_emit_after_write,
     )
     rules = []
     for module in [
@@ -221,6 +305,8 @@ def _collect_per_file_rules():
         bare_bool_flag_eq,
         temperature_scale_emit,
         sandbox_forbidden_calls,
+        lib_hook_contract,
+        bp29_emit_after_write,
     ]:
         rules.extend(module.ALL_RULES)
     return rules
@@ -228,13 +314,22 @@ def _collect_per_file_rules():
 
 def _collect_repo_level_rules():
     """Return list of (check_fn, needs_repo_root) for repo-wide checks."""
-    from lint_rules import manifest_consistency, doc_sync, version_lockstep, readme_devices_sync, whitelist_parity
+    from lint_rules import (manifest_consistency, doc_sync, version_lockstep, readme_devices_sync,
+                            whitelist_parity, docverify, spec_vacuity, spec_empty, blocked_terms,
+                            pii_scan, dtype_registry, readme_lib_parity)
     return [
+        pii_scan.check_rule16_blocked_domains_shape,
+        blocked_terms.check_rule62_blocked_terms,
         manifest_consistency.check_rule18_manifest_consistency,
         doc_sync.check_rule19_doc_sync,
         version_lockstep.check_rule20_version_lockstep,
         readme_devices_sync.check_rule21_readme_devices_sync,
         whitelist_parity.check_rule22_whitelist_parity,
+        docverify.check_rule59_docverify,
+        spec_vacuity.check_rule60_spec_vacuity,
+        spec_empty.check_rule61_spec_empty,
+        dtype_registry.check_rule64_dtype_registry,
+        readme_lib_parity.check_rule65_readme_lib_parity,
     ]
 
 
@@ -291,6 +386,7 @@ def collect_files(paths: list[Path], repo_root: Path) -> list[Path]:
 
 def lint_file(path: Path, rules: list, config: dict, repo_root: Path) -> list[dict]:
     """Run all per-file rules against a single file. Returns list of findings."""
+    from lint_rules._helpers import repo_relative
     try:
         raw_text = path.read_text(encoding='utf-8', errors='replace')
     except (OSError, IOError) as e:
@@ -298,7 +394,7 @@ def lint_file(path: Path, rules: list, config: dict, repo_root: Path) -> list[di
             "severity": "WARN",
             "rule_id": "LINT_READ_ERROR",
             "title": f"Cannot read file: {e}",
-            "file": str(path.relative_to(repo_root)).replace('\\', '/'),
+            "file": repo_relative(path, repo_root),
             "line": 0,
             "context": "",
             "why": "Lint tool cannot read this file.",
@@ -327,7 +423,7 @@ def lint_file(path: Path, rules: list, config: dict, repo_root: Path) -> list[di
                 "severity": "WARN",
                 "rule_id": "LINT_RULE_ERROR",
                 "title": f"Rule {rule_fn.__name__} crashed: {e}",
-                "file": str(path.relative_to(repo_root)).replace('\\', '/'),
+                "file": repo_relative(path, repo_root),
                 "line": 0,
                 "context": "",
                 "why": "Bug in the lint rule itself — please report.",
@@ -443,12 +539,16 @@ def main():
     )
     parser.add_argument(
         '--config', type=Path,
-        help="Path to lint_config.yaml (default: tests/lint_config.yaml next to this script).",
+        help="Path to lint_config.yaml (default: tests/lint_config.yaml next to this script). "
+             "A gitignored <stem>.local.yaml beside it is merged if present.",
     )
     args = parser.parse_args()
 
-    # Locate repo root (parent of tests/)
-    script_dir = Path(__file__).parent
+    # Locate repo root (parent of tests/). Resolved, because collect_files() resolves every
+    # scanned path: on Windows a mapped drive (Z:\...) resolves to its UNC target
+    # (\\server\share\...), and an unresolved root would then not contain the resolved files,
+    # so every `path.relative_to(repo_root)` in the rules would raise ValueError.
+    script_dir = Path(__file__).resolve().parent
     repo_root = script_dir.parent
 
     # Add tests/ to sys.path so lint_rules imports work

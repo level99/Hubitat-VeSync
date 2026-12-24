@@ -4,7 +4,8 @@
 #   - A driver file is renamed (update frozen_driver_names — but see Bug Pattern #9 first)
 #   - A new driver is added (add to frozen_driver_names after it ships and has a stable name)
 #   - PII allow-patterns need updating (e.g. a readme example uses a placeholder IP)
-#   - A personal domain needs to be added to or removed from the block list
+#   - A placeholder domain in the public block list needs changing (real private
+#     domains and blocked_terms go in the gitignored tests/lint_config.local.yaml overlay)
 #   - A known design exception needs to be recorded (use exemptions below — never silent)
 
 
@@ -71,16 +72,39 @@ pii_allow_patterns:
 # Rule 16: PII scan — blocked personal domains
 # ---------------------------------------------------------------------------
 # Domains on this list are flagged as personal domain references if found in
-# any committed file. Add domains that belong to the maintainer's personal
-# network or other private infrastructure.
+# any committed file.
 #
-# Format: exact domain or wildcard subdomain prefix (*.example.com matches
-# anything.example.com). Case-insensitive.
+# Keep this public list free of real private domains: naming a private domain
+# here publishes it. Put private entries in tests/lint_config.local.yaml
+# instead (gitignored; same `blocked_domains:` key). lint.py merges the
+# overlay's list into this one when the file exists; a clone without it simply
+# enforces the public list.
+#
+# Format: exact domain or wildcard subdomain prefix (*.example.internal matches
+# anything.example.internal). Case-insensitive.
 
 blocked_domains: []
-# Example (add if needed):
-#   - "*.wep.net"
+# Example shape (placeholders only):
+#   - "*.example.internal"
 #   - "myhub.local"
+
+
+# ---------------------------------------------------------------------------
+# RULE62: blocked install-specific terms
+# ---------------------------------------------------------------------------
+# Terms flagged in every committable file (tracked, or untracked and not
+# gitignored): device labels, names inside them, real hub device/driver/app ids.
+# Matched case-insensitively as whole words/phrases (an id "9999" does not match
+# inside "99991").
+#
+# This public list stays EMPTY: every real term is private by nature and goes
+# in the gitignored tests/lint_config.local.yaml under the same key. It must be a
+# YAML list (with dashes); a bare string is a lint FAIL, not a term.
+
+blocked_terms: []
+# Example shape (placeholders only — put real entries in the local overlay):
+#   - "<device label>"
+#   - "<hub device id>"
 
 
 # ---------------------------------------------------------------------------

@@ -36,8 +36,10 @@
  *       LV600S A602S LUH-A602S-*, Dual 200S LUH-D301S-*):
  *      - Switch: {powerSwitch: int, switchIdx: 0} NOT {enabled: bool, id: 0}
  *      - Mode: {workMode: value} NOT {mode: value}
- *      - Mist level: API method 'virtualLevel' (NOT 'setVirtualLevel'), payload
- *        {levelIdx: 0, virtualLevel: N, levelType: 'mist'} NOT {id, level, type}
+ *      - Mist level: API method 'setVirtualLevel', payload
+ *        {levelIdx: 0, virtualLevel: N, levelType: 'mist'} NOT {id, level, type}.
+ *        pyvesync <=3.4.2 sent method 'virtualLevel', which the cloud rejects
+ *        (fixed upstream in pyvesync 3.5.1, PR #566).
  *      - Target humidity: {targetHumidity: N} top-level camelCase NOT nested
  *        {configuration: {auto_target_humidity: N}} snake_case
  *      - Display: {screenSwitch: int} NOT {state: bool}
@@ -96,7 +98,7 @@ metadata {
         namespace: "NiklasGustafsson",
         author: "Dan Cox (community fork)",
         description: "[PREVIEW v2.3] Levoit OasisMist 1000S (LUH-M101S-WUS/-WUSR/-WEUR) — mist 1-9, target humidity 30-80%, auto/sleep/manual modes, auto-stop, display; WEUR adds nightlight (runtime-gated). pyvesync VeSyncHumid1000S class; V2-style payloads (powerSwitch/workMode/virtualLevel). No warm mist.",
-        version: "2.10",
+        version: "2.11",
         documentationLink: "https://github.com/level99/Hubitat-VeSync")
     {
         capability "Switch"
@@ -149,6 +151,10 @@ metadata {
 // VeSyncHumid1000S toggle_switch: {powerSwitch: int(toggle), switchIdx: 0}
 // Different from VeSyncHumid200300S which uses {enabled: bool, id: 0}
 Map powerPayload(boolean on){ [powerSwitch: on ? 1 : 0, switchIdx: 0] }
+// LevoitHumidifier hook: state keys kept across Save Preferences (updated() clears the rest).
+List preservedStateKeys(){ [] }
+// LevoitHumidifier hook after a successful power write: nothing else changes with power here.
+void afterPowerWrite(boolean on){ }
 
 // toggle: provided by #include level99.LevoitHumidifier
 
@@ -169,10 +175,7 @@ def setMode(mode){
     // out-of-window re-request always fires, so a drifted cloud state stays correctable from
     // Hubitat (see isDuplicateWrite). The turningOn/powerOnPending guard keeps an in-flight
     // power-on's establishment write from being suppressed. Layers 1+2 are the primary storm fix.
-    if (!state.turningOn && !state.powerOnPending && isDuplicateWrite("mode", m)) {
-        logDebug "setMode: identical mode write within dedup window (storm duplicate); skipping"
-        return false
-    }
+    if (stormDuplicate("mode", m, "setMode")) return false
     def resp = hubBypass("setHumidityMode", [workMode: m], "setHumidityMode(${m})")
     if (httpOk(resp)) {
         state.mode = m
@@ -185,9 +188,12 @@ def setMode(mode){
 }
 
 // ---------- Mist level ----------
-// VeSyncHumid1000S set_mist_level: API method 'virtualLevel' (NOT 'setVirtualLevel'),
+// VeSyncHumid1000S set_mist_level: API method 'setVirtualLevel',
 // payload {levelIdx: 0, virtualLevel: N, levelType: 'mist'}.
-// Different field names from VeSyncHumid200300S ({id, level, type}) and different method name.
+// pyvesync <=3.4.2 sent method 'virtualLevel', which the VeSync cloud rejects, so the write
+// always failed; fixed upstream in pyvesync 3.5.1 (PR #566). Note 'virtualLevel' is still the
+// correct payload/response FIELD name -- only the method name was wrong.
+// Different field names from VeSyncHumid200300S ({id, level, type}).
 def setMistLevel(level){
     logDebug "setMistLevel(${level})"
     if (!requireNotNull(level, "setMistLevel")) return
@@ -198,13 +204,13 @@ def setMistLevel(level){
     if (lvl <= 0) { off(); return }
     Integer clamped = Math.max(1, Math.min(9, lvl))
     ensureSwitchOn()
-    def resp = hubBypass("virtualLevel", [levelIdx: 0, virtualLevel: clamped, levelType: "mist"], "virtualLevel(mist,${clamped})")
+    def resp = hubBypass("setVirtualLevel", [levelIdx: 0, virtualLevel: clamped, levelType: "mist"], "setVirtualLevel(mist,${clamped})")
     if (httpOk(resp)) {
         state.mistLevel = clamped
         device.sendEvent(name:"mistLevel", value: clamped)
         logInfo "Mist level: ${clamped}"
     } else {
-        reportWriteError("Mist level write failed: ${clamped}", [method:"virtualLevel"])
+        reportWriteError("Mist level write failed: ${clamped}", [method:"setVirtualLevel"])
     }
 }
 
@@ -293,7 +299,10 @@ def setNightlight(onOff, brightness = null){
     } else {
         // Brightness control -- use setLightStatus (pyvesync set_nightlight_brightness path)
         br = Math.max(0, Math.min(100, br))
-        if (nl == "off") br = 0
+        // BP25: derive canonical on/off via the same helper the toggle path uses, so a truthy-variant
+        // or garbage off arg ("false", "0", "no", "disable") with a positive brightness cannot invert
+        // into an ON write. A literal `nl == "off"` check only caught the exact string "off".
+        if (canonOnOff(nl) != "on") br = 0
         Integer nlSwitch = (br > 0) ? 1 : 0
         def resp = hubBypass("setLightStatus", [brightness: br, nightLightSwitch: nlSwitch], "setLightStatus(brightness=${br})")
         if (httpOk(resp)) {

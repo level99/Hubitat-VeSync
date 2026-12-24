@@ -78,8 +78,31 @@ def make_finding_for_path(severity, rule_id, title, path, rel_base, lineno, line
         The file's raw source lines (same as ``make_finding``'s ``raw_lines``).
     All other parameters: identical to ``make_finding``.
     """
-    file_rel = str(path.relative_to(rel_base)).replace('\\', '/')
+    file_rel = repo_relative(path, rel_base)
     return make_finding(severity, rule_id, title, file_rel, lineno, lines, why, fix)
+
+
+def repo_relative(path, repo_root) -> str:
+    """
+    ``path`` relative to ``repo_root`` as a forward-slash string, robust to the two
+    being spelled differently.
+
+    On Windows a mapped drive (``Z:\\...``) and its UNC target (``\\\\server\\share\\...``)
+    name the same directory, and ``Path.resolve()`` returns the UNC spelling, so a
+    resolved file path is not "under" an unresolved root and ``relative_to`` raises
+    ``ValueError``. Try the paths as given, then both resolved; if they still do not
+    nest (the file really lies outside the repo), return the path itself in posix form
+    rather than crashing the lint run.
+    """
+    path, repo_root = Path(path), Path(repo_root)
+    try:
+        return path.relative_to(repo_root).as_posix()
+    except ValueError:
+        pass
+    try:
+        return path.resolve().relative_to(repo_root.resolve()).as_posix()
+    except (ValueError, OSError):
+        return path.as_posix()
 
 
 def make_finding_for_file(severity, rule_id, title, file_str, lineno, context, why, fix):
@@ -123,6 +146,34 @@ def make_finding_for_file(severity, rule_id, title, file_str, lineno, context, w
         'why': why,
         'fix': fix,
     }
+
+
+# ---------------------------------------------------------------------------
+# String-list config values (blocked_domains, blocked_terms)
+# ---------------------------------------------------------------------------
+
+def malformed_string_list(raw):
+    """None if `raw` is absent or a list of non-empty strings, else a description.
+
+    A bare string must never be iterated as a list: "Zebra Lamp" or "*.x.invalid"
+    would become one-character patterns that match nearly every line."""
+    if raw is None:
+        return None
+    if not isinstance(raw, list):
+        return f"must be a YAML list of strings, got {type(raw).__name__}: {raw!r}"
+    bad = [t for t in raw if not (isinstance(t, str) and t.strip())]
+    if bad:
+        return f"must hold only non-empty strings, got {bad!r}"
+    return None
+
+
+def config_file_label(config: dict, repo_root: Path) -> str:
+    """Repo-relative path of the config file lint loaded (lint.load_config records it)."""
+    cfg = config.get('_config_path') or "tests/lint_config.yaml"
+    try:
+        return Path(cfg).resolve().relative_to(Path(repo_root).resolve()).as_posix()
+    except ValueError:
+        return str(cfg)
 
 
 # ---------------------------------------------------------------------------

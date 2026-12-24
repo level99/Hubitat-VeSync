@@ -42,12 +42,13 @@ Hubitat-VeSync/
 │   ├── LevoitTowerFan.groovy             ← v2.1 fan (single-axis oscillation)
 │   ├── LevoitPedestalFan.groovy          ← v2.1 fan (2-axis oscillation, range)
 │   ├── LevoitGeneric.groovy              ← fall-through diagnostic driver
+│   ├── Levoit*Lib.groovy                 ← shared libraries (`#include level99.<Name>`); README.md's manual-install table lists each one
 │   ├── Notification Tile.groovy          ← optional dashboard helper
 │   └── readme.md                          ← per-driver event/attribute reference
 ├── src/test/groovy/drivers/              ← Spock unit-test specs (one per driver)
 ├── tests/
 │   ├── lint.py                            ← static lint orchestrator
-│   ├── lint_rules/                        ← 47 pluggable rules (BP1-30, RULE15-57)
+│   ├── lint_rules/                        ← pluggable lint rules (BP-pattern + convention checks)
 │   ├── lint_config.yaml                   ← frozen_driver_names, exemptions
 │   └── fixtures/*.yaml                    ← captured pyvesync API responses
 ├── levoitManifest.json                    ← HPM package manifest
@@ -145,10 +146,10 @@ This is the most common substantive contribution. The flow is:
    - Fan → `LevoitTowerFan.groovy` (single-axis oscillation) or `LevoitPedestalFan.groovy` (2-axis with range)
 5. **Replace metadata, commands, and field parsing.** Preserve the load-bearing patterns (see "Conventions enforced..." section): the 3-signature `update()` pattern, the diagnostic raw-response log line, the pref-seed insertion, the envelope-peel loop on V2 drivers.
 6. **Update the parent driver** (`Drivers/Levoit/VeSyncIntegration.groovy`):
-   - `deviceType()` switch — recognize the new model code(s) and return the family label
-   - `getDevices()` `addChildDevice` branch — instantiate the new child driver
+   - `deviceType()` switch — recognize the new model code(s) and return the family label (the dtype token)
+   - `DTYPE_REGISTRY` — add **one** row: `"<DTYPE>" : ["<Driver name>", "<raw GitHub URL>", "<getXxxStatus poll method>"]`. This single row drives BOTH child creation (`addOrUpdateChild`) AND poll routing (`deviceMethodFor`), so the two can't drift apart. Lint RULE64 FAILs a row whose driver name differs from the file's `definition(name: ...)`, whose URL names a file that isn't in `Drivers/Levoit/`, or whose poll method the parent doesn't route. That's the whole parent change for a normal single-child device — no per-device `addChildDevice` branch or separate routing edit any more. (Devices with a second child — like the Core 200S `-nl` night-light companion — stay explicit special cases in `updateDevices()`; the `GENERIC` fall-through is also explicit. Everything else goes through the registry.)
    - `isLevoitClimateDevice()` whitelist — add the prefix or literal name (lint rule 22 enforces parity with `deviceType()`)
-   - `updateDevices()` method routing — pick the right `getXxxStatus` API method per family if you're adding a new family (existing families auto-route)
+   - Only if the device needs a genuinely NEW API family (a `getXxxStatus` method that doesn't exist yet): add that method, then put its name in the registry row's poll-method column. Existing families (purifier / humidifier / tower-fan / pedestal-fan) just reuse their existing `getXxxStatus` in the row.
 7. **Update `tests/lint_config.yaml`** — add the new driver's filename + `definition(name: ...)` value to `frozen_driver_names` (lint rule 19; protects against future driver-name changes that would orphan user installs — Bug Pattern #9).
 8. **Update `levoitManifest.json`** — add a new `drivers` array entry with a fresh UUID v4 (any UUID generator works), the driver's `name` matching `definition(name: ...)`, namespace `NiklasGustafsson` (preserved from upstream), and the GitHub raw URL for the location.
 9. **Update `Drivers/Levoit/readme.md`** — add a new driver entry to the manual-install table and a per-device events table (lint rule 21 enforces drivers↔README sync).
@@ -177,12 +178,14 @@ This is the most common substantive contribution. The flow is:
 
 ### Adding a new shared library
 
-Most contributions extend an existing library (the table in *Codebase orientation* lists them). If you genuinely need a **new** shared library (`#include level99.<Name>`), four sync points must all land in the same PR — miss any one and either the Spock harness or end users' hubs break, often with a confusing `MissingMethodException` and no obvious cause:
+Most contributions extend an existing library (the manual-install table in [`README.md`](README.md) lists every one; lint RULE65 keeps that table equal to the files in `Drivers/Levoit/` that declare `library(`). If you genuinely need a **new** shared library (`#include level99.<Name>`), these sync points must all land in the same PR — miss any one and either the Spock harness, lint, or end users' hubs break, often with a confusing `MissingMethodException` and no obvious cause:
 
 1. **`library(...)` `name:` drops the `Lib` filename suffix.** Filename `LevoitFooLib.groovy` declares `name: "LevoitFoo"`, so drivers write `#include level99.LevoitFoo`. A mismatch breaks compile.
 2. **Register the resolver in `src/test/groovy/support/HubitatSpec.groovy` → `resolveLibraryFile()`.** Add a `case "level99.LevoitFoo": return ...` mapping the include name to the on-disk file. The Spock harness inlines library bodies by textual paste at parse time; **without the case it silently can't find the lib, and every spec covering a driver that `#include`s it fails with `MissingMethodException`.** The resolver fail-fasts with a clear `no resolver for #include level99.LevoitFoo` message when a case is missing — that message is your cue to add one. (There is no automatic discovery; the case list is hand-maintained on purpose.)
 3. **Add the file to `tools/build-bundle.py`'s `LIBS` list.** The list drives the HPM bundle ZIP. Without the entry, end users won't get the lib via HPM and `#include` resolution fails on their hubs after an update.
 4. **Confirm `levoitManifest.json` `bundles[]` covers it.** The cut-release procedure BLOCKS if any `*Lib.groovy` isn't bundled. Usually one bundle holds all libs, so an existing bundle already covers it — but verify.
+5. **Add a row to the manual-install library table in [`README.md`](README.md)** (`| `LevoitFooLib.groovy` | `level99.LevoitFoo` |`). A manual (non-HPM) install pastes exactly the libraries that table lists, so a missing row makes every driver that `#include`s the new library fail to save. Lint RULE65 FAILs until the table matches the files in `Drivers/Levoit/` that declare `library(`.
+6. **Declare its host-hook contract in `tests/lint_rules/lib_hook_contract.py` → `LIB_CONTRACTS`**: the libraries it is written against (`requires_libs`) and the host hooks it calls (`hooks`, with the argument count). Lint RULE58 FAILs a library without a row, derives the hooks from what the library actually calls and FAILs on any difference, and then holds every driver that includes it to defining those hooks.
 
 Library source files also have a parser quirk: keep file-scope commentary minimal (see the **BP20** rows in the conventions table — `/* */` blocks *and* dense `//` blocks before the `library(...)` declaration can trip Hubitat's library parser into a silent save failure). Put rationale in CONTRIBUTING / the BP catalog, not the library source.
 
@@ -258,7 +261,7 @@ The catalog itself lives in **`docs/BUG-PATTERNS.md`** (the single source of tru
 
 ## Conventions enforced by lint/tests
 
-The Spock harness + 47 lint rules catch a long tail of regressions. Most of these you don't need to memorize — you'll trip them, read the finding, fix. But a few are worth knowing up-front because they shape how a driver is written.
+The Spock harness + the lint rules catch a long tail of regressions. Most of these you don't need to memorize — you'll trip them, read the finding, fix. But a few are worth knowing up-front because they shape how a driver is written.
 
 ### High-leverage conventions
 
@@ -355,7 +358,7 @@ Two real instances where self-report failed and mechanical proof would have caug
 
 ### Bug-pattern catalog references
 
-The canonical bug-pattern catalog lives in **`docs/BUG-PATTERNS.md`** (BP1–BP29: symptom, root cause, fix scope, canonical fix, lint rule, regression coverage) — the single source of truth. Lint rules and Spock specs cite these numbers in finding/test-name strings; when you see `BP9` in a finding, that's catalog entry #9 (driver-name change orphan). **Read `docs/BUG-PATTERNS.md` before writing a new driver** — BP1 (3-signature `update()`), BP4 (V2-API field names), and BP12 (pref-seed) in particular shape how every driver is structured.
+The canonical bug-pattern catalog lives in **`docs/BUG-PATTERNS.md`** (symptom, root cause, fix scope, canonical fix, lint rule, regression coverage) — the single source of truth. Lint rules and Spock specs cite these numbers in finding/test-name strings; when you see `BP9` in a finding, that's catalog entry #9 (driver-name change orphan). **Read `docs/BUG-PATTERNS.md` before writing a new driver** — BP1 (3-signature `update()`), BP4 (V2-API field names), and BP12 (pref-seed) in particular shape how every driver is structured.
 
 ### Exemptions
 
@@ -365,15 +368,18 @@ Some lint rules have legitimate per-file exemptions — e.g., `LevoitCore200S Li
 
 The "Setting up your dev environment" section covered the cold-start commands. This section goes deeper.
 
-### Run a single Spock spec
+### Test tiers (the edit loop)
 
-`./gradlew test` runs everything (~3s warm). To target one driver's specs:
+Run the cheapest tier that covers what you changed:
 
-```bash
-./gradlew test --tests "drivers.LevoitClassic300SSpec"
-```
+- **Lint** — `uv run --python 3.12 tests/lint.py --strict`. Structural / convention / BP-shape checks, no JVM. Run on every save.
+- **One driver's spec** — `./gradlew test --tests "drivers.LevoitCore200SSpec"`. For iterating on a single leaf driver. Use the spec class name (the `.groovy` filename without extension); add a second glob to filter methods: `--tests "drivers.LevoitClassic300SSpec.setMistLevel*"`.
+- **Full suite** — `./gradlew test` (add `--no-daemon` for ship-gate / CI parity / after a rebase).
 
-Use the spec class name (matches the `.groovy` filename without extension). Add `--tests "drivers.LevoitClassic300SSpec.setMistLevel*"` to filter to specific test methods within the spec (`*` is a glob).
+Two things decide the tier:
+
+- **Match the filter to the blast radius.** `--tests "*Core200S*"` covers a *leaf* driver edit. Editing a **shared library** (`*Lib.groovy`) affects every driver that `#include`s it — widen the filter to all dependents (e.g. `--tests "*Core*"` for a `LevoitCorePurifierLib` change) or run the full suite. A green single-spec run after a lib edit is false comfort.
+- **Daemon vs `--no-daemon`.** The Gradle daemon amortizes JVM/config startup across edit-loop runs, so it's the right default for interactive iteration. The ship-gate, CI, and the tester agent keep `--no-daemon` for reliability — a stale daemon can return ghost results after a code change (`./gradlew --stop` clears it). Both agree on results.
 
 ### Reading Spock failures
 
@@ -407,7 +413,7 @@ Each finding includes:
 - **File-system case sensitivity.** Linux CI is case-sensitive; Windows/macOS dev machines often aren't. A driver file named `LevoitClassic300s.groovy` (lowercase `s`) will pass on a Mac and fail on Linux CI. Match the canonical capitalization in the manifest.
 - **Line endings.** `.gitattributes` enforces LF for `.groovy` and `.py` files. If your editor inserts CRLF, lint may complain. Re-clone with proper Git config (`git config core.autocrlf input`) or run `git add --renormalize .` to fix.
 - **Stale Gradle daemon.** If `./gradlew test` hangs or returns ghost results after a code change, `./gradlew --stop` then re-run.
-- **Driver-only changes can false-pass `./gradlew test` (use `--rerun-tasks`).** The Spock harness reads driver/lib `.groovy` files at *runtime* (resolved by `HubitatSpec`), so they are not Gradle compile inputs. If you change ONLY driver/lib source (no `.groovy` change under `src/test/`), Gradle may judge the `test` task `UP-TO-DATE` and skip it, silently reusing the previous run's results — a false GREEN. This bites hardest in a both-ways revert (revert a driver fix, run `./gradlew test`, see green because nothing re-ran). Force execution with `./gradlew test --rerun-tasks` whenever you're validating a driver/lib-only change — especially the "fails when the fix is reverted" leg of an empirical both-ways proof. (Editing a spec or fixture under `src/test/` makes the task non-`UP-TO-DATE` on its own, so the bare command is fine then.)
+- **Driver/lib/fixture edits are tracked by `./gradlew test` — no `--rerun-tasks` needed.** The Spock harness reads driver/lib `.groovy` and pyvesync fixtures at *runtime* (resolved by `HubitatSpec`), so they are not Gradle *compile* inputs — but `build.gradle` declares `Drivers/Levoit/**/*.groovy` and `tests/fixtures/**` as `test`-task inputs, so Gradle's up-to-date check sees a content change and re-executes the tests WITHOUT recompiling the specs (and correctly reports `UP-TO-DATE` when nothing changed). A bare `./gradlew test` is therefore correct for a both-ways revert of a driver/lib-only change. Caveat: Gradle fingerprints by **content hash**, so a bare `touch` (mtime only) won't invalidate — a real edit/revert is a content change and does. Keep `--rerun-tasks` only as a fallback if you ever see `BUILD SUCCESSFUL in <10s` on a run that should have re-executed (the signal that some runtime input isn't wired).
 - **`uv` first run is slow.** First invocation downloads Python 3.12 (~30s). Subsequent runs use the cached interpreter (~5s).
 
 ### CI matches local exactly
@@ -458,7 +464,7 @@ RULE38 flags pipeline-internal labels (`T21-A`, `Tier 22`, `Sweep #14`, `PR #167
 
 Bug Pattern catalog citations (`Bug Pattern #N`, `BP24`, `RULE37`) are fine in comments — those are durable catalog identifiers, not process tokens.  External-provenance references (pyvesync PR/issue citations, HA integration notes, NiklasGustafsson upstream refs) are explicitly allowed by RULE38 and must not be changed.
 
-RULE38 scans `Drivers/Levoit/` and `tests/`.  Spock specs under `src/test/groovy/` are **not** scanned by canonical `lint --strict` (adding that path causes false-positive cascades from RULE20).  Process-token scrubbing of Spock specs is enforced by design-lane sweep discipline and pre-flight review — not by this rule.
+RULE38 scans `Drivers/Levoit/` and `tests/`.  The **per-file** lint rules do NOT scan Spock specs under `src/test/groovy/` — adding that path to the per-file collection cascades false positives from rules like RULE20 (per-driver version lockstep), so specs are excluded there.  The **repo-level** spec rules RULE60 (spec-vacuity) and RULE61 (empty-spec) DO scan `src/test/groovy/`: they glob that tree themselves for structural checks, which is exactly why they're registered as repo-level rules rather than per-file ones.  Process-token scrubbing of Spock specs remains enforced by design-lane sweep discipline and pre-flight review — not by RULE38.
 
 One further RULE38 boundary: QA-style finding enumeration in driver `//` comments — `// - Issue N:`, `// (Issues N, M)`, `// Pattern N:` — IS a this-fork process token and must be scrubbed in pre-flight, but is deliberately **not** RULE38-detected on `.groovy` files (the no-`#` `Issue N` form is indistinguishable from natural-language "issue" as a noun in driver source; catching it would require a Groovy external-provenance allowlist to avoid false-positives on legitimate no-`#` upstream citations).  Scrub it manually — the design-lane sweep is the enforcing mechanism for this form, not `lint --strict`.
 

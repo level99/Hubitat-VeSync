@@ -177,6 +177,11 @@ def _is_onoff_emitting(body: str) -> bool:
             # Canonical truthy-ternary pattern: X = (... ? "on" : "off").
             if re.search(r'\?\s*"on"\s*:\s*"off"', rhs):
                 return True
+            # BP25 helper form: X = canonOnOff(...), which returns only "on" or "off".
+            # Without it a setter whose payload is not `? 1 : 0` (e.g. a boolean body)
+            # matched no shape and was never checked for its BP24 comment.
+            if re.match(r'canonOnOff\s*\(', rhs):
+                return True
     return False
 
 

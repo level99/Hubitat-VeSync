@@ -24,7 +24,7 @@ import support.TestParent
  *   Mode read-path   -- 'autoPro' normalizes to user-facing 'auto'
  *                    -- 'auto' and 'humidity' also normalize defensively (firmware variance)
  *   Mist API method  -- setMistLevel(2) sends API method 'setVirtualLevel'
- *                    -- NOT 'virtualLevel' (OasisMist 1000S uses 'virtualLevel')
+ *                    -- NOT 'virtualLevel' (a method name the VeSync cloud rejects)
  *   Mist payload     -- {levelIdx:0, virtualLevel:2, levelType:'mist'}
  *                    -- NOT {id, level, type} (VeSyncHumid200300S old API)
  *   Mist range       -- clamps to 1-2 (Sprout is 2-level hardware; NOT 1-9)
@@ -525,6 +525,10 @@ class LevoitSproutHumidifierSpec extends HubitatSpec {
     // -------------------------------------------------------------------------
 
     def "setNightlight('on') with no args sends setLightStatus {brightness:100, colorTemperature:3500, nightLightSwitch:1}"() {
+        given: "no brightness is known yet (fresh state and device per feature)"
+        assert state.nightlightLastBrightness == null
+        assert testDevice.currentValue("nightlightBrightness") == null
+
         when:
         driver.setNightlight("on")
 
@@ -532,8 +536,8 @@ class LevoitSproutHumidifierSpec extends HubitatSpec {
         def call = testParent.allRequests.find { it.method == "setLightStatus" }
         call != null
         call.data.nightLightSwitch == 1
-        call.data.brightness       > 0     // default 100 when on + no brightness arg
-        call.data.containsKey("colorTemperature")  // must include colorTemperature
+        call.data.brightness       == 100   // default when on + no brightness arg + none known
+        call.data.colorTemperature == 3500
         // Must NOT call setNightLight (that's purifier)
         testParent.allRequests.find { it.method == "setNightLight" } == null
     }
@@ -550,15 +554,173 @@ class LevoitSproutHumidifierSpec extends HubitatSpec {
         call.data.nightLightSwitch == 1
     }
 
-    def "setNightlight('off') sends {brightness:0, nightLightSwitch:0}"() {
+    // Off keeps the brightness (pyvesync 3.5.1 _set_nightlight_state): off sends
+    // nightLightSwitch:0 with the last known brightness, or 100 when none is known;
+    // "on" with no brightness restores it. Fixture: tests/pyvesync-fixtures/LEH-B381S.yaml
+    // turn_off_nightlight = {brightness:100, colorTemperature:3500, nightLightSwitch:0}.
+
+    def "setNightlight('off') with no known brightness sends {brightness:100, colorTemperature:3500, nightLightSwitch:0}"() {
         when:
         driver.setNightlight("off")
 
         then:
         def call = testParent.allRequests.find { it.method == "setLightStatus" }
         call != null
-        call.data.brightness       == 0
+        call.data.brightness       == 100
+        call.data.colorTemperature == 3500
         call.data.nightLightSwitch == 0
+        lastEventValue("nightlightOn") == "off"
+    }
+
+    def "setNightlight('off') sends the last brightness with nightLightSwitch:0, not brightness 0"() {
+        given: "the nightlight is on at brightness 40"
+        driver.setNightlight("on", 40)
+        testParent.allRequests.clear()
+
+        when:
+        driver.setNightlight("off")
+
+        then:
+        def call = testParent.allRequests.find { it.method == "setLightStatus" }
+        call != null
+        call.data.nightLightSwitch == 0
+        call.data.brightness       == 40
+        lastEventValue("nightlightBrightness") == 40
+    }
+
+    def "setNightlight off then on with no brightness restores the prior brightness"() {
+        given: "the nightlight is on at brightness 30, then switched off"
+        driver.setNightlight("on", 30)
+        driver.setNightlight("off")
+        testParent.allRequests.clear()
+
+        when:
+        driver.setNightlight("on")
+
+        then:
+        def call = testParent.allRequests.find { it.method == "setLightStatus" }
+        call != null
+        call.data.nightLightSwitch == 1
+        call.data.brightness       == 30
+    }
+
+    def "setNightlight on restores the cloud-reported brightness even after a poll reports brightness 0 while off"() {
+        given: "the cloud reports the light on at 80, then off with brightness 0"
+        driver.applyStatus([code: 0, result: [powerSwitch: 1, workMode: "manual",
+                                              nightLight: [nightLightSwitch: 1, brightness: 80, colorTemperature: 2700]]])
+        driver.applyStatus([code: 0, result: [powerSwitch: 1, workMode: "manual",
+                                              nightLight: [nightLightSwitch: 0, brightness: 0, colorTemperature: 2700]]])
+        testParent.allRequests.clear()
+
+        when:
+        driver.setNightlight("on")
+
+        then:
+        def call = testParent.allRequests.find { it.method == "setLightStatus" }
+        call != null
+        call.data.nightLightSwitch == 1
+        call.data.brightness       == 80
+    }
+
+    def "setNightlight('off', 60) sends and remembers the explicit brightness"() {
+        when:
+        driver.setNightlight("off", 60)
+        driver.setNightlight("on")
+
+        then:
+        def calls = testParent.allRequests.findAll { it.method == "setLightStatus" }
+        calls.size() == 2
+        calls[0].data.nightLightSwitch == 0
+        calls[0].data.brightness       == 60
+        calls[1].data.nightLightSwitch == 1
+        calls[1].data.brightness       == 60
+    }
+
+    def "a poll reporting the light off at a positive brightness does not overwrite the remembered level"() {
+        given: "the nightlight is set on at 40, then off"
+        driver.setNightlight("on", 40)
+        driver.setNightlight("off")
+
+        and: "the cloud then reports it off at brightness 100 (pyvesync's own off payload shape)"
+        driver.applyStatus([code: 0, result: [powerSwitch: 1, workMode: "manual",
+                                              nightLight: [nightLightSwitch: 0, brightness: 100, colorTemperature: 3500]]])
+        testParent.allRequests.clear()
+
+        and: "the polled attribute reads the remembered level while the light is off"
+        assert lastEventValue("nightlightBrightness") == 40
+
+        when:
+        driver.setNightlight("on")
+
+        then: "the attribute never showed the cloud's off-state 100 (the poll showed the remembered 40)"
+        !testDevice.events.findAll { it.name == "nightlightBrightness" }*.value.contains(100)
+
+        and: "the light comes back at 40, not 100"
+        def call = testParent.allRequests.find { it.method == "setLightStatus" }
+        call != null
+        call.data.nightLightSwitch == 1
+        call.data.brightness       == 40
+    }
+
+    def "a poll reporting the light off at brightness 0 keeps nightlightBrightness at the remembered level"() {
+        given: "the nightlight is set on at 40, then off"
+        driver.setNightlight("on", 40)
+        driver.setNightlight("off")
+
+        when: "the cloud reports it off at brightness 0"
+        driver.applyStatus([code: 0, result: [powerSwitch: 1, workMode: "manual",
+                                              nightLight: [nightLightSwitch: 0, brightness: 0, colorTemperature: 3500]]])
+
+        then: "the attribute shows the level it comes back at, not 0"
+        lastEventValue("nightlightOn")         == "off"
+        lastEventValue("nightlightBrightness") == 40
+    }
+
+    def "a poll reporting the light on emits the cloud brightness and remembers it"() {
+        given: "the nightlight was set on at 40"
+        driver.setNightlight("on", 40)
+
+        when: "the cloud reports it on at 70 (changed in the VeSync app)"
+        driver.applyStatus([code: 0, result: [powerSwitch: 1, workMode: "manual",
+                                              nightLight: [nightLightSwitch: 1, brightness: 70, colorTemperature: 3500]]])
+
+        then:
+        lastEventValue("nightlightBrightness") == 70
+        state.nightlightLastBrightness == 70
+    }
+
+    def "setNightlight('on') falls back to the nightlightBrightness attribute when state holds no level"() {
+        given: "state has no remembered level but the attribute reads 60 (e.g. upgraded from an older driver)"
+        assert state.nightlightLastBrightness == null
+        testDevice.sendEvent(name: "nightlightBrightness", value: 60)
+
+        when:
+        driver.setNightlight("on")
+
+        then:
+        def call = testParent.allRequests.find { it.method == "setLightStatus" }
+        call != null
+        call.data.nightLightSwitch == 1
+        call.data.brightness       == 60
+    }
+
+    def "Save Preferences (updated) keeps the remembered nightlight brightness"() {
+        given: "the nightlight was set on at 35"
+        driver.setNightlight("on", 35)
+        testParent.allRequests.clear()
+
+        and: "the attribute holds a different level, so only the preserved state can yield 35"
+        testDevice.sendEvent(name: "nightlightBrightness", value: 80)
+
+        when: "preferences are saved (updated() runs state.clear())"
+        driver.updated()
+        driver.setNightlight("on")
+
+        then:
+        state.nightlightLastBrightness == 35
+        def call = testParent.allRequests.find { it.method == "setLightStatus" }
+        call != null
+        call.data.brightness == 35
     }
 
     // -------------------------------------------------------------------------
@@ -587,9 +749,9 @@ class LevoitSproutHumidifierSpec extends HubitatSpec {
         when:
         driver.applyStatus([code: 0, result: deviceData])
 
-        then:
+        then: "an off light reported at brightness 0 shows the level it comes back at (100: none known yet)"
         lastEventValue("nightlightOn")         == "off"
-        lastEventValue("nightlightBrightness") == 0
+        lastEventValue("nightlightBrightness") == 100
     }
 
     // -------------------------------------------------------------------------
@@ -695,18 +857,23 @@ class LevoitSproutHumidifierSpec extends HubitatSpec {
         lastEventValue("nightlightOn") == "on"
     }
 
-    def "BP25: setNightlight('OFF') sends nightLightSwitch:0 and brightness:0 (BP25 regression guard)"() {
+    def "BP25: setNightlight('OFF') sends nightLightSwitch:0 (BP25 regression guard)"() {
+        // Off keeps the brightness (100 when none is known), so the switch value alone
+        // distinguishes off from on here.
         given:
         settings.descriptionTextEnable = false
 
         when:
         driver.setNightlight("OFF")
 
-        then: "setLightStatus sent with nightLightSwitch:0 (off) and brightness:0"
+        then: "setLightStatus sent with nightLightSwitch:0 (off) and the default brightness"
         def req = testParent.allRequests.find { it.method == "setLightStatus" }
         req != null
         req.data.nightLightSwitch == 0
-        req.data.brightness == 0
+        req.data.brightness == 100
+
+        and: "nightlightOn event emitted as 'off'"
+        lastEventValue("nightlightOn") == "off"
     }
 
     // -----------------------------------------------------------------------
@@ -833,7 +1000,50 @@ class LevoitSproutHumidifierSpec extends HubitatSpec {
         req.data.nightLightSwitch == 1
 
         where:
-        badBr << ["abc", "", true]
+        badBr << ["abc", true]
+    }
+
+    // A blank Rule Machine slot ("" or whitespace) is "not given", like null: the nightlight
+    // comes back at the remembered level, which it does not overwrite. It used to coerce to 0,
+    // take the 50 floor and store 50 as the remembered level.
+    def "setNightlight('on', '#blank') restores the remembered brightness and keeps it"() {
+        given: "the remembered level is 35"
+        settings.descriptionTextEnable = false
+        state.nightlightLastBrightness = 35
+
+        when:
+        driver.setNightlight("on", blank)
+
+        then:
+        def req = testParent.allRequests.find { it.method == "setLightStatus" }
+        req.data.brightness == 35
+        req.data.nightLightSwitch == 1
+        state.nightlightLastBrightness == 35
+
+        where:
+        blank << ["", "   "]
+    }
+
+    def "setNightlight('on', 60, '') treats a blank color temperature as not given (3500 K)"() {
+        when:
+        driver.setNightlight("on", 60, "")
+
+        then:
+        def req = testParent.allRequests.find { it.method == "setLightStatus" }
+        req.data.brightness == 60
+        req.data.colorTemperature == 3500
+    }
+
+    def "setDryingMode logs the Dry Mode: Power Off setting and writes autoDryingSwitch"() {
+        given:
+        settings.descriptionTextEnable = true
+
+        when:
+        driver.setDryingMode("on")
+
+        then:
+        testParent.allRequests.find { it.method == "setDryingMode" }?.data == [autoDryingSwitch: 1]
+        testLog.infos.any { it.contains("Dry Mode: Power Off set: on") }
     }
 
     def "BP26: setNightlight('on', '55.7') does not throw; brightness truncates to 55"() {

@@ -32,13 +32,17 @@ comment describing the pre-fix shape does not trip it. Severity FAIL.
 import re
 
 from lint_rules._helpers import make_finding
+from lint_rules.groovy_lite import find_matching_brace
 
 
 DRIVER_DIR_FRAGMENT = "Drivers/Levoit/"
 
 # `def setX(...) {` or `void setX(...) {` — a setter method header opening a brace.
 _SETTER_RE = re.compile(r'^[ \t]*(?:def|void)\s+(set[A-Za-z]\w*)\s*\([^)]*\)\s*\{', re.MULTILINE)
-_ISDUP_RE = re.compile(r'\bisDuplicateWrite\s*\(')
+# The dedup gate is recorded either directly (isDuplicateWrite) or via the shared stormDuplicate()
+# helper — both must come AHEAD of any delegation branch, so match both (RULE13: track the shape
+# after the stormDuplicate extraction, not one spelling).
+_ISDUP_RE = re.compile(r'\b(?:isDuplicateWrite|stormDuplicate)\s*\(')
 # A delegation CALL to another setter: setMode( / setFanSpeed( / setSpeed( ... (capitalised
 # second char so it is a real set<Word> setter, not e.g. `settings(`). Excludes hubBypass("setX")
 # string args (no `(` immediately after the name there).
@@ -69,19 +73,6 @@ def _blank_strings(text: str) -> str:
     return ''.join(out)
 
 
-def _find_block_end(source: str, brace_start: int) -> int:
-    depth = 0
-    for i in range(brace_start, len(source)):
-        c = source[i]
-        if c == '{':
-            depth += 1
-        elif c == '}':
-            depth -= 1
-            if depth == 0:
-                return i + 1
-    return -1
-
-
 def check_rule49_dedup_after_delegation(path, raw_lines, cleaned_lines, raw_text, config, rel_base):
     """RULE49 (BP30 A1): FAIL a set* method whose isDuplicateWrite is preceded by a
     delegation-and-return to another setter."""
@@ -103,7 +94,8 @@ def check_rule49_dedup_after_delegation(path, raw_lines, cleaned_lines, raw_text
         brace = text.find('{', m.end() - 1)
         if brace == -1:
             continue
-        end = _find_block_end(text, brace)
+        close = find_matching_brace(text, brace)
+        end = close + 1 if close != -1 else -1
         if end == -1:
             continue
         body = text[brace:end]

@@ -6,7 +6,7 @@ This is a **community fork** of [NiklasGustafsson/Hubitat](https://github.com/Ni
 
 - **Levoit Vital 200S Air Purifier** (LAP-V201S) — full controls, AQ/PM2.5 sensors, timer
 - **Levoit Vital 100S Air Purifier** (LAP-V102S) — same V2 platform as Vital 200S, no light-detection feature *(v2.1)*
-- **Levoit Superior 6000S Humidifier** (LEH-S601S) — mist control, drying mode, auto-stop, water-pump cleaning, ambient temp sensor
+- **Levoit Superior 6000S Humidifier** (LEH-S601S) — mist control, wick drying (start/stop, after power-off, on water shortage), auto-stop, water-pump cleaning, ambient temp sensor
 - **Levoit Classic 300S Humidifier** (LUH-A601S) — mist 1-9, target humidity, 3-step night light *(v2.1)*
 - **Levoit OasisMist 450S Smart Humidifier** (LUH-O451S, LUH-O601S) — mist 1-9 + warm mist 0-3, auto-stop *(v2.1)*. EU variant `LUH-O451S-WEU` adds RGB color nightlight via standard Hubitat ColorControl *(v2.2)*
 - **Levoit LV600S Humidifier** (LUH-A602S, all 6 regional variants) — mist 1-9, warm mist 0-3, target humidity 30-80, auto-stop *(v2.2)*
@@ -14,7 +14,7 @@ This is a **community fork** of [NiklasGustafsson/Hubitat](https://github.com/Ni
 - **Levoit Classic 200S Humidifier** (Classic200S) — VeSyncHumid200S class, mist 1-9, auto-stop, no nightlight *(v2.3 preview)*
 - **Levoit LV600S Hub Connect Humidifier** (LUH-A603S-WUS) — VeSyncLV600S class, V2 payloads, warm mist 0-3 *(v2.3 preview)*
 - **Levoit OasisMist 1000S Humidifier** (LUH-M101S, US + EU) — VeSyncHumid1000S class, EU adds nightlight *(v2.3 preview)*
-- **Levoit Sprout Humidifier** (LEH-B381S) — VeSyncSproutHumid, drying mode, color-temp nightlight (EU only) *(v2.3 preview)*
+- **Levoit Sprout Humidifier** (LEH-B381S) — VeSyncSproutHumid, drying mode, color-temp nightlight *(v2.3 preview)*
 - **Levoit Sprout Air Purifier** (LAP-B851S, LAP-BAY-MAX01S) — VeSyncAirSprout, full AQ suite (PM2.5/PM1/PM10/VOC/CO2) *(v2.3 preview)*
 - **Levoit EverestAir Air Purifier** (LAP-EL551S, all 4 regional variants) — VeSyncAirBaseV2, first TURBO mode + VENT_ANGLE feature *(v2.3 preview)*
 - **Levoit Tower Fan** (LTF-F422S) — 12-speed fan, oscillation, mute, ambient temperature *(v2.1)*
@@ -237,7 +237,7 @@ Commands: `setSpeed`, `setMode`, `setPetMode`, `setAutoPreference`, `setRoomSize
 | event | Values | Description |
 | --- | --- | --- |
 | switch | on, off | Power |
-| mode | manual, auto, sleep | Current mode (auto is "autoPro" internally) |
+| mode | manual, auto, sleep, humidity | Current mode (auto is "autoPro" internally) |
 | humidity | % | Current ambient humidity |
 | targetHumidity | 30-80 | Auto-mode target humidity |
 | temperature | °F or °C | Ambient temp from onboard sensor |
@@ -249,22 +249,34 @@ Commands: `setSpeed`, `setMode`, `setPetMode`, `setAutoPreference`, `setRoomSize
 | childLock | on, off | Child-lock state |
 | autoStopEnabled | on, off | Auto-stop-when-target-reached config |
 | autoStopReached | yes, no | Whether auto-stop is currently active |
-| dryingMode | active, complete, idle, off | Wick auto-drying state |
-| dryingTimeRemain | seconds | Time remaining in drying cycle |
+| dryingMode | active, paused, idle, off | Wick drying: `active` = drying now; `paused` = a cycle was stopped before it finished; `idle` = no cycle, Dry Mode: Power Off on; `off` = no cycle, Dry Mode: Power Off off |
+| dryingTimeRemain | seconds | Time remaining in drying cycle (frozen while paused) |
+| waterShortageDrying | on, off | Dry Mode: Water Shortage: dry the wick automatically when the water tank runs out (separate from Dry Mode: Power Off). Stays unset until the humidifier reports it or accepts Set Water Shortage Drying |
 | pumpCleanStatus | cleaning, idle | Water pump self-clean cycle |
 | pumpCleanRemain | seconds | Time remaining in clean cycle |
 | wickFilterLife | 0-100 | Wick filter life (%) |
 | timerRemain | seconds | Auto-off timer remaining |
 | info | HTML | Tile summary |
 
-Commands: `setMode`, `setMistLevel`, `setTargetHumidity`, `setDisplay`, `setChildLock`, `setAutoStop`, `setDryingMode`, `toggle`.
+Commands: `setMode` (auto/manual/sleep/humidity), `setMistLevel`, `setTargetHumidity`, `setDisplay`, `setChildLock`, `setAutoStop`, `setDryingMode`, `setWaterShortageDrying`, `startDrying`, `stopDrying`, `toggle`.
+
+Wick drying:
+- `startDrying` starts a drying cycle. Its optional Cycle is "2 hours" or "30 minutes"; left blank, it uses the unit's last cycle length (2 hours if none is known). The humidifier turns itself on to dry, whether it was off or on.
+- `stopDrying` pauses a running cycle (`dryingMode` becomes `paused`) and leaves the humidifier **off**, even if it was humidifying before the cycle started; `switch` reads `off` right away. `stopDrying` checks the humidifier's current state before sending anything (if that check gets no answer, it goes by the last state it knows). When no cycle is running (paused or done, including one ended or paused in the VeSync app), it sends nothing and logs why: VeSync accepts the same stop with no cycle running and turns the humidifier off. Within 3 minutes of a `startDrying` the stop is sent anyway, because the humidifier can take a moment to report the new cycle.
+- Turning the humidifier off, or changing its mode, during a cycle pauses the cycle (`dryingMode` becomes `paused`; after a mode change the humidifier stays on). Turning it on or changing the mist level during a cycle leaves the cycle running, unless the humidifier is in sleep mode: a mist level change first switches it to manual mode, which pauses the cycle.
+- If VeSync refuses a new cycle, `startDrying` reports it as a failure carrying VeSync's own code and message, and changes nothing.
+- The app has two automatic drying options, each with its own command:
+  - `setDryingMode` (on/off) sets "Dry Mode: Power Off": dry the wick **after the humidifier is turned off**. Its state shows in `dryingMode` (`idle` when on, `off` when off, while no cycle runs).
+  - `setWaterShortageDrying` (on/off) sets "Dry Mode: Water Shortage": dry the wick **when the water tank runs out**. Its state shows in `waterShortageDrying`.
+  - Neither starts a cycle by itself; `startDrying` does that.
+- While a cycle runs, VeSync reports the humidifier as powered on, so `switch` reads `on`. To tell drying from humidifying in a rule, check `dryingMode` is `active`. While drying, `mistLevel` reads 0 and the info tile shows the mist as off; `virtualLevel` and `level` keep the mist setpoint, as they do while the humidifier is off.
 
 ### Classic 300S Humidifier (LUH-A601S) *— v2.1 preview*
 
 | event | Values | Description |
 | --- | --- | --- |
 | switch | on, off | Power |
-| mode | auto, sleep, manual | Current mode |
+| mode | auto, sleep, manual | Current mode (firmware that reports auto as `humidity` or `autoPro` shows `auto`) |
 | humidity | % | Current ambient humidity |
 | targetHumidity | 30-80 | Auto-mode target humidity |
 | mistLevel | 0-9 | Reported mist level (0 = inactive) |
@@ -285,7 +297,7 @@ Builds on the Classic 300S API platform. Adds warm-mist (3 levels). Differs from
 
 Covers 5 model codes: LUH-O451S-WUS, LUH-O451S-WUSR, LUH-O451S-WEU (EU 4.5L variant, added v2.2), LUH-O601S-WUS, LUH-O601S-KUS.
 
-**LUH-O451S-WEU (EU variant) only:** RGB nightlight support added in v2.2. Hubitat `ColorControl` capability is declared for all variants (static metadata limitation); commands gate at runtime on the detected model code. Non-WEU users see the ColorControl commands on their device page; they no-op with an INFO log ("RGB nightlight not supported on this hardware variant"). Based on [pyvesync PR #502](https://github.com/webdjoe/pyvesync/pull/502) (OPEN/CHANGES_REQUESTED, stalled 2026-01) — **ships as preview** pending EU community hardware validation.
+**LUH-O451S-WEU (EU variant) only:** RGB nightlight support added in v2.2. Hubitat `ColorControl` capability is declared for all variants (static metadata limitation); commands gate at runtime on the detected model code. Non-WEU users see the ColorControl commands on their device page; they no-op with an INFO log ("RGB nightlight not supported on this hardware variant"). Based on [pyvesync PR #502](https://github.com/webdjoe/pyvesync/pull/502) (merged upstream; the color math matches the merged version) — **ships as preview** pending EU community hardware validation.
 
 | event | Values | Description |
 | --- | --- | --- |
@@ -303,7 +315,7 @@ Covers 5 model codes: LUH-O451S-WUS, LUH-O451S-WUSR, LUH-O451S-WEU (EU 4.5L vari
 | humidityHigh | yes, no | Whether humidity exceeds the high-alarm threshold |
 | info | HTML | Tile summary |
 | nightlightSwitch | on, off | RGB nightlight power state (**LUH-O451S-WEU only**) |
-| nightlightBrightness | 40-100 | RGB nightlight brightness (**LUH-O451S-WEU only**; firmware floor at 40) |
+| nightlightBrightness | 40-100 | RGB nightlight brightness: the level the light is on at, or comes back at while it is off (use `nightlightSwitch` to check whether it is on) (**LUH-O451S-WEU only**; firmware floor at 40) |
 | hue | 0-100 | ColorControl hue (0-100 Hubitat scale) (**LUH-O451S-WEU only**) |
 | saturation | 0-100 | ColorControl saturation (**LUH-O451S-WEU only**) |
 | colorMode | RGB | Color mode (**LUH-O451S-WEU only**) |
@@ -312,9 +324,11 @@ Commands: `setMode`, `setMistLevel` (1-9), `setHumidity` (40-80), `setWarmMistLe
 
 RGB commands (**LUH-O451S-WEU only** — no-op with INFO log on other variants): `setNightlightSwitch` (on/off), `setColor` (Hubitat ColorControl map: hue 0-100, saturation 0-100, level 0-100), `setHue` (0-100), `setSaturation` (0-100).
 
+Each RGB command keeps whatever it doesn't change: `setNightlightSwitch` keeps the color, brightness, light mode (`white`, `color`, `flow` or `marquee`) and animation speed; `setHue` keeps saturation and brightness (if the light is white, `setHue` uses full saturation so the hue shows); `setSaturation` keeps hue and brightness; `setColor` without a level keeps brightness. The kept values are the ones the humidifier last reported, so a color chosen in the VeSync app carries over. Picking a color (`setColor`, `setHue`, `setSaturation`) switches the light to `color` mode. With nothing known yet, or when `setColor` gets a level that isn't a number, brightness is 40. While the light is off, `nightlightBrightness` keeps showing the level it will come back at, even if VeSync reports 0. The stored color, brightness, mode and animation speed are kept when you click Save Preferences. For 3 minutes after an RGB command, the driver ignores the nightlight values the humidifier reports, because VeSync can report the old values for a while after a change.
+
 ### LV600S Humidifier (LUH-A602S-*) *— v2.2 preview*
 
-Same VeSyncHumid200300S API class as Classic 300S + OasisMist 450S. Adds warm-mist (0-3 levels). Humidity range 30-80 (base class default; differs from OasisMist 450S 40-80). No night-light hardware. **Important:** auto mode may report as `humidity` mode in status on some EU firmware variants — see [pyvesync PR #505](https://github.com/webdjoe/pyvesync/pull/505) and inline CROSS-CHECK in driver source.
+Same VeSyncHumid200300S API class as Classic 300S + OasisMist 450S. Adds warm-mist (0-3 levels). Humidity range 30-80 (base class default; differs from OasisMist 450S 40-80). No night-light hardware. **Important:** auto mode may report as `humidity` mode in status on some EU firmware variants — see [pyvesync PR #505](https://github.com/webdjoe/pyvesync/pull/505) (closed without merging) and inline CROSS-CHECK in driver source. The driver shows it as `auto`. When `setMode("auto")` is refused for its mode value, the driver retries once with `humidity` and remembers which one the humidifier accepts; a command VeSync refuses for any other reason is reported as failed without that retry.
 
 Covers all 6 model codes: LUH-A602S-WUSR, LUH-A602S-WUS, LUH-A602S-WEUR, LUH-A602S-WEU, LUH-A602S-WJP, LUH-A602S-WUSC.
 
@@ -323,7 +337,7 @@ Covers all 6 model codes: LUH-A602S-WUSR, LUH-A602S-WUS, LUH-A602S-WEUR, LUH-A60
 | event | Values | Description |
 | --- | --- | --- |
 | switch | on, off | Power |
-| mode | auto, sleep, manual | Current mode (may show `humidity` on some EU firmware in auto state — see PR #505) |
+| mode | auto, sleep, manual | Current mode (EU firmware that reports auto as `humidity` shows `auto` — see PR #505, closed without merging) |
 | humidity | % | Current ambient humidity |
 | targetHumidity | 30-80 | Auto-mode target humidity |
 | mistLevel | 0-9 | Reported mist level (0 = inactive) |
@@ -339,7 +353,7 @@ Commands: `setMode`, `setMistLevel` (1-9), `setHumidity` (30-80), `setWarmMistLe
 
 ### Dual 200S Humidifier (LUH-D301S-*) *— v2.2 preview*
 
-Same VeSyncHumid200300S API class as Classic 300S + LV600S. **Key differences from Classic 300S:** mist range is 1-2 only (not 1-9); supported modes are auto and manual only (no sleep per pyvesync device_map.py LUH-D301S entry); no warm mist; no nightlight command (nightlight feature flag absent — `nightLightBrightness` is a read-only passive attribute). EU SKUs (LUH-D301S-WEU, LUH-D301S-KEUR) apply the same multi-firmware auto-mode try-fallback as LV600S (pyvesync PR #505 risk).
+Same VeSyncHumid200300S API class as Classic 300S + LV600S. **Key differences from Classic 300S:** mist range is 1-2 only (not 1-9); supported modes are auto and manual only (no sleep per pyvesync device_map.py LUH-D301S entry); no warm mist; no nightlight command (nightlight feature flag absent — `nightLightBrightness` is a read-only passive attribute). EU SKUs (LUH-D301S-WEU, LUH-D301S-KEUR) apply the same multi-firmware auto-mode try-fallback as LV600S (the risk pyvesync PR #505 described; that PR was closed without merging).
 
 Covers all 5 model codes: `Dual200S` (literal device type reported by some firmware), `LUH-D301S-WUSR`, `LUH-D301S-WJP`, `LUH-D301S-WEU`, `LUH-D301S-KEUR`.
 
@@ -419,7 +433,7 @@ Commands: `setMode` (auto/sleep/manual), `setMistLevel` (1-9), `setWarmMistLevel
 pyvesync class: `VeSyncHumid1000S` (inherits `VeSyncHumid200300S`; overrides key write methods). All three model codes route to this single driver. EU variant (`LUH-M101S-WEUR`) adds nightlight hardware.
 
 **CROSS-CHECK — OasisMist 1000S vs sibling classes:**
-- vs `VeSyncHumid200300S` (Classic 300S, OasisMist 450S, LV600S A602S, Dual 200S): switch uses `powerSwitch/switchIdx` (not `enabled/id`); mode uses `workMode` field (not `mode`); mist level uses API method `virtualLevel` with `levelIdx/virtualLevel/levelType` payload (not `setVirtualLevel` + `id/level/type`); target humidity is camelCase top-level `targetHumidity` (not nested `configuration.auto_target_humidity`); display uses `screenSwitch` integer (not `state: bool`); auto-stop uses `setAutoStopSwitch` method (not `setAutomaticStop`).
+- vs `VeSyncHumid200300S` (Classic 300S, OasisMist 450S, LV600S A602S, Dual 200S): switch uses `powerSwitch/switchIdx` (not `enabled/id`); mode uses `workMode` field (not `mode`); mist level uses the same API method `setVirtualLevel` but with a `levelIdx/virtualLevel/levelType` payload (not `id/level/type`); target humidity is camelCase top-level `targetHumidity` (not nested `configuration.auto_target_humidity`); display uses `screenSwitch` integer (not `state: bool`); auto-stop uses `setAutoStopSwitch` method (not `setAutomaticStop`).
 - vs `VeSyncLV600S` (LV600S Hub Connect LUH-A603S): both use V2-style payloads; 1000S auto mode wire value is `'auto'` (A603S uses `'humidity'`); 1000S has nightlight (WEUR only); A603S has warm mist; 1000S has auto-stop, A603S does not.
 - vs `VeSyncHumid200S` (Classic 200S): same V2-payload divergences from 200300S base, but Classic 200S display is `setIndicatorLightSwitch`; 1000S display is `setDisplay {screenSwitch}`.
 
@@ -444,15 +458,14 @@ Commands: `setMode` (auto/sleep/manual), `setMistLevel` (1-9), `setHumidity` (30
 
 ### Sprout Humidifier (LEH-B381S-WUS, LEH-B381S-WEU) *— v2.3 preview*
 
-pyvesync class: `VeSyncSproutHumid` (inherits `BypassV2Mixin` + `VeSyncHumidifier` directly — **not** a subclass of `VeSyncHumid200300S`). V2-style payload conventions (camelCase field names, `powerSwitch`/`switchIdx`). Both WUS and WEU model codes are supported by this single driver; WEU adds nightlight hardware with full color-temperature control.
+pyvesync class: `VeSyncSproutHumid` (inherits `BypassV2Mixin` + `VeSyncHumidifier` directly — **not** a subclass of `VeSyncHumid200300S`). V2-style payload conventions (camelCase field names, `powerSwitch`/`switchIdx`). Both WUS and WEU model codes are supported by this single driver with the same feature set, including the nightlight with full color-temperature control (pyvesync `device_map.py` lists both codes under one entry with no per-variant feature gating).
 
 **CROSS-CHECK — Sprout Humidifier vs siblings:**
 - Auto mode wire value is `"autoPro"` (NOT `"auto"` — different from Classic/LV600S A602S/Dual 200S). Driver normalizes `"autoPro"` → `"auto"` in state and events.
-- Mist API method is `setVirtualLevel` (NOT `virtualLevel` as used by OasisMist 1000S). Payload: `{levelIdx:0, virtualLevel:1-2, levelType:"mist"}`.
+- Mist API method is `setVirtualLevel` (same as OasisMist 1000S). Payload: `{levelIdx:0, virtualLevel:1-2, levelType:"mist"}`.
 - Mist range: **1-2 only** (2-level hardware per pyvesync `device_map.py`).
 - Nightlight API: `setLightStatus {brightness, colorTemperature, nightLightSwitch}` — colorTemperature in Kelvin (2000-3500). This is distinct from OasisMist 1000S nightlight which omits colorTemperature.
 - No warm mist hardware.
-- No auto-stop command.
 
 | event | Values | Description |
 | --- | --- | --- |
@@ -464,18 +477,22 @@ pyvesync class: `VeSyncSproutHumid` (inherits `BypassV2Mixin` + `VeSyncHumidifie
 | waterLacks | yes, no | Water-tank low/empty indicator |
 | displayOn | on, off | Front-panel display state |
 | childLock | on, off | Child-lock state |
-| autoStopEnabled | on, off | Auto-stop config (passive read — no setter) |
+| autoStopEnabled | on, off | Auto-stop config (set with `setAutoStop`) |
 | autoStopReached | yes, no | Whether auto-stop is currently active (passive read) |
 | dryingEnabled | on, off | Whether auto-drying mode is enabled |
 | filterLife | 0-100 | Primary filter life (%) |
 | hepaFilterLife | 0-100 | HEPA filter life (%), if separately tracked by firmware |
-| nightlightOn | on, off | Nightlight power state (**WEU only**; passive read on WUS) |
-| nightlightBrightness | 0-100 | Nightlight brightness (**WEU only**; passive read on WUS) |
-| nightlightColorTemp | 2000-3500 | Nightlight color temperature in Kelvin (**WEU only**) |
+| nightlightOn | on, off | Nightlight power state |
+| nightlightBrightness | 0-100 | Nightlight brightness: the level the light is on at, or comes back at while it is off (use `nightlightOn` to check whether it is on) |
+| nightlightColorTemp | 2000-3500 | Nightlight color temperature in Kelvin |
 | temperature | °F | Ambient temperature from onboard sensor (raw value / 10) |
 | info | HTML | Tile summary |
 
-Commands: `setMode` (auto/sleep/manual), `setMistLevel` (1-2), `setHumidity` (30-80), `setDisplay`, `setChildLock`, `setAutoStop`, `setDryingMode` (on/off), `setNightlight` (on/off + optional brightness 0-100 + optional colorTemp 2000-3500; **WEU only** — no-ops with INFO log on WUS), `toggle`.
+Commands: `setMode` (auto/sleep/manual), `setMistLevel` (1-2), `setHumidity` (30-80), `setDisplay`, `setChildLock`, `setAutoStop`, `setDryingMode` (on/off), `setNightlight` (on/off + optional brightness 0-100 + optional colorTemp 2000-3500), `toggle`.
+
+Nightlight brightness is remembered across off and on, and across Save Preferences: `setNightlight("off")` turns the light off without resetting its brightness, and a later `setNightlight("on")` with no brightness comes back at the last level (100 if none is known yet). A blank brightness (an empty Rule Machine field) counts as no brightness. `nightlightBrightness` keeps that level while the light is off, so use `nightlightOn` to check whether it is on.
+
+`setDryingMode` is labeled "Dry Mode: Power Off", the app's name for it: after the humidifier is turned off, the fan runs without mist to dry it (the same setting as on the Superior 6000S).
 
 ### Sprout Air Purifier (LAP-B851S-*, LAP-BAY-MAX01S) *— v2.3 preview*
 
@@ -582,6 +599,8 @@ First fan device supported by this fork. Mode `sleep` maps to API literal `advan
 
 Commands: `setMode`, `setSpeed` (1-12), `setOscillation`, `setMute`, `setDisplay`, `setTimer` (seconds + on/off action), `cancelTimer`, `toggle`.
 
+**Known issue:** `setTimer` and `cancelTimer` do not work on the LTF-F422S: VeSync rejects them, so no timer is set or cleared. Use a timer in the VeSync app, or a Rule Machine delay, until a fix ships.
+
 ### Pedestal Fan (LPF-R432S)
 
 2-axis oscillation (horizontal + vertical, controlled separately). Mode `sleep` maps to `advancedSleep` like Tower Fan; mode `eco` is the Pedestal Fan's auto-equivalent (Tower Fan has `auto`; do not confuse). `childLock` became writable in v2.4 (live-hardware verified). Timer write commands are omitted (no community-confirmed write payload); the `timerRemain` attribute is now populated from status polls.
@@ -618,6 +637,8 @@ Covers LPF-R432S-AEU, LPF-R432S-AUS, and LPF-R432S-AUK (UK market variant, v2.3)
 | info | HTML | Tile summary |
 
 Commands: `setMode`, `setSpeed` (1-12), `setHorizontalOscillation`, `setVerticalOscillation`, `setHorizontalRange` (left + right), `setVerticalRange` (top + bottom), `setMute`, `setDisplay`, `setChildLock` *(v2.4)*, `setSmartCleaningReminder` *(v2.4)*, `toggle`. (No timer commands — no community-confirmed payload.)
+
+Setting a range also turns that oscillation on: `setVerticalRange` starts the up/down sweep and `setHorizontalRange` the side-to-side sweep, even if it was off. A range change sent a few seconds after the fan is switched on can time out (VeSync reports the fan as unreachable); in a rule, wait about 20 seconds after turning the fan on.
 
 ### Generic Device (any unrecognized model)
 

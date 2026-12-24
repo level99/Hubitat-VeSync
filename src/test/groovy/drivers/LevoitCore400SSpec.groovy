@@ -860,4 +860,25 @@ class LevoitCore400SSpec extends HubitatSpec {
         and: "no exception was thrown"
         noExceptionThrown()
     }
+
+    // setAutoMode(mode) with no room size sends the stored one; a stored value that is not a number
+    // (state.room_size is written from the API reply) must not throw and falls back to 800.
+    @Unroll
+    def "BP26: setAutoMode('quiet') with a stored room size of '#stored' does not throw and sends #expected"() {
+        given:
+        state.room_size = stored
+
+        when:
+        driver.setAutoMode("quiet")
+
+        then:
+        noExceptionThrown()
+        testParent.allRequests.find { it.method == "setAutoPreference" }?.data == [type: "quiet", room_size: expected]
+
+        where:
+        stored  | expected
+        "abc"   | 800
+        ""      | 800
+        "350"   | 350
+    }
 }

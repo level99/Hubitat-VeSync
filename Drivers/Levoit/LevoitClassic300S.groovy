@@ -27,6 +27,9 @@
  *  Project:    https://github.com/level99/Hubitat-VeSync
  *
  *  History:
+ *    2026-12-13: v2.11 applyStatus normalizes the firmware auto aliases "humidity"/"autoPro" to
+ *                      "auto" (mode attribute, state.mode and info tile), matching the rest of the
+ *                      VeSyncHumid200300S family.
  *    2026-04-29: v2.4  Added captureDiagnostics command + diagnostics attribute via
  *                      LevoitDiagnostics library. Added recordError() ring-buffer calls at
  *                      all logError sites.
@@ -55,7 +58,7 @@ metadata {
         namespace: "NiklasGustafsson",
         author: "Dan Cox (community fork)",
         description: "[PREVIEW v2.1] Levoit Classic 300S (LUH-A601S) humidifier — mist 1-9, target humidity, auto/sleep/manual modes, night-light (off/dim/bright), auto-stop, display; canonical pyvesync payloads",
-        version: "2.10",
+        version: "2.11",
         documentationLink: "https://github.com/level99/Hubitat-VeSync")
     {
         capability "Switch"
@@ -103,6 +106,10 @@ metadata {
 // Humidifier switch payload: {enabled: bool, id: 0}
 // NOT purifier shape {powerSwitch: int, switchIdx: 0}
 Map powerPayload(boolean on){ [enabled: on, id: 0] }
+// LevoitHumidifier hook: state keys kept across Save Preferences (updated() clears the rest).
+List preservedStateKeys(){ [] }
+// LevoitHumidifier hook after a successful power write: nothing else changes with power here.
+void afterPowerWrite(boolean on){ }
 
 // ---------- Mode ----------
 // BP24: SHOULD-ON — asking an off device to change mode auto-turns it on (ensureSwitchOn below,
@@ -118,10 +125,7 @@ def setMode(mode){
     // out-of-window re-request always fires, so a drifted cloud state stays correctable from
     // Hubitat (see isDuplicateWrite). The turningOn/powerOnPending guard keeps an in-flight
     // power-on's establishment write from being suppressed. Layers 1+2 are the primary storm fix.
-    if (!state.turningOn && !state.powerOnPending && isDuplicateWrite("mode", m)) {
-        logDebug "setMode: identical mode write within dedup window (storm duplicate); skipping"
-        return false
-    }
+    if (stormDuplicate("mode", m, "setMode")) return false
     // Classic 300S uses {mode: <value>}, NOT {workMode: <value>} (Superior 6000S difference)
     def resp = hubBypass("setHumidityMode", [mode: m], "setHumidityMode(${m})")
     if (httpOk(resp)) {
@@ -258,9 +262,17 @@ def applyStatus(status){
     if (targetH != null) device.sendEvent(name:"targetHumidity", value: targetH)
 
     // ---- Mode ----
+    // Read path: normalize the firmware auto aliases "humidity"/"autoPro" to "auto", matching
+    // every sibling in the VeSyncHumid200300S family (Classic 200S, Dual 200S, LV600S,
+    // OasisMist 450S), so rules that check mode == "auto" keep working whichever alias the
+    // firmware reports. sleep and manual pass through as-received.
+    // This normalization is read-only and defensive: setMode has no auto -> "humidity" write
+    // fallback (unlike LV600S / Dual 200S / OasisMist 450S), because the Classic 300S, like the
+    // Classic 200S, is sold only as US SKUs, with no known firmware that refuses {mode:"auto"}.
     String rawMode = (r.mode ?: "manual") as String
-    state.mode = rawMode
-    device.sendEvent(name:"mode", value: rawMode)
+    String userMode = (rawMode in ["humidity", "autoPro"]) ? "auto" : rawMode
+    state.mode = userMode
+    device.sendEvent(name:"mode", value: userMode)
 
     // ---- Mist level — use mist_virtual_level (active running level) ----
     // mist_level = last-set manual level; mist_virtual_level = currently active
@@ -358,7 +370,7 @@ def applyStatus(status){
     if (r.humidity != null) parts << "Humidity: ${r.humidity as Integer}%"
     if (targetH != null)    parts << "Target: ${targetH}%"
     if (mistVirtual != null) parts << "Mist: ${mistVirtual > 0 ? 'L'+mistVirtual+' (1-9)' : 'off'}"
-    parts << "Mode: ${rawMode}"
+    parts << "Mode: ${userMode}"
     parts << "Water: ${waterLacksStr == 'yes' ? 'empty' : 'ok'}"
     device.sendEvent(name:"info", value: parts.join("<br>"))
 }

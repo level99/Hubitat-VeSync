@@ -70,9 +70,7 @@ def updated() {
     // Preserve state.timerId across state.clear() — it's the id an active device timer must
     // reference to be cancelled. Wiping it on every Save Preferences would leave cancelTimer()
     // unable to cancel a running timer (silent no-op). Mirrors LevoitFanLib.updated().
-    def savedTimerId = state.timerId
-    state.clear()
-    if (savedTimerId != null) state.timerId = savedTimerId
+    clearStatePreserving(["timerId"])
     unschedule()
     initialize()
 
@@ -102,6 +100,7 @@ def on() {
     try {
         if (handlePower(true)) {
             logInfo "Power on"
+            state.lastSwitchSet = "on"
             handleEvent("switch", "on")
 
             if (state.speed != null) {
@@ -133,10 +132,12 @@ def on() {
 // state.turningOff re-entrance guard mirrors on()'s state.turningOn protection.
 // Emits speed:off so dashboards/Rule Machine see speed go to off on power-down
 // (capability parity — D2 fix landed in v2.5).
+// Returns true when the power-off write succeeded, false when it failed or a re-entrant call was
+// skipped (setSpeed("off") passes this through as its own result).
 def off() {
     logDebug "off()"
 
-    if (state.turningOff) { logDebug "Already turning off, skipping re-entrant call"; return }
+    if (state.turningOff) { logDebug "Already turning off, skipping re-entrant call"; return false }
     state.turningOff = true
     try {
         // BP30: cancel any open power-on window so a deliberate off -> on fires a fresh sequence.
@@ -148,11 +149,13 @@ def off() {
         // (Vital/EverestAir/Fan/Humidifier all gate their power-off write).
         if (handlePower(false)) {
             logInfo "Power off"
+            state.lastSwitchSet = "off"
             handleEvent("switch", "off")
             handleEvent("speed", "off")
-        } else {
-            reportWriteError("Failed to turn off device", [method:"off"])
+            return true
         }
+        reportWriteError("Failed to turn off device", [method:"off"])
+        return false
     } finally {
         state.remove('turningOff')
     }
@@ -160,10 +163,31 @@ def off() {
 
 def toggle() {
     logDebug "toggle()"
-	if (device.currentValue("switch") == "on")
-		off()
-	else
-		on()
+    // WI-1: honor an in-flight power-on intent when choosing the toggle direction. The reported
+    // bug: from OFF, two rapid taps both read the switch attribute as "off" (the 1st tap's on() has
+    // not settled) and both call on() — the BP30 storm window then swallows the 2nd on(), leaving
+    // the device stuck ON when the user's 2nd tap meant OFF. state.powerOnPending persists for the
+    // whole BP30 power-on window (and singleThreaded serializes the taps), so a 2nd tap arriving
+    // during that window observes the pending power-on here and correctly toggles OFF. That check
+    // stays even with lastSwitchSet: a poll inside the window can still report the old "off".
+    // Otherwise, like every other family, toggle reads state.lastSwitchSet first: on()/off() set it
+    // when their write succeeds and each poll's switch emit syncs it (emitSwitchState, RULE54), so
+    // it is fresh even when device.currentValue("switch") still returns the previous value right
+    // after a quick tap. currentValue is the fallback before either has run. Null
+    // (never-reported device) is treated as off.
+    //
+    // The in-flight check is the shared powerOnWindowActive() helper (also used by
+    // beginPowerOnWindow), so the storm guard and this direction gate can never disagree.
+    // It is elapsed-bounded: powerOnPending persists in state and Core declares no Initialize
+    // capability, so a lost clearPowerOnWindow timer or a hub reboot mid-window could otherwise
+    // leave it stale-true, and a later external OFF (which never clears the flag) would then make
+    // the next tap toggle the wrong direction.
+    String current = (state.turningOn || powerOnWindowActive()) ? "on"
+                     : (state.lastSwitchSet ?: device.currentValue("switch") ?: "off")
+    if (current == "on")
+        off()
+    else
+        on()
 }
 
 // BP24: NO-ON — configures a device preference; powering on is not implied.
@@ -181,22 +205,23 @@ def setDisplay(displayOn) {
     handleDisplayOn(canon)
 }
 
+// Core write helpers (handlePower / handleSpeed / handleMode, plus CoreAQ handleAutoMode) decide
+// success with httpOk(), which checks VeSync's outer and inner result codes as well as the HTTP
+// status: VeSync refuses a change with HTTP 200 + a non-zero code, and an HTTP-status-only check
+// reported that refusal as applied. Callers commit state / emit events only on a true return.
+// handlePower returns the boolean only (on()/off() report via reportWriteError, matching Vital:
+// a power write has no device-off refusal). handleSpeed / handleMode report their own failure via
+// reportWriteError (ERROR + recordError, BP22 outage-aware): their callers are SHOULD-ON setters
+// that power the device on first (ensureSwitchOn), so a device-off refusal there is a genuine
+// failure, not the expected NO-ON case that reportWriteFailure downgrades to one WARN (BP29).
 def handlePower(on) {
-
-    def result = false
-
-    parent.sendBypassRequest(device, [
-                data: [ enabled: on, id: 0 ],
-                "method": "setSwitch",
-                "source": "APP" ]) { resp ->
-			if (checkHttpResponse("handleOn", resp))
-			{
-                def operation = on ? "ON" : "OFF"
-                logDebug "turned ${operation}()"
-				result = true
-			}
-		}
-    return result
+    def resp = hubBypass("setSwitch", [ enabled: on, id: 0 ], "handlePower(${on})")
+    if (httpOk(resp)) {
+        def operation = on ? "ON" : "OFF"
+        logDebug "turned ${operation}()"
+        return true
+    }
+    return false
 }
 
 // Bucket B1 (#142 Phase 2c): table-driven speed mapping. Reads the host driver's
@@ -259,39 +284,25 @@ def mapIntegerStringToSpeed(speed) {
 }
 
 def handleSpeed(speed) {
-
-    def result = false
-
-    parent.sendBypassRequest(device, [
-                data: [ level: mapSpeedToInteger(speed), id: 0, type: "wind" ],
-                "method": "setLevel",
-                "source": "APP"
-            ]) { resp ->
-			if (checkHttpResponse("handleSpeed", resp))
-			{
-                logDebug "Set speed"
-				result = true
-			}
-		}
-    return result
+    def resp = hubBypass("setLevel", [ level: mapSpeedToInteger(speed), id: 0, type: "wind" ], "handleSpeed(${speed})")
+    if (httpOk(resp)) {
+        logDebug "Set speed"
+        return true
+    }
+    reportWriteError("Speed write failed: ${speed}", [method:"setSpeed"])
+    return false
 }
 
-def handleMode(mode) {
-
-    def result = false
-
-    parent.sendBypassRequest(device, [
-                data: [ "mode": mode ],
-                "method": "setPurifierMode",
-                "source": "APP"
-            ]) { resp ->
-			if (checkHttpResponse("handleMode", resp))
-			{
-                logDebug "Set mode"
-				result = true
-			}
-		}
-    return result
+// failTag / ctx let each caller keep its own failure message (setMode, setSpeed's mode
+// establishment, CoreAQ setAutoMode's mode leg).
+def handleMode(mode, String failTag = null, Map ctx = null) {
+    def resp = hubBypass("setPurifierMode", [ "mode": mode ], "handleMode(${mode})")
+    if (httpOk(resp)) {
+        logDebug "Set mode"
+        return true
+    }
+    reportWriteError(failTag ?: "Mode write failed: ${mode}", ctx ?: [method:"setMode"])
+    return false
 }
 
 // Bucket B2 (#142 Phase 2d): table + auto-support parameterized setSpeed.
@@ -304,6 +315,10 @@ def handleMode(mode) {
 // (after the off short-circuit) all preserved verbatim from the prior per-driver bodies.
 // SHOULD-ON: setSpeed turns the device on (SwitchLevel/FanControl convention) via
 // ensureSwitchOn() after the "off" short-circuit.
+// Returns true when the requested speed is in place (its write succeeded, or an identical write
+// was sent within the storm dedup window and succeeded or is still in flight — a failed one would have cleared the slot; for
+// "off", off() succeeded), false when the input was rejected or a write failed. setLevel consumes it
+// to gate its level event.
 def setSpeed(speed) {
     logDebug "setSpeed(${speed})"
     if (!requireNonEmptyEnum(speed, "setSpeed")) return false                   // BP18 null/empty-guard
@@ -315,7 +330,7 @@ def setSpeed(speed) {
     def intStringSet = getSpeedBands().keySet().collect { it.toString() }
     if (s in intStringSet) s = mapIntegerStringToSpeed(s)
     // Power short-circuits BEFORE ensureSwitchOn — setSpeed("off") must NOT auto-on first
-    if (s == "off") { off(); return }
+    if (s == "off") return off() == true
     // Reject unknown speed values BEFORE ensureSwitchOn() and before any cloud write.
     // Without this, an unrecognized value (e.g. "turbo") falls through to handleSpeed ->
     // mapSpeedToInteger, which defaults unknown input to the MAX band — silently widening
@@ -327,17 +342,16 @@ def setSpeed(speed) {
     if (supportsAutoMode()) validSpeeds << "auto"
     if (!(s in validSpeeds)) {
         logWarn "setSpeed: invalid speed '${s}' -- must be one of: ${validSpeeds.join(', ')}; ignoring"
-        return
+        return false
     }
     ensureSwitchOn()                                                             // BP24-B auto-on (after short-circuit)
     // BP30 Layer 3: drop an identical speed write issued within the storm dedup window. An
     // out-of-window re-request always fires, so a drifted cloud state stays correctable from
     // Hubitat (see isDuplicateWrite). The turningOn/powerOnPending guard keeps an in-flight
     // power-on's establishment write from being suppressed. Layers 1+2 are the primary storm fix.
-    if (!state.turningOn && !state.powerOnPending && isDuplicateWrite("speed", s)) {
-        logDebug "setSpeed: identical speed write within dedup window (storm duplicate); skipping"
-        return false
-    }
+    // Returns true: the identical write was sent (succeeded, or is still in flight; a failed one
+    // clears the slot).
+    if (stormDuplicate("speed", s, "setSpeed")) return true
     if (supportsAutoMode() && s == "auto") {
         // A1-delegation: this branch delegated to setMode after recording the "speed" slot; if the
         // delegated mode write FAILS, clear "speed" so a same-value retry is not falsely suppressed.
@@ -346,28 +360,33 @@ def setSpeed(speed) {
         if (setMode(s)) {
             state.speed = s
             handleEvent("speed", s)
-        } else {
-            clearDuplicateWrite("speed")
+            return true
         }
+        clearDuplicateWrite("speed")
+        return false
     }
     else if (s == "sleep") {
         // A1-delegation: failed mode-delegate must not block speed retry, and must not emit "on".
         if (setMode(s)) {
             handleEvent("speed", "on")
-        } else {
-            clearDuplicateWrite("speed")
+            return true
         }
+        clearDuplicateWrite("speed")
+        return false
     }
     else if (state.mode == "manual") {
         // Commit state + emit only when the cloud accepted the speed write; a failed write left
         // state.speed/the speed event advanced to a value the device never took (matches Vital).
         if (handleSpeed(s)) {
             state.speed = s
+            // BP30 cross-slot: a speed write runs the purifier in manual mode.
+            clearDuplicateWriteUnless("mode", "manual")
             handleEvent("speed", s)
             logInfo "Speed: ${s}"
-        } else {
-            clearDuplicateWrite("speed")   // B1: a failed speed write must not block the retry
+            return true
         }
+        clearDuplicateWrite("speed")   // B1: a failed speed write must not block the retry
+        return false
     }
     else if (state.mode == "sleep") {
         // Gate the speed commit/emit on BOTH the mode transition AND the speed write succeeding.
@@ -377,14 +396,21 @@ def setSpeed(speed) {
         if (setMode("manual")) {
             if (handleSpeed(s)) {
                 state.speed = s
+                // BP30: setMode("manual") above aligned the "speed" slot to the speed manual mode
+                // ran at before this write, which cleared the slot this call recorded. Record it
+                // again now that the write succeeded, so an identical setSpeed within the window is
+                // dropped. (Setting state.speed before setMode instead would make setMode emit the
+                // new speed before this write is sent, and leave it set if the write fails.)
+                recordDuplicateWrite("speed", s)
                 handleEvent("speed", s)
                 logInfo "Speed: ${s}"
-            } else {
-                clearDuplicateWrite("speed")   // B1: a failed speed write must not block the retry
+                return true
             }
-        } else {
-            clearDuplicateWrite("speed")   // failed mode transition must not block a same-value retry
+            clearDuplicateWrite("speed")   // B1: a failed speed write must not block the retry
+            return false
         }
+        clearDuplicateWrite("speed")   // failed mode transition must not block a same-value retry
+        return false
     }
     else {
         // Recover: unknown or null state.mode (e.g. fresh device, pre-first-poll).
@@ -396,8 +422,11 @@ def setSpeed(speed) {
             // Commit state + emit only when the cloud accepted the mode establishment — same gate
             // as setMode. A bare handleMode here optimistically reported manual mode even when the
             // write failed; on failure leave state untouched and let the next poll reconcile.
-            if (handleMode("manual")) {
+            if (handleMode("manual", "Mode write failed: manual", [method:"setSpeed"])) {
                 state.mode = "manual"
+                // BP30 cross-slot: this manual write bypasses setMode's dedup, so align the "mode"
+                // slot (setMode auto -> setSpeed low -> setMode auto must send all three).
+                clearDuplicateWriteUnless("mode", "manual")
                 handleEvent("mode", "manual")
             }
         }
@@ -405,9 +434,10 @@ def setSpeed(speed) {
             state.speed = s
             handleEvent("speed", s)
             logInfo "Speed: ${s}"
-        } else {
-            clearDuplicateWrite("speed")   // B1: a failed speed write must not block the retry
+            return true
         }
+        clearDuplicateWrite("speed")   // B1: a failed speed write must not block the retry
+        return false
     }
 }
 
@@ -432,21 +462,25 @@ def setMode(mode) {
     // out-of-window re-request always fires, so a drifted cloud state stays correctable from
     // Hubitat (see isDuplicateWrite). The turningOn/powerOnPending guard keeps an in-flight
     // power-on's establishment write from being suppressed. Layers 1+2 are the primary storm fix.
-    if (!state.turningOn && !state.powerOnPending && isDuplicateWrite("mode", m)) {
-        logDebug "setMode: identical mode write within dedup window (storm duplicate); skipping"
-        return false
-    }
+    // Returns true: an identical mode write was sent within the window (succeeded, or is still in
+    // flight; a failed one clears the slot). setLevel and setSpeed gate their follow-on writes on this.
+    if (stormDuplicate("mode", m, "setMode")) return true
 
     // Only commit state + emit events when the cloud accepted the mode change. Previously
     // state.mode + the mode/speed events were set unconditionally, creating a state-vs-reality
     // mismatch when handleMode failed (e.g. transient API error) — the device stayed in its prior
     // mode but the driver reported the new one. On failure, leave state untouched; the next poll
     // owns reconciliation. (Same fix class as CoreAQ setAutoMode.)
-    boolean ok = handleMode(m)
+    boolean ok = handleMode(m, "Mode write failed: ${m}", [method:"setMode"])
     if (ok) {
         state.mode = m
         handleEvent("mode", m)
         logInfo "Mode: ${m}"
+        // The device now runs at this mode's speed (auto / sleep, or the last manual speed). A
+        // speed write recorded before it is no longer in place, so it must not dedup the next
+        // identical one (e.g. setLevel(60) -> setMode("sleep") -> setLevel(55) re-asserts high).
+        // An unchanged effective speed keeps the slot, so consecutive same-band levels still coalesce.
+        clearDuplicateWriteUnless("speed", effectiveSpeedSlotValue(m))
 
         switch(m)
         {
@@ -461,10 +495,20 @@ def setMode(mode) {
                 break;
         }
     } else {
+        // handleMode already reported the failure (reportWriteError: ERROR + record).
         clearDuplicateWrite("mode")   // B1: failed write must not suppress an immediate retry
-        reportWriteError("Mode write failed: ${m}", [method:"setMode"])
     }
     return ok   // A1-delegation: callers (Core.setSpeed auto/sleep) observe this to clear their own slot on failure
+}
+
+// The "speed" dedup-slot value (setSpeed's lowercase speed name) that matches the speed a device
+// runs at in mode m: "auto" / "sleep" for those modes, the last manual speed for manual. state.speed
+// can hold "auto" (setSpeed("auto")); that is not a manual speed, so it keeps nothing (null), and
+// a setSpeed("auto") right after setMode("manual") is sent.
+String effectiveSpeedSlotValue(String m) {
+    if (m != "manual") return m
+    String sp = state.speed as String
+    return (sp in getSpeedBands().values().collect { it as String }) ? sp : null
 }
 
 // Bucket B5 (#142 Phase 2e): table-driven speed cycle. The cycle order is the
@@ -489,9 +533,9 @@ def cycleSpeed() {
 // full 0..100 domain against the prior per-driver hardcoded thresholds (3-band
 // [33,66], 4-band [25,50,75]; verified zero mismatches at every percentage).
 // band = 1 + (count of thresholds <= pct), giving 1..N.
-// BP18 null-guard (safeIntArg), setLevel(0)==off short-circuit, BP23 ensureSwitchOn,
-// and the setMode("manual") + sendEvent(level) + setSpeed(band) sequence are all
-// preserved verbatim from the prior per-driver bodies.
+// BP18 null-guard (safeIntArg), setLevel(0)==off short-circuit and BP23 ensureSwitchOn
+// come from the per-driver bodies. Sequence: setMode("manual") (stop if refused), then
+// setSpeed(band), then the level event only when setSpeed reports the speed in place.
 def setLevel(value)
 {
     logDebug "setLevel $value"
@@ -505,7 +549,11 @@ def setLevel(value)
     // BP23: auto-on when switch is off (SwitchLevel capability convention).
     // state.turningOn re-entrance guard is inside ensureSwitchOn().
     ensureSwitchOn()
-    setMode("manual") // always manual if setLevel() cmd was called
+    // Always assert manual mode. A refused mode write stops here: setSpeed would otherwise retry the
+    // same refused sleep->manual write. A storm duplicate returns true (an identical manual write
+    // was sent within the window: succeeded, or is still in flight), so the speed write still goes ahead. state.mode is not read:
+    // a poll inside the window can overwrite it with the device's previous mode.
+    if (!setMode("manual")) return
 
     // Derive the band from the per-model band count (Phase 2c getSpeedBands()).
     // Thresholds (i*100).intdiv(N) reproduce the exact prior boundaries:
@@ -517,8 +565,8 @@ def setLevel(value)
         if (pct >= (i * 100).intdiv(n)) speed = i + 1
     }
 
-    device.sendEvent(name: "level", value: pct)
-    setSpeed(speed)
+    // Emit level only once the speed is in place: a refused speed write leaves level untouched.
+    if (setSpeed(speed)) device.sendEvent(name: "level", value: pct)
 }
 
 def handleDisplayOn(displayOn)
@@ -526,23 +574,16 @@ def handleDisplayOn(displayOn)
     logDebug "handleDisplayOn()"
     // displayOn is expected to be pre-normalized to lowercase by the setDisplay caller.
     // The payload coercion and event value both use it directly.
-
-    def result = false
-
-    parent.sendBypassRequest(device, [
-                data: [ "state": (displayOn == "on")],
-                "method": "setDisplay",
-                "source": "APP"
-            ]) { resp ->
-			if (checkHttpResponse("handleDisplayOn", resp))
-			{
-                logDebug "Set display"
-                device.sendEvent(name: "display", value: displayOn)
-                logInfo "Display: ${displayOn}"
-				result = true
-			}
-		}
-    return result
+    // BP29: httpOk()/reportWriteFailure() so a device-off inner rejection is a single WARN, not a
+    // false "Display" success (checkHttpResponse inspected HTTP status only). Matches Vital NO-ON.
+    def resp = hubBypass("setDisplay", ["state": (displayOn == "on")], "handleDisplayOn")
+    if (httpOk(resp)) {
+        logDebug "Set display"
+        device.sendEvent(name: "display", value: displayOn)
+        logInfo "Display: ${displayOn}"
+    } else {
+        reportWriteFailure("Display write failed", resp, [method:"handleDisplayOn"])
+    }
 }
 
 // BP24: NO-ON — configures a device preference; powering on is not implied.
@@ -558,19 +599,17 @@ def setChildLock(value) {
     String canon = canonOnOff(v)
     // C3 state-change gate: no-op when value matches current attribute (suppresses redundant events)
     if (device.currentValue("childLock") == canon) return
-    def result = false
-    parent.sendBypassRequest(device, [
-                data: [ child_lock: (canon == "on") ],
-                "method": "setChildLock",
-                "source": "APP"
-            ]) { resp ->
-        if (checkHttpResponse("setChildLock", resp)) {
-            device.sendEvent(name: "childLock", value: canon)
-            logInfo "Child lock (Display Lock): ${canon}"
-            result = true
-        }
+    // BP29: httpOk() detects a device-off inner rejection (11005000) that checkHttpResponse()
+    // (HTTP-status-only) silently treated as success — falsely emitting the attribute + logging
+    // success for a write the device rejected. reportWriteFailure() downgrades device-off to one
+    // WARN and logs/records genuine faults. Matches the blessed Vital NO-ON pattern.
+    def resp = hubBypass("setChildLock", [child_lock: (canon == "on")], "setChildLock(${canon})")
+    if (httpOk(resp)) {
+        device.sendEvent(name: "childLock", value: canon)
+        logInfo "Child lock (Display Lock): ${canon}"
+    } else {
+        reportWriteFailure("Child lock write failed", resp, [method:"setChildLock"])
     }
-    return result
 }
 
 def setTimer(seconds) {
@@ -578,55 +617,43 @@ def setTimer(seconds) {
     int secs = safeIntArg(seconds, 0)
     logDebug "setTimer(${secs}s)"
     if (secs <= 0) { cancelTimer(); return }
-    def result = false
-    parent.sendBypassRequest(device, [
-                data: [ action: "off", total: secs ],
-                "method": "addTimer",
-                "source": "APP"
-            ]) { resp ->
-        if (checkHttpResponse("setTimer", resp)) {
-            // Type-guard: a non-JSON body makes resp.data a String; the .result read would throw.
-            def tid = (resp?.data instanceof Map) ? resp.data.result?.id : null
-            if (tid != null) state.timerId = tid
-            logInfo "Timer set: power off in ${secs}s (id=${tid})"
-            result = true
-        }
+    // BP29: httpOk()/reportWriteFailure() so a device-off inner rejection is a single WARN, not a
+    // false "Timer set" success. Matches the blessed Vital NO-ON pattern.
+    def resp = hubBypass("addTimer", [action: "off", total: secs], "setTimer(${secs}s)")
+    if (httpOk(resp)) {
+        // Type-guard: a non-JSON body makes resp.data a String; the .result read would throw.
+        def tid = (resp?.data instanceof Map) ? resp.data.result?.id : null
+        if (tid != null) state.timerId = tid
+        logInfo "Timer set: power off in ${secs}s (id=${tid})"
+    } else {
+        reportWriteFailure("Timer set failed", resp, [method:"setTimer"])
     }
-    return result
 }
 
 def cancelTimer() {
     logDebug "cancelTimer()"
     if (!state.timerId) { logDebug "No active timer to cancel"; return }
-    def result = false
-    parent.sendBypassRequest(device, [
-                data: [ id: state.timerId ],
-                "method": "delTimer",
-                "source": "APP"
-            ]) { resp ->
-        if (checkHttpResponse("cancelTimer", resp)) {
-            state.remove("timerId")
-            logInfo "Timer cancelled"
-            result = true
-        }
+    // BP29: httpOk()/reportWriteFailure() so a device-off inner rejection is a single WARN, not a
+    // false "Timer cancelled" success. Matches the blessed Vital NO-ON pattern.
+    def resp = hubBypass("delTimer", [id: state.timerId], "cancelTimer")
+    if (httpOk(resp)) {
+        state.remove("timerId")
+        logInfo "Timer cancelled"
+    } else {
+        reportWriteFailure("Timer cancel failed", resp, [method:"cancelTimer"])
     }
-    return result
 }
 
 def resetFilter() {
     logDebug "resetFilter()"
-    def result = false
-    parent.sendBypassRequest(device, [
-                data: [:],
-                "method": "resetFilter",
-                "source": "APP"
-            ]) { resp ->
-        if (checkHttpResponse("resetFilter", resp)) {
-            logInfo "Filter life reset"
-            result = true
-        }
+    // BP29: httpOk()/reportWriteFailure() so a device-off inner rejection is a single WARN, not a
+    // false "Filter life reset" success. Matches the blessed Vital NO-ON pattern.
+    def resp = hubBypass("resetFilter", [:], "resetFilter")
+    if (httpOk(resp)) {
+        logInfo "Filter life reset"
+    } else {
+        reportWriteFailure("Filter reset failed", resp, [method:"resetFilter"])
     }
-    return result
 }
 
 def checkHttpResponse(action, resp) {

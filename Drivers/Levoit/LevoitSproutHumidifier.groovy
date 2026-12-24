@@ -54,7 +54,7 @@
  *      - NO warm mist hardware
  *
  *    vs VeSyncHumid1000S (OasisMist 1000S LUH-M101S-*):
- *      - Sprout mist API method is 'setVirtualLevel' (1000S uses 'virtualLevel')
+ *      - Both use mist API method 'setVirtualLevel' with the same payload shape
  *      - Sprout auto mode wire value is 'autoPro' (1000S uses 'auto')
  *      - Sprout has drying mode + child lock; 1000S has neither
  *      - Sprout has hepaFilterLifePercent; 1000S does not
@@ -105,7 +105,7 @@ metadata {
         namespace: "NiklasGustafsson",
         author: "Dan Cox (community fork)",
         description: "[PREVIEW v2.3] Levoit Sprout Humidifier (LEH-B381S-WUS/-WEU) — mist 1-2, target humidity 30-80%, auto/sleep/manual modes, auto-stop, display, child lock, drying mode, nightlight (brightness + color temp). pyvesync VeSyncSproutHumid class; V2-style payloads. Auto mode wire value: 'autoPro' (not 'auto' — contrast OasisMist 1000S).",
-        version: "2.10",
+        version: "2.11",
         documentationLink: "https://github.com/level99/Hubitat-VeSync")
     {
         capability "Switch"
@@ -137,7 +137,8 @@ metadata {
         command "setDisplay",            [[name:"On/Off*",    type:"ENUM",   constraints:["on","off"]]]
         command "setChildLock",          [[name:"On/Off*",    type:"ENUM",   constraints:["on","off"]]]
         command "setAutoStop",           [[name:"On/Off*",    type:"ENUM",   constraints:["on","off"]]]
-        command "setDryingMode",         [[name:"On/Off*",    type:"ENUM",   constraints:["on","off"]]]
+        command "setDryingMode",         [[name:"Dry Mode: Power Off*", type:"ENUM", constraints:["on","off"],
+                                           description:"Automatic drying after power-off: the fan runs without mist to dry the humidifier."]]
         command "setNightlight",         [[name:"On/Off*",    type:"ENUM",   constraints:["on","off"]],
                                           [name:"Brightness", type:"NUMBER", description:"0-100"],
                                           [name:"ColorTemp",  type:"NUMBER", description:"2000-3500 K (warm-cool)"]]
@@ -162,6 +163,11 @@ metadata {
 // Power on/off provided by #include level99.LevoitHumidifier; payload supplied via this hook.
 // VeSyncSproutHumid toggle_switch: {powerSwitch: int, switchIdx: 0}
 Map powerPayload(boolean on){ [powerSwitch: on ? 1 : 0, switchIdx: 0] }
+// LevoitHumidifier hook: state keys kept across Save Preferences (updated() clears the rest).
+// nightlightLastBrightness is the level a plain nightlight "on" returns to.
+List preservedStateKeys(){ ["nightlightLastBrightness"] }
+// LevoitHumidifier hook after a successful power write: nothing else changes with power here.
+void afterPowerWrite(boolean on){ }
 
 // toggle: provided by #include level99.LevoitHumidifier
 
@@ -183,10 +189,7 @@ def setMode(mode){
     // out-of-window re-request always fires, so a drifted cloud state stays correctable from
     // Hubitat (see isDuplicateWrite). The turningOn/powerOnPending guard keeps an in-flight
     // power-on's establishment write from being suppressed. Layers 1+2 are the primary storm fix.
-    if (!state.turningOn && !state.powerOnPending && isDuplicateWrite("mode", m)) {
-        logDebug "setMode: identical mode write within dedup window (storm duplicate); skipping"
-        return false
-    }
+    if (stormDuplicate("mode", m, "setMode")) return false
     // Wire-value mapping: auto -> 'autoPro' (device_map.py mist_modes for Sprout)
     String wire = (m == "auto") ? "autoPro" : m
     def resp = hubBypass("setHumidityMode", [workMode: wire], "setHumidityMode(${wire})")
@@ -274,7 +277,8 @@ def setAutoStop(onOff) { doSetAutoStopSwitch(onOff) }
 
 // ---------- Drying mode ----------
 // VeSyncSproutHumid toggle_drying_mode: {autoDryingSwitch: int}
-// Drying mode runs the fan without mist after humidification to dry out the internals.
+// Drying mode runs the fan without mist after humidification to dry out the internals. It is the
+// app's "Dry Mode: Power Off" option, the same autoDryingSwitch the Superior 6000S writes.
 // The dryingEnabled attribute reflects the user-controlled preference flag (autoDryingSwitch),
 // not hardware runtime state, so a C3 idempotency gate is valid here.
 // BP24: NO-ON — configures a device preference; powering on is not implied.
@@ -291,7 +295,7 @@ def setDryingMode(onOff){
     def resp = hubBypass("setDryingMode", [autoDryingSwitch: sw], "setDryingMode(${canon})")
     if (httpOk(resp)) {
         device.sendEvent(name:"dryingEnabled", value: canon)
-        logInfo "Drying mode: ${canon}"
+        logInfo "Dry Mode: Power Off set: ${canon}"
     } else {
         reportWriteFailure("Drying mode write failed", resp, [method:"setDryingMode"])
     }
@@ -301,9 +305,16 @@ def setDryingMode(onOff){
 // VeSyncSproutHumid _set_nightlight_state: {brightness, colorTemperature, nightLightSwitch}
 // via setLightStatus.
 // brightness: 0-100; colorTemperature: 2000-3500 K (warm to cool white).
-// nightLightSwitch=1 when on, 0 when off.
-// brightness=0 with nightLightSwitch=0 means off.
-// NOTE: colorTemperature is optional — defaults to prior state (or 3500 if unknown).
+// nightLightSwitch=1 when on, 0 when off. nightLightSwitch alone turns the light off.
+// The brightness is remembered across off/on (pyvesync 3.5.1 parity): "off" sends
+// nightLightSwitch=0 with the remembered brightness instead of 0, and "on" with no
+// brightness restores it. Remembered brightness = the last positive brightness this driver
+// sent or the cloud reported with the light on (state.nightlightLastBrightness, falling back to the
+// nightlightBrightness attribute); a known 0 counts as unknown and falls back to 100.
+// An explicit positive brightness passed with "off" is sent and remembered, so the light
+// comes back at that level on the next plain "on" (pyvesync: brightness or last or 100).
+// "on" with an explicit 0 is floored to 50 so the light visibly turns on.
+// NOTE: colorTemperature is optional — defaults to 3500 if not supplied.
 //
 // No C3 idempotency gate: the payload carries brightness and colorTemperature in addition
 // to the on/off switch. Two calls with the same on/off value but different brightness or
@@ -316,15 +327,22 @@ def setNightlight(onOff, brightness = null, colorTemp = null){
     // BP25: normalize + canonicalize truthy variants ("true"/"1"/"yes") before all comparisons.
     String v = (onOff as String).trim().toLowerCase()
     String nl = canonOnOff(v)
-    Integer br   = (brightness  != null) ? Math.max(0, Math.min(100, safeIntArg(brightness, 0)))       : null   // BP26
-    Integer ct   = (colorTemp   != null) ? Math.max(2000, Math.min(3500, safeIntArg(colorTemp, 3500))) : null   // BP26
-    if (nl == "off") { br = 0; ct = ct ?: 3500 }
-    else {
-        // on: if no brightness supplied default to 100; clamp floor to 1
-        br = (br == null) ? 100 : (br == 0 ? 50 : br)
-        ct = ct ?: 3500
+    // BP18: a blank Rule Machine slot ("" or whitespace) means "not given", like null. Otherwise
+    // a blank brightness would coerce to 0, take the "on" 50 floor and overwrite the remembered level.
+    def brArg = isBlankArg(brightness) ? null : brightness
+    def ctArg = isBlankArg(colorTemp)  ? null : colorTemp
+    Integer br   = (brArg != null) ? Math.max(0, Math.min(100, safeIntArg(brArg, 0)))       : null   // BP26
+    Integer ct   = (ctArg != null) ? Math.max(2000, Math.min(3500, safeIntArg(ctArg, 3500))) : null   // BP26
+    Integer remembered = rememberedNightlightBrightness()
+    if (nl == "off") {
+        // off: keep the brightness; an explicit positive value is sent and remembered.
+        br = (br != null && br > 0) ? br : remembered
+    } else {
+        // on: no brightness -> restore the remembered one; explicit 0 -> 50 floor.
+        br = (br == null) ? remembered : (br == 0 ? 50 : br)
     }
-    Integer nlSwitch = (nl == "on" && br > 0) ? 1 : 0
+    ct = ct ?: 3500
+    Integer nlSwitch = (nl == "on") ? 1 : 0
     def resp = hubBypass("setLightStatus",
         [brightness: br, colorTemperature: ct, nightLightSwitch: nlSwitch],
         "setLightStatus(br=${br},ct=${ct},nl=${nlSwitch})")
@@ -333,10 +351,28 @@ def setNightlight(onOff, brightness = null, colorTemp = null){
         device.sendEvent(name:"nightlightOn",         value: onOffStr)
         device.sendEvent(name:"nightlightBrightness", value: br)
         device.sendEvent(name:"nightlightColorTemp",  value: ct)
+        state.nightlightLastBrightness = br
         logInfo "Nightlight: ${onOffStr}, brightness=${br}, colorTemp=${ct}K"
     } else {
         reportWriteFailure("Nightlight write failed", resp, [method:"setLightStatus"])
     }
+}
+
+// Last known positive nightlight brightness, or 100 when none is known (0 counts as unknown).
+// state.nightlightLastBrightness is written only by a successful setNightlight or by a poll
+// reporting the light on, so a poll of an off light cannot change it; updated() keeps it across
+// Save Preferences (preservedStateKeys). The attribute fallback covers devices upgraded
+// from a version that did not keep the state.
+private Integer rememberedNightlightBrightness() {
+    Integer last = safeIntArg(state.nightlightLastBrightness, 0)
+    if (last > 0) return Math.min(100, last)
+    Integer attr = safeIntArg(device.currentValue("nightlightBrightness"), 0)
+    return (attr > 0) ? Math.min(100, attr) : 100
+}
+
+// True for a blank optional argument: "" or whitespace only (a blank Rule Machine slot).
+private boolean isBlankArg(arg) {
+    return arg != null && (arg as String).trim().isEmpty()
 }
 
 // refresh, update (0/1/2-arg): provided by #include level99.LevoitHumidifier
@@ -453,11 +489,21 @@ def applyStatus(status){
     def nl = r?.nightLight
     if (nl instanceof Map) {
         def nlSwitchRaw = nl.nightLightSwitch
+        Boolean nlOn = null
         if (nlSwitchRaw != null) {
-            boolean nlOn = asBool(nlSwitchRaw)
+            nlOn = asBool(nlSwitchRaw)
             device.sendEvent(name:"nightlightOn", value: nlOn ? "on" : "off")
         }
-        if (nl.brightness != null)       device.sendEvent(name:"nightlightBrightness", value: nl.brightness as Integer)
+        if (nl.brightness != null) {
+            Integer nlBr = nl.brightness as Integer
+            // nightlightBrightness is the level the light comes back at: an off light shows the
+            // remembered level, whatever brightness the cloud reports for it.
+            Integer shownBr = (nlOn == false) ? rememberedNightlightBrightness() : nlBr
+            device.sendEvent(name:"nightlightBrightness", value: shownBr)
+            // Remember only a level the light is actually on at: a cloud reporting a positive
+            // brightness while off (pyvesync's own off sends 100) must not overwrite it.
+            if (nlOn == true && nlBr > 0) state.nightlightLastBrightness = nlBr
+        }
         if (nl.colorTemperature != null) device.sendEvent(name:"nightlightColorTemp",  value: nl.colorTemperature as Integer)
     }
 
