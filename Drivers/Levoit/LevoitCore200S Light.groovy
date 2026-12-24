@@ -53,7 +53,7 @@ metadata {
         namespace: "NiklasGustafsson",
         author: "Niklas Gustafsson",
         description: "Supports controlling the Levoit 200S air purifier's night light capability",
-        version: "2.10",
+        version: "2.11",
         documentationLink: "https://github.com/level99/Hubitat-VeSync")
         {
             capability "Switch"

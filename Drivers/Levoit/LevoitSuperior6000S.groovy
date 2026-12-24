@@ -79,7 +79,7 @@ metadata {
         namespace: "NiklasGustafsson",
         author: "Dan Cox (community fork)",
         description: "Levoit Superior 6000S (LEH-S601S) evaporative humidifier — mist 1-9, target humidity, modes, wick drying (start/stop cycle, dry after power-off, dry on water shortage), auto-stop, water pump cleaning, ambient temp; canonical pyvesync payloads",
-        version: "2.10",
+        version: "2.11",
         documentationLink: "https://github.com/level99/Hubitat-VeSync")
     {
         capability "Switch"
