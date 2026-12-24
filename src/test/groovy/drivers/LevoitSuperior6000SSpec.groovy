@@ -2041,19 +2041,92 @@ class LevoitSuperior6000SSpec extends HubitatSpec {
         refused == false
     }
 
-    def "Save Preferences keeps only the drying-cycle state stopDrying() gates on"() {
+    def "Save Preferences keeps the drying-cycle state stopDrying() and a blank startDrying() use, and clears the rest"() {
         given:
         state.dryingLevel = 2
         state.lastDryingMode = "active"
         state.dryingStartPendingAt = 12345L
+        state.dupWriteVal_mode = "manual"
 
         when:
         driver.updated()
 
         then:
-        state.dryingLevel == null
+        state.dryingLevel == 2
         state.lastDryingMode == "active"
         state.dryingStartPendingAt == 12345L
+        state.dupWriteVal_mode == null
+    }
+
+    // A poll reporting no cycle (dryingState 0) with the given cycle length (1 = 2 hours).
+    private void applyNoCycleWithLength(int dryingLevel) {
+        driver.applyStatus(humidifierStatusEnvelope(offStatus([
+            dryingMode: [dryingState: 0, autoDryingSwitch: 1, dryingLevel: dryingLevel, dryingRemain: 0]])))
+    }
+
+    def "startDrying('30 minutes'), Save Preferences, then a blank startDrying() (no poll yet) asks for 30 minutes again"() {
+        given: "the last poll reported a 2-hour cycle length"
+        applyNoCycleWithLength(1)
+        assert state.dryingLevel == 1
+        driver.startDrying("30 minutes")
+        driver.updated()
+        testParent.allRequests.clear()
+
+        when:
+        driver.startDrying()
+
+        then:
+        dryingWrites()*.data == [[dryingLevel: 2]]
+    }
+
+    def "while a start is pending, a reply still showing no cycle does not overwrite the remembered cycle length"() {
+        given: "the last poll reported a 2-hour length; a 30-minute start was then accepted"
+        applyNoCycleWithLength(1)
+        driver.startDrying("30 minutes")
+        assert state.dryingLevel == 2
+
+        when: "a stale reply (dryingState 0, the old length 1) arrives, then a blank startDrying()"
+        applyNoCycleWithLength(1)
+        testParent.allRequests.clear()
+        driver.startDrying()
+
+        then:
+        state.dryingLevel == 2
+        dryingWrites()*.data == [[dryingLevel: 2]]
+    }
+
+    def "while a start is pending, a reply showing the cycle running does set the cycle length"() {
+        given: "a 30-minute start was accepted"
+        applyDrying(0, 1)
+        driver.startDrying("30 minutes")
+
+        when: "a reply reports the cycle running with dryingLevel 1"
+        driver.applyStatus(humidifierStatusEnvelope(offStatus([powerSwitch: 1,
+            dryingMode: [dryingState: 1, autoDryingSwitch: 1, dryingLevel: 1, dryingRemain: 7200]])))
+
+        then:
+        state.dryingLevel == 1
+        state.dryingStartPendingAt == null
+    }
+
+    def "setMode('manual'), startDrying(), then setMode('manual') within the dedup window sends the second mode write and pauses the cycle"() {
+        given: "the unit is on and reports no cycle"
+        applyDrying(0, 1)
+        testDevice.events.add([name: "switch", value: "on"])
+        // Must read on: otherwise ensureSwitchOn() calls on(), whose open power-on window skips the
+        // dedup and the second mode write goes out with or without the fix.
+        assert testDevice.currentValue("switch") == "on"
+        testParent.allRequests.clear()
+
+        when:
+        driver.setMode("manual")
+        driver.startDrying("2 hours")
+        def ok = driver.setMode("manual")
+
+        then: "both mode writes went out: the second one pauses the cycle the start began"
+        ok == true
+        testParent.allRequests.findAll { it.method == "setHumidityMode" }.size() == 2
+        lastEventValue("dryingMode") == "paused"
     }
 
     def "stopDrying() after startDrying() and Save Preferences (no poll yet) is sent"() {

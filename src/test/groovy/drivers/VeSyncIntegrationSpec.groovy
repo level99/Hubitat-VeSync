@@ -3580,6 +3580,7 @@ class VeSyncIntegrationSpec extends HubitatSpec {
         def ok = driver.getDevices()
 
         then: "the error log carries our classification AND the cloud's code, msg and traceId verbatim"
+        noExceptionThrown()
         testLog.errors.any {
             it.contains(classification) && it.contains("code=-11300030") &&
                 it.contains("msg='device list unavailable'") && it.contains("traceId=trace-shape-1")
@@ -3600,6 +3601,9 @@ class VeSyncIntegrationSpec extends HubitatSpec {
         label                 | result                 | classification
         "result: null"        | null                   | "No result in response data"
         "result.list == null" | [code: 0, total: 0]    | "No list in response result"
+        "result a String"     | "unavailable"          | "No result in response data"
+        "result a List"       | [[cid: "cid-other"]]   | "No result in response data"
+        "result.list a String" | [list: "none"]        | "No list in response result"
     }
 
     def "getDevices() with #label logs 'No data in response' without throwing and deletes no child"() {

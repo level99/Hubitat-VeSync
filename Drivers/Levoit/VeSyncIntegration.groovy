@@ -1938,11 +1938,13 @@ Boolean getDevices() {
                     reportGetDevicesShapeError("No data in response", resp)
                     return
                 }
-                if (!resp.data.result) {
+                // A non-Map result (or a non-List list) has no device list to read; dereferencing
+                // it would throw before the shape error is reported.
+                if (!resp.data.result || !(resp.data.result instanceof Map)) {
                     reportGetDevicesShapeError("No result in response data", resp)
                     return
                 }
-                if (resp.data.result.list == null) {
+                if (!(resp.data.result.list instanceof List)) {
                     reportGetDevicesShapeError("No list in response result", resp)
                     return
                 }

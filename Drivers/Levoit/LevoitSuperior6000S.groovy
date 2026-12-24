@@ -150,9 +150,10 @@ metadata {
 // V2-family switch payload: {powerSwitch: 0|1, switchIdx: 0}
 Map powerPayload(boolean on){ [powerSwitch: on ? 1 : 0, switchIdx: 0] }
 // LevoitHumidifier hook: state keys kept across Save Preferences (updated() clears the rest).
-// The drying state stopDrying() gates on: without it a Stop Drying after a save and before the
-// next poll would send nothing while a cycle runs.
-List preservedStateKeys(){ ["lastDryingMode", "dryingStartPendingAt"] }
+// The drying state stopDrying() gates on (without it a Stop Drying after a save and before the
+// next poll would send nothing while a cycle runs), and the cycle length a blank startDrying()
+// reuses (without it that call would send 2 hours).
+List preservedStateKeys(){ ["lastDryingMode", "dryingStartPendingAt", "dryingLevel"] }
 // LevoitHumidifier hook after a successful power write. A power-off pauses a running drying cycle
 // (the unit reports dryingState 2, remain frozen; live-verified), so report it paused now rather
 // than at the next poll. A power-on during a cycle changes nothing (drying continues).
@@ -405,6 +406,9 @@ def startDrying(cycle = null){
         // Until a poll reports the cycle running (or DRYING_START_PENDING_MS pass), the accepted
         // start counts as a running cycle, so a stopDrying right after it is sent, not skipped.
         state.dryingStartPendingAt = now()
+        // BP30 cross-slot: a mode write now also pauses this cycle, so a repeat of the last mode
+        // write must be sent, not dropped as a storm duplicate of one made before the cycle.
+        clearDuplicateWrite("mode")
         logInfo "Wick drying start requested: ${label}"
         return true
     }
@@ -604,9 +608,12 @@ def applyStatus(status){
         Integer dAuto   = dryMap.autoDryingSwitch as Integer
         Integer dRemain = dryMap.dryingRemain as Integer
         // Remember the unit's cycle length so startDrying() with a blank cycle can reuse it. Only a
-        // real cycle length (1-3) is kept; anything else leaves the last known one.
+        // real cycle length (1-3) is kept; anything else leaves the last known one. While a start
+        // is pending, only a reply showing the cycle running is taken: an earlier one can still
+        // carry the previous cycle's length.
         Integer dLevel = dryMap.dryingLevel as Integer
-        if (dLevel != null && dLevel >= 1 && dLevel <= 3) state.dryingLevel = dLevel
+        boolean staleLevel = dryingStartPending() && dState != 1
+        if (!staleLevel && dLevel != null && dLevel >= 1 && dLevel <= 3) state.dryingLevel = dLevel
         if (dState == null) {
             // No dryingState in this reply: leave dryingMode, its history and the logs as they are
             // rather than guessing idle/off (which could also log a false "complete").
