@@ -11684,11 +11684,14 @@ class TestRule66SandboxMetaclass:
 
     MUST-CATCH: the verbatim pre-fix parent catch-block lines (sendBypassRequest/getDevices and
     retryableHttp), `x?.metaClass`, bare `metaClass.`, `getMetaClass()`, `x['metaClass']`,
-    `x."metaClass"`, `getProperty('metaClass')`, and a read inside a GString `${...}`.
+    `x."metaClass"`, `getProperty('metaClass')`, and a read inside a GString interpolation,
+    both `${...}` and brace-less `$e.metaClass` / `$x.metaClass.methods` / `$metaClass`
+    (double- and triple-double-quoted).
 
     MUST-NOT-CATCH: the word in `//` and `/* */` comments, inside a longer string literal,
     a quoted `'metaClass'` nested inside a longer string, a longer identifier containing it,
-    the fixed try/catch getResponse() shape, and files outside Drivers/ (Spock specs).
+    an escaped `"\\$metaClass"`, a single-quoted `'$e.metaClass'`, the fixed try/catch
+    getResponse() shape, and files outside Drivers/ (Spock specs).
 
     Both-ways proof: orchestrator-owned.
     """
@@ -11723,6 +11726,11 @@ class TestRule66SandboxMetaclass:
     BAD_QUOTED_PROPERTY = 'def f(x) {\n    def mc = x."metaClass"\n}\n'
     BAD_GETPROPERTY = "def f(x) {\n    def mc = x.getProperty('metaClass')\n}\n"
     BAD_IN_INTERPOLATION = 'def f(x) {\n    logDebug "mc=${x.metaClass}"\n}\n'
+    # Brace-less GString interpolation: Groovy evaluates `$e.metaClass` as a property path.
+    BAD_SHORTHAND_INTERPOLATION = 'def f(e) {\n    logDebug "mc=$e.metaClass"\n}\n'
+    BAD_SHORTHAND_PATH = 'def f(x) {\n    logDebug "ms=$x.metaClass.methods"\n}\n'
+    BAD_SHORTHAND_THIS = 'def f() {\n    logDebug "mc=$metaClass"\n}\n'
+    BAD_SHORTHAND_TRIPLE = 'def f(e) {\n    logDebug """mc=$e.metaClass"""\n}\n'
 
     # MUST-NOT-CATCH: comments, longer string literals, a nested quoted word, a longer
     # identifier, and the fixed shape.
@@ -11741,6 +11749,9 @@ class TestRule66SandboxMetaclass:
         }
     """)
     GOOD_LONGER_IDENTIFIER = "def f() {\n    def myMetaClassFlag = true\n    def metaClassy = 2\n}\n"
+    # Escaped `\$` is literal text, and single-quoted strings are never interpolated.
+    GOOD_ESCAPED_DOLLAR = 'def f(e) {\n    logDebug "literal \\$metaClass and \\$e.metaClass"\n}\n'
+    GOOD_SINGLE_QUOTED_DOLLAR = "def f(e) {\n    logDebug '$e.metaClass'\n}\n"
     GOOD_FIXED_SHAPE = textwrap.dedent("""\
         def f(e) {
             Integer thrownStatus = null
@@ -11756,7 +11767,8 @@ class TestRule66SandboxMetaclass:
     @pytest.mark.parametrize("attr", [
         "BAD_PREFIX_SENDBYPASS", "BAD_PREFIX_RETRYABLE", "BAD_SAFE_NAV", "BAD_BARE_THIS",
         "BAD_GETTER", "BAD_SUBSCRIPT_SINGLE", "BAD_SUBSCRIPT_DOUBLE", "BAD_QUOTED_PROPERTY",
-        "BAD_GETPROPERTY", "BAD_IN_INTERPOLATION",
+        "BAD_GETPROPERTY", "BAD_IN_INTERPOLATION", "BAD_SHORTHAND_INTERPOLATION",
+        "BAD_SHORTHAND_PATH", "BAD_SHORTHAND_THIS", "BAD_SHORTHAND_TRIPLE",
     ])
     def test_must_catch(self, attr):
         findings = run_rule(check_rule66_sandbox_metaclass, getattr(self, attr))
@@ -11770,6 +11782,7 @@ class TestRule66SandboxMetaclass:
 
     @pytest.mark.parametrize("attr", [
         "GOOD_COMMENTS", "GOOD_STRINGS", "GOOD_LONGER_IDENTIFIER", "GOOD_FIXED_SHAPE",
+        "GOOD_ESCAPED_DOLLAR", "GOOD_SINGLE_QUOTED_DOLLAR",
     ])
     def test_must_not_catch(self, attr):
         findings = run_rule(check_rule66_sandbox_metaclass, getattr(self, attr))

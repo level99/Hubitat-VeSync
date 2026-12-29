@@ -954,13 +954,13 @@ private Boolean retryableHttp(String label, Integer maxAttempts, Closure httpCal
                 recordError("${label}: Connection pool shut down after ${maxAttempts} attempts", [method:"retryableHttp"])
             } else {
                 logError "${label}: IllegalStateException - ${e.message}"
-                recordError("${label}: IllegalStateException - ${e.message}", [method:"retryableHttp"])
+                recordError(sanitize("${label}: IllegalStateException - ${e.message}"), [method:"retryableHttp"])
             }
             return false
         }
         catch (Exception e) {
             logError "${label}: ${e.toString()}"
-            recordError("${label}: ${e.toString()}", [method:"retryableHttp"])
+            recordError(sanitize("${label}: ${e.toString()}"), [method:"retryableHttp"])
             // BP31: no reflective probe of the exception (the hub sandbox forbids it, see
             // RULE66). Calling getResponse() inside a try covers an exception without it.
             def errResp = null
@@ -1142,7 +1142,7 @@ private Map getAuthorizationCode() {
         if (innerCode != 0) {
             def innerMsg = resp.data?.msg
             logError "getAuthorizationCode: VeSync inner code=${innerCode} msg='${innerMsg}'"
-            recordError("getAuthorizationCode: inner failure code=${innerCode} msg='${innerMsg}'",
+            recordError(sanitize("getAuthorizationCode: inner failure code=${innerCode} msg='${innerMsg}'"),
                         [method:"getAuthorizationCode"])
             return
         }
@@ -1291,7 +1291,7 @@ private Boolean exchangeAuthCode(String authCode, String stage1AccountID, String
         if (innerCode != 0) {
             def innerMsg = resp.data?.msg
             logError "exchangeAuthCode: VeSync inner code=${innerCode} msg='${innerMsg}'"
-            recordError("exchangeAuthCode: inner failure code=${innerCode} msg='${innerMsg}'",
+            recordError(sanitize("exchangeAuthCode: inner failure code=${innerCode} msg='${innerMsg}'"),
                         [method:"exchangeAuthCode"])
             return
         }
@@ -2439,7 +2439,7 @@ def Boolean sendBypassRequest(equipment, payload, Closure closure) {
             }
         } else {
             logError "sendBypassRequest: ${e.toString()}"
-            recordError("sendBypassRequest: ${e.toString()}", [method:"sendBypassRequest"])
+            recordError(sanitize("sendBypassRequest: ${e.toString()}"), [method:"sendBypassRequest"])
         }
         return false
     }

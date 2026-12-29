@@ -10,7 +10,9 @@ and the real error was lost. The Spock harness does not enforce the sandbox, so 
 check is the guard for the read itself.
 
 Predicate (authoritative): in a ``.groovy`` file under ``Drivers/``, with comments and the
-plain text of string literals blanked (``${...}`` interpolations stay, since they run):
+plain text of string literals blanked (interpolations in double-quoted strings stay, since
+they run: ``${...}`` and the brace-less ``$ident(.ident)*``, e.g. ``"$e.metaClass"``; an
+escaped ``\\$`` and single-quoted strings are literal text):
   1. the identifier ``metaClass`` or ``getMetaClass`` anywhere in code. That covers
      ``x.metaClass``, ``x?.metaClass``, bare ``metaClass.foo`` (implicit ``this``) and
      ``getMetaClass()``;
@@ -29,9 +31,71 @@ object has a method, call it inside ``try { ... } catch (ignored) { }``.
 
 import re
 from lint_rules._helpers import make_finding
-from lint_rules.sandbox_forbidden_calls import _blank_string_literals
 
 DRIVERS_DIR_FRAGMENT = "Drivers/"
+
+# Groovy's brace-less GString interpolation: `$name` or `$name.prop.prop` (a dotted path).
+_SHORTHAND_RE = re.compile(r'[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*')
+
+
+def _blank_string_literals(text: str) -> str:
+    """Blank the plain-text content of Groovy string literals with spaces, keeping quotes,
+    length and newlines so offsets map 1:1 to lines. Inside double-quoted strings (single
+    or triple), the live interpolations are kept: `${...}` blocks (brace depth counted)
+    and the brace-less `$ident(.ident)*` form, whose `$` sigil is blanked so the identifier
+    check sees `$metaClass` as `metaClass`. An escaped char (`\\$`) is skipped as a pair,
+    so `"\\$metaClass"` stays literal text; single-quoted strings are never interpolated.
+
+    RULE66's own copy: RULE57's blanker (sandbox_forbidden_calls.py) keeps only `${...}`
+    and is left unchanged so its findings do not move."""
+    out = list(text)
+    n = len(text)
+    i = 0
+    while i < n:
+        c = text[i]
+        if c not in ('"', "'"):
+            i += 1
+            continue
+        triple = text[i:i + 3] in ('"""', "'''")
+        delim = c * 3 if triple else c
+        dlen = len(delim)
+        is_gstring = (c == '"')
+        j = i + dlen
+        while j < n:
+            if text[j] == '\\':
+                for k in (j, j + 1):
+                    if k < n and out[k] != '\n':
+                        out[k] = ' '
+                j += 2
+                continue
+            if text[j:j + dlen] == delim:
+                j += dlen
+                break
+            if is_gstring and text[j:j + 2] == '${':
+                depth = 0
+                k = j
+                while k < n:
+                    if text[k] == '{':
+                        depth += 1
+                    elif text[k] == '}':
+                        depth -= 1
+                        if depth == 0:
+                            k += 1
+                            break
+                    k += 1
+                j = k
+                continue
+            if is_gstring and text[j] == '$':
+                m = _SHORTHAND_RE.match(text, j + 1)
+                if m:
+                    out[j] = ' '
+                    j = m.end()
+                    continue
+            if out[j] != '\n':
+                out[j] = ' '
+            j += 1
+        i = j
+    return "".join(out)
 
 _IDENT_RE = re.compile(r'(?<![\w$])(?:metaClass|getMetaClass)(?![\w$])')
 # Quoted literal on the comment-blanked (not string-blanked) text; position-checked below.

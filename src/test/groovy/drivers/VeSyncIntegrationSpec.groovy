@@ -1173,6 +1173,45 @@ class VeSyncIntegrationSpec extends HubitatSpec {
         !testLog.errors.any { it.contains("metaClass") }
     }
 
+    def "BP31 sendBypassRequest: the recorded error is sanitized (email and token redacted)"() {
+        // recordError's contract: the caller sanitizes. The exception text can carry
+        // account data (a request echoed in an error), so the ring-buffer copy must not.
+        given:
+        state.token = "tok-bp31-secret"; state.accountID = "acc-bp31-id"
+        driver.metaClass.httpPost = { Map params, Closure cb ->
+            throw new FakePlainException("bad reply for user@example.com token=tok-bp31-secret acc=acc-bp31-id")
+        }
+
+        when:
+        driver.sendBypassRequest(new TestDevice(), [method: "getPurifierStatus", source: "APP", data: [:]], { r -> })
+        def recs = bp31Recorded().findAll { it.ctx?.method == "sendBypassRequest" }
+
+        then:
+        recs.size() == 1
+        recs[0].msg.contains("[email-redacted]")
+        recs[0].msg.contains("[token-redacted]")
+        recs[0].msg.contains("[accountID-redacted]")
+        !recs[0].msg.contains("user@example.com")
+        !recs[0].msg.contains("tok-bp31-secret")
+        !recs[0].msg.contains("acc-bp31-id")
+    }
+
+    def "BP31 retryableHttp: the recorded error is sanitized (email and token redacted)"() {
+        given:
+        state.token = "tok-bp31-secret"
+
+        when:
+        driver.retryableHttp("login", 1) { throw new FakePlainException("for user@example.com tk=tok-bp31-secret") }
+        def recs = bp31Recorded().findAll { it.ctx?.method == "retryableHttp" }
+
+        then:
+        recs.size() == 1
+        recs[0].msg.contains("[email-redacted]")
+        recs[0].msg.contains("[token-redacted]")
+        !recs[0].msg.contains("user@example.com")
+        !recs[0].msg.contains("tok-bp31-secret")
+    }
+
     def "BP31 getDevices: a thrown 401 still re-authenticates and retries"() {
         given:
         settings.refreshInterval = 30
