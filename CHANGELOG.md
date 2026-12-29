@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **On newer hub firmware, a failed poll or login no longer logs "Subscript property 'metaClass' is not allowed" in place of the real error.** The integration's error handling used a check that newer firmware forbids, so whenever a poll or login failed (a network hiccup, a VeSync error reply), the log showed that message instead of the actual problem, and nothing was recorded for captureDiagnostics. The real error is now logged and recorded, an expired login is still renewed automatically, and an error that interrupts one device's poll now also appears in that device's captureDiagnostics. Successful polls were never affected.
+
 ## [2.11] - 2026-12-23
 
 ### Added

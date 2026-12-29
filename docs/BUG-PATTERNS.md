@@ -1,4 +1,4 @@
-# Bug-Pattern Catalog (BP1–BP30)
+# Bug-Pattern Catalog (BP1–BP31)
 
 This file is the **single source of truth** for the fork's bug-pattern catalog — the numbered set of recurring defect shapes accumulated from the v2.0 community-fork debugging and every release cycle since. Each pattern documents a real bug that was found and fixed, its symptom, root cause, canonical fix (with verbatim code where load-bearing), fix scope, lint-rule enforcement, and regression coverage.
 
@@ -1002,6 +1002,24 @@ boolean isDuplicateWrite(String slot, value) {
 
 ---
 
+## BP31 — `metaClass` read in hub code: SecurityException from inside an error handler
+
+**Fix scope:** class-wide — every `metaClass` read (property, `getMetaClass()`, or dynamic access spelled `'metaClass'`) in any `.groovy` file under `Drivers/`.
+
+**Symptom:** on newer hub firmware the parent logs `java.lang.SecurityException: Subscript property 'metaClass' is not allowed from app or driver code` at irregular times (whenever a poll or login fails), and captureDiagnostics shows no recorded error. The real failure (an HTTP error, a timeout, an exception from a child's parse) never appears.
+
+**Root cause:** the parent's exception handlers asked whether the thrown exception had an HTTP response with `e.metaClass.respondsTo(e, 'getResponse')` (`sendBypassRequest` and `getDevices` since v2.10, `retryableHttp` since v2.0). Newer firmware forbids reading `metaClass` from driver code at run time (the file still compiles, unlike RULE57's constructs), so the probe threw from inside the catch block: before `sendBypassRequest`'s `recordError`, and before `getDevices`' 401 re-auth. The SecurityException then reached `updateDevices`' per-device catch, which only logged it.
+
+**Canonical fix:** never probe a method's existence through `metaClass`. Call the method inside `try { thrownStatus = e.getResponse()?.status as Integer } catch (ignored) { }`; an exception without `getResponse()` lands in the catch. `retryableHttp` keeps its "Could not parse error response" path for a response that exists but can't be read, using a flag set after `getResponse()` returns. `e instanceof groovyx.net.http.HttpResponseException` was not used: whether the sandbox allows that class reference was not verified, and the try form also covers any other exception type that carries a response. `updateDevices`' per-device catch now also calls `recordError` under the device's DNI, so an exception that escapes a poll shows in that device's captureDiagnostics.
+
+**Lint enforcement (closed mechanism):** RULE66 (`tests/lint_rules/sandbox_metaclass.py`) FAILs, in any `.groovy` file under `Drivers/`, the identifier `metaClass` or `getMetaClass` in code, and a string literal whose whole content is `metaClass` in code position (`x['metaClass']`, `x."metaClass"`, `getProperty('metaClass')`). Comments and the plain text of string literals are blanked first; `${...}` interpolations are kept, since they run. Not flagged: the word in a comment or inside a longer string, a longer identifier containing it, and files outside `Drivers/` (Spock specs use `metaClass` to stub the sandbox). No exemptions. Fixtures, including the verbatim pre-fix lines, in `tests/lint_test.py::TestRule66SandboxMetaclass`.
+
+**Regression coverage:** `VeSyncIntegrationSpec` BP31 block. Its thrown exceptions (`SandboxedException`, the base of `FakeHttpResponseException` and `FakePlainException`) reject a `metaClass` read with the hub's message, since the harness does not enforce the sandbox; a fidelity spec checks that they do. The block covers, for `sendBypassRequest`, `getDevices` and `retryableHttp`: a thrown 401 still re-authenticates (for `retryableHttp`, still hands the status to `checkHttpResponse`), and a plain exception is logged and recorded with its own message and nothing escapes; plus the `updateDevices` per-device record.
+
+**Shipped:** v2.11.1.
+
+---
+
 ## Note on numbering
 
-BP1 through BP30 are all present and consecutive. The numbering matches the lint-rule filenames (`bp24_*`, `bp25_case_sensitivity.py`, `bp26_unsafe_int_coercion.py`, `bp28_level_off_ambiguity.py`, `bp30_single_threaded.py`, etc.) and the Spock spec names, which are the authoritative source: BP24 = auto-on-from-off, BP25 = C3 gate case-sensitivity, BP26 = unsafe integer coercion (`safeIntArg`), BP30 = command-storm non-determinism (`singleThreaded` + async power-on window guard).
+BP1 through BP31 are all present and consecutive. The numbering matches the lint-rule filenames (`bp24_*`, `bp25_case_sensitivity.py`, `bp26_unsafe_int_coercion.py`, `bp28_level_off_ambiguity.py`, `bp30_single_threaded.py`, etc.) and the Spock spec names, which are the authoritative source: BP24 = auto-on-from-off, BP25 = C3 gate case-sensitivity, BP26 = unsafe integer coercion (`safeIntArg`), BP30 = command-storm non-determinism (`singleThreaded` + async power-on window guard).

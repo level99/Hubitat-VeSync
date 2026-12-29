@@ -961,9 +961,14 @@ private Boolean retryableHttp(String label, Integer maxAttempts, Closure httpCal
         catch (Exception e) {
             logError "${label}: ${e.toString()}"
             recordError("${label}: ${e.toString()}", [method:"retryableHttp"])
-            if (e.metaClass.respondsTo(e, 'getResponse')) {
+            // BP31: no reflective probe of the exception (the hub sandbox forbids it, see
+            // RULE66). Calling getResponse() inside a try covers an exception without it.
+            def errResp = null
+            boolean hasErrResp = false
+            try { errResp = e.getResponse(); hasErrResp = true } catch (ignored) { }
+            if (hasErrResp) {
                 try {
-                    checkHttpResponse(label, e.getResponse())
+                    checkHttpResponse(label, errResp)
                 } catch (Exception ex) {
                     logError "${label}: Could not parse error response"
                 }
@@ -1602,6 +1607,9 @@ def Boolean updateDevices()
         catch (exc)
         {
             logError exc.toString();
+            // Record it too, so an exception that escapes a device's poll shows in
+            // captureDiagnostics (under that device's slot, beside its other poll errors).
+            recordError(sanitize("updateDevices: ${exc}"), [method:"updateDevices"], e?.key as String)
         }
     }
 
@@ -2170,8 +2178,10 @@ Boolean getDevices() {
             // connection-pool retry + error logging. sendBypassRequest is NOT
             // retryableHttp-wrapped, so it instead routes non-401 through its own BP22
             // network-suppression path. Each is correct for its own caller context.
+            // BP31: no reflective probe of the exception (the hub sandbox forbids it, see
+            // RULE66); one without getResponse() lands in the try's catch, thrownStatus null.
             Integer thrownStatus = null
-            if (!state.reAuthInProgress && e.metaClass.respondsTo(e, 'getResponse')) {
+            if (!state.reAuthInProgress) {
                 try { thrownStatus = e.getResponse()?.status as Integer } catch (ignored) { }
             }
             if (thrownStatus == 401) {
@@ -2391,7 +2401,9 @@ def Boolean sendBypassRequest(equipment, payload, Closure closure) {
         // state.reAuthInProgress flag; wrap the call so a retry-throw can't escape.
         // Only 401 triggers this — any other thrown status falls through to the normal
         // network/error handling unchanged.
-        if (!state.reAuthInProgress && e.metaClass.respondsTo(e, 'getResponse')) {
+        // BP31: no reflective probe of the exception (the hub sandbox forbids it, see
+        // RULE66); one without getResponse() lands in the try's catch, thrownStatus null.
+        if (!state.reAuthInProgress) {
             Integer thrownStatus = null
             try { thrownStatus = e.getResponse()?.status as Integer } catch (ignored) { }
             if (thrownStatus == 401) {

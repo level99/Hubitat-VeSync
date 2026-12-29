@@ -87,6 +87,7 @@ from lint_rules.switch_toggle_sync import check_rule54_switch_toggle_sync
 from lint_rules.bare_bool_flag_eq import check_rule55_bare_bool_flag_eq
 from lint_rules.temperature_scale_emit import check_rule56_temperature_scale_emit
 from lint_rules.sandbox_forbidden_calls import check_rule57_sandbox_forbidden_calls
+from lint_rules.sandbox_metaclass import check_rule66_sandbox_metaclass
 from lint_rules.library_no_top_block_comment import check_rule29_library_no_top_block_comment
 from lint_rules.direct_log_calls import check_rule30_direct_log_in_driver
 from lint_rules.bp24_state_switch_dead_branch import check_rule31_state_switch_dead_branch
@@ -11473,8 +11474,8 @@ class TestRule57SandboxForbiddenCalls:
     `resp.data?.getClass()?.simpleName` shape), .execute(), bare System./Runtime./
     Thread., GroovyShell, ClassLoader, .newInstance(, Eval.
 
-    MUST-NOT-CATCH: e.metaClass.respondsTo(...) (sandbox-legal; used in the parent
-    driver), a bare .simpleName without getClass(), instanceof checks, ordinary
+    MUST-NOT-CATCH: e.metaClass.respondsTo(...) (compiles; its run-time rejection is
+    RULE66's, not RULE57's), a bare .simpleName without getClass(), instanceof checks, ordinary
     method calls, and any forbidden token inside a comment or a string literal.
 
     Both-ways proof: orchestrator-owned.
@@ -11541,7 +11542,7 @@ class TestRule57SandboxForbiddenCalls:
         }
     """)
 
-    # MUST-NOT-CATCH: metaClass.respondsTo is sandbox-legal (parent uses it 3x).
+    # MUST-NOT-CATCH for RULE57: metaClass.respondsTo compiles (RULE66 flags it instead).
     GOOD_METACLASS_RESPONDSTO = textwrap.dedent("""\
         def handle(e) {
             if (e.metaClass.respondsTo(e, 'getResponse')) {
@@ -11625,7 +11626,7 @@ class TestRule57SandboxForbiddenCalls:
     def test_metaclass_respondsto_passes(self):
         findings = run_rule(check_rule57_sandbox_forbidden_calls, self.GOOD_METACLASS_RESPONDSTO)
         assert not self._fail_ids(findings), (
-            f"e.metaClass.respondsTo(...) is sandbox-legal and must NOT flag RULE57, got: {findings}"
+            f"e.metaClass.respondsTo(...) compiles and must NOT flag RULE57 (RULE66 owns it), got: {findings}"
         )
 
     def test_instanceof_ternary_passes(self):
@@ -11673,6 +11674,121 @@ class TestRule57SandboxForbiddenCalls:
         assert not self._fail_ids(findings), (
             f"A matching exemption must suppress the RULE57 finding, got: {findings}"
         )
+
+
+class TestRule66SandboxMetaclass:
+    """
+    RULE66 (BP31): hub code must not read `metaClass`. Newer Hubitat firmware throws
+    `SecurityException: Subscript property 'metaClass' is not allowed` at run time, and the
+    Spock harness does not enforce the sandbox.
+
+    MUST-CATCH: the verbatim pre-fix parent catch-block lines (sendBypassRequest/getDevices and
+    retryableHttp), `x?.metaClass`, bare `metaClass.`, `getMetaClass()`, `x['metaClass']`,
+    `x."metaClass"`, `getProperty('metaClass')`, and a read inside a GString `${...}`.
+
+    MUST-NOT-CATCH: the word in `//` and `/* */` comments, inside a longer string literal,
+    a quoted `'metaClass'` nested inside a longer string, a longer identifier containing it,
+    the fixed try/catch getResponse() shape, and files outside Drivers/ (Spock specs).
+
+    Both-ways proof: orchestrator-owned.
+    """
+
+    _RULE_ID = 'RULE66_sandbox_metaclass'
+
+    # MUST-CATCH: verbatim pre-fix line from sendBypassRequest (same shape as getDevices).
+    BAD_PREFIX_SENDBYPASS = textwrap.dedent("""\
+        def f(e) {
+            try { } catch (Exception e) {
+                if (!state.reAuthInProgress && e.metaClass.respondsTo(e, 'getResponse')) {
+                    Integer thrownStatus = null
+                }
+            }
+        }
+    """)
+
+    # MUST-CATCH: verbatim pre-fix line from retryableHttp.
+    BAD_PREFIX_RETRYABLE = textwrap.dedent("""\
+        def f(e) {
+            if (e.metaClass.respondsTo(e, 'getResponse')) {
+                checkHttpResponse(label, e.getResponse())
+            }
+        }
+    """)
+
+    BAD_SAFE_NAV = "def f(x) {\n    return x?.metaClass\n}\n"
+    BAD_BARE_THIS = "def f() {\n    metaClass.foo = { -> 1 }\n}\n"
+    BAD_GETTER = "def f(x) {\n    def mc = x.getMetaClass()\n}\n"
+    BAD_SUBSCRIPT_SINGLE = "def f(x) {\n    def mc = x['metaClass']\n}\n"
+    BAD_SUBSCRIPT_DOUBLE = 'def f(x) {\n    def mc = x["metaClass"]\n}\n'
+    BAD_QUOTED_PROPERTY = 'def f(x) {\n    def mc = x."metaClass"\n}\n'
+    BAD_GETPROPERTY = "def f(x) {\n    def mc = x.getProperty('metaClass')\n}\n"
+    BAD_IN_INTERPOLATION = 'def f(x) {\n    logDebug "mc=${x.metaClass}"\n}\n'
+
+    # MUST-NOT-CATCH: comments, longer string literals, a nested quoted word, a longer
+    # identifier, and the fixed shape.
+    GOOD_COMMENTS = textwrap.dedent("""\
+        def f(e) {
+            // never read e.metaClass here
+            /* x['metaClass'] is forbidden too */
+            return 1
+        }
+    """)
+    GOOD_STRINGS = textwrap.dedent("""\
+        def f(e) {
+            logDebug "avoid metaClass in hub code"
+            logDebug 'the sandbox blocks metaClass reads'
+            logDebug "nested 'metaClass' word in a message"
+        }
+    """)
+    GOOD_LONGER_IDENTIFIER = "def f() {\n    def myMetaClassFlag = true\n    def metaClassy = 2\n}\n"
+    GOOD_FIXED_SHAPE = textwrap.dedent("""\
+        def f(e) {
+            Integer thrownStatus = null
+            if (!state.reAuthInProgress) {
+                try { thrownStatus = e.getResponse()?.status as Integer } catch (ignored) { }
+            }
+        }
+    """)
+
+    def _hits(self, findings):
+        return [f for f in findings if f['rule_id'] == self._RULE_ID]
+
+    @pytest.mark.parametrize("attr", [
+        "BAD_PREFIX_SENDBYPASS", "BAD_PREFIX_RETRYABLE", "BAD_SAFE_NAV", "BAD_BARE_THIS",
+        "BAD_GETTER", "BAD_SUBSCRIPT_SINGLE", "BAD_SUBSCRIPT_DOUBLE", "BAD_QUOTED_PROPERTY",
+        "BAD_GETPROPERTY", "BAD_IN_INTERPOLATION",
+    ])
+    def test_must_catch(self, attr):
+        findings = run_rule(check_rule66_sandbox_metaclass, getattr(self, attr))
+        hits = self._hits(findings)
+        assert hits, f"Expected RULE66 on {attr}, got: {findings}"
+        assert all(f['severity'] == 'FAIL' for f in hits), f"RULE66 must be FAIL; got: {hits}"
+
+    def test_prefix_line_number(self):
+        hits = self._hits(run_rule(check_rule66_sandbox_metaclass, self.BAD_PREFIX_SENDBYPASS))
+        assert [h['line'] for h in hits] == [3], hits
+
+    @pytest.mark.parametrize("attr", [
+        "GOOD_COMMENTS", "GOOD_STRINGS", "GOOD_LONGER_IDENTIFIER", "GOOD_FIXED_SHAPE",
+    ])
+    def test_must_not_catch(self, attr):
+        findings = run_rule(check_rule66_sandbox_metaclass, getattr(self, attr))
+        assert not self._hits(findings), f"RULE66 must not flag {attr}, got: {findings}"
+
+    def test_files_outside_drivers_are_not_scanned(self):
+        from lint_rules.groovy_lite import clean_source
+        src = self.BAD_PREFIX_RETRYABLE
+        _, cleaned = clean_source(src)
+        path = REPO_ROOT / "src" / "test" / "groovy" / "drivers" / "SomeSpec.groovy"
+        findings = check_rule66_sandbox_metaclass(
+            path=path, raw_lines=src.splitlines(), cleaned_lines=cleaned,
+            raw_text=src, config={}, rel_base=REPO_ROOT,
+        )
+        assert not self._hits(findings), f"RULE66 must scan Drivers/ only, got: {findings}"
+
+    def test_non_groovy_file_not_scanned(self):
+        findings = run_rule(check_rule66_sandbox_metaclass, self.BAD_PREFIX_RETRYABLE, fname="notes.md")
+        assert not self._hits(findings), findings
 
 
 class TestRule59Docverify:
