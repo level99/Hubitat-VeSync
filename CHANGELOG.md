@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **On newer hub firmware, a failed poll, device-list fetch or re-login no longer logs "Subscript property 'metaClass' is not allowed" in place of the real error.** The integration's error handling used a check that newer firmware forbids, so the error handler itself failed: the actual problem was hidden, and an expired VeSync session was not renewed automatically. The real error is now logged and recorded in the VeSync Integration device's captureDiagnostics, and expired sessions renew again. Successful polls were never affected.
+- **On newer hub firmware, a failed VeSync request no longer logs "Subscript property 'metaClass' is not allowed" in place of the real error.** The integration's error handling used a check that newer firmware forbids, so when a poll, device-list fetch or login request failed, the error handler itself failed and hid the actual problem. The real error is logged again, and recorded in the VeSync Integration device's captureDiagnostics (a network outage is still reported as a single warning instead). In the rare case where VeSync rejects an expired session with an HTTP 401 error, the session renews automatically again; VeSync's usual expired-session reply always renewed normally. Successful polls were never affected.
 
 ## [2.11] - 2026-12-23
 
