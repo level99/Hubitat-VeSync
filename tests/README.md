@@ -43,6 +43,7 @@ The linter checks are grouped into categories that map directly to the codebase'
 **Sandbox safety:**
 - Forbidden imports (`java.io.*`, `java.lang.Runtime`, `java.lang.ProcessBuilder`, `groovy.lang.GroovyShell`, `org.codehaus.groovy.control.*`)
 - Reflection patterns (`Eval.me()`, `evaluate()`, `Class.forName()`)
+- Any `metaClass` read in `Drivers/` (RULE66, BP31): newer firmware throws `SecurityException` when the line runs, though the file compiles
 
 **Consistency checks:**
 - `levoitManifest.json` cross-referenced against `Drivers/Levoit/` (every driver file has an entry, every entry points to a real file, UUIDs unique)

@@ -34,10 +34,11 @@ Forbidden constructs flagged (FAIL):
   - ``.newInstance(``        — reflective instantiation
   - ``Eval.``                — dynamic evaluation
 
-Explicitly NOT flagged (sandbox-LEGAL — must stay passing):
+Explicitly NOT flagged by this rule (must stay passing here):
   - ``e.metaClass.respondsTo(e, 'getResponse')`` — the ``getClass`` token does
-    not appear in ``metaClass``; ``respondsTo`` is allowed. Used in the parent
-    driver and confirmed compiling on the live hub.
+    not appear in ``metaClass``, and the line compiles. Newer firmware rejects
+    the ``metaClass`` read at RUN time instead; RULE66 (sandbox_metaclass.py)
+    owns that class (BP31).
   - ``instanceof`` type checks.
   - ``.simpleName`` on a non-``getClass()`` expression (the fixed line uses an
     ``instanceof`` ternary, not ``getClass().simpleName``).

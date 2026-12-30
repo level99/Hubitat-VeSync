@@ -77,10 +77,32 @@ class VeSyncIntegrationSpec extends HubitatSpec {
      * The BP13 re-auth code detects a thrown 401 through exactly that accessor,
      * so a representative test must THROW this (not call the callback with a 401).
      */
-    static class FakeHttpResponseException extends RuntimeException {
+    static class FakeHttpResponseException extends SandboxedException {
         private final int httpStatus
         FakeHttpResponseException(int s) { super("HTTP ${s}"); this.httpStatus = s }
         def getResponse() { return [status: httpStatus] }
+    }
+
+    /**
+     * Bug Pattern #31: newer Hubitat firmware rejects any metaClass read from driver code at
+     * run time. The harness does not enforce the sandbox, so the exceptions these specs throw
+     * at the driver reject the read themselves, with the hub's message. A driver catch block
+     * that probes e.metaClass then throws, as it does on the hub.
+     */
+    static class SandboxedException extends RuntimeException {
+        SandboxedException(String m) { super(m) }
+        @Override
+        Object getProperty(String name) {
+            if (name == 'metaClass') {
+                throw new SecurityException("Subscript property 'metaClass' is not allowed from app or driver code")
+            }
+            return getMetaClass().getProperty(this, name)
+        }
+    }
+
+    /** A thrown exception with no getResponse() (a parse error, a driver bug, a reset). */
+    static class FakePlainException extends SandboxedException {
+        FakePlainException(String m) { super(m) }
     }
 
     @Override
@@ -1073,6 +1095,220 @@ class VeSyncIntegrationSpec extends HubitatSpec {
         and: "token unchanged and getDevices returned false"
         state.token == "old-token"
         result == false
+    }
+
+    // -------------------------------------------------------------------------------------
+    // Bug Pattern #31: the parent's exception handlers must not read e.metaClass. The thrown
+    // exceptions below reject that read the way the hub sandbox does (SandboxedException),
+    // so each spec checks the handler's behaviour with the read gone: the 401 re-auth path,
+    // the plain-exception log + record path, and that nothing escapes.
+    // -------------------------------------------------------------------------------------
+
+    private List bp31Recorded() {
+        ((state.errorHistory ?: [:]) as Map).values().flatten() as List
+    }
+
+    def "BP31 harness: the sandboxed fake exceptions reject a metaClass read like the hub"() {
+        // Fidelity check for the specs below: if this stopped throwing, a handler that still
+        // reads e.metaClass would pass them on the harness while failing on the hub.
+        when:
+        def ex = new FakePlainException("x")
+        ex.metaClass
+        then:
+        def se = thrown(SecurityException)
+        se.message.contains("Subscript property 'metaClass' is not allowed")
+
+        when:
+        def ex2 = new FakeHttpResponseException(401)
+        ex2['metaClass']
+        then:
+        thrown(SecurityException)
+
+        and: "ordinary reads still work"
+        new FakePlainException("m").message == "m"
+        new FakeHttpResponseException(401).getResponse().status == 401
+    }
+
+    def "BP31 sendBypassRequest: a thrown 401 still re-authenticates and retries"() {
+        given:
+        state.token = "old-token"; state.accountID = "acc-001"
+        int posts = 0
+        int logins = 0
+        List got = []
+        driver.metaClass.login = { -> logins++; state.token = "new-token"; true }
+        driver.metaClass.httpPost = { Map params, Closure cb ->
+            posts++
+            if (posts == 1) throw new FakeHttpResponseException(401)
+            cb(successResp())
+        }
+
+        when:
+        def ok = driver.sendBypassRequest(new TestDevice(), [method: "getPurifierStatus", source: "APP", data: [:]], { r -> got << r })
+
+        then: "no exception escaped, re-auth ran once, the retry's reply reached the caller"
+        ok == true
+        logins == 1
+        posts == 2
+        got.size() == 1
+        state.token == "new-token"
+        !state.containsKey('reAuthInProgress')
+    }
+
+    def "BP31 sendBypassRequest: a plain exception is logged and recorded, and nothing escapes"() {
+        given:
+        int logins = 0
+        driver.metaClass.login = { -> logins++; true }
+        driver.metaClass.httpPost = { Map params, Closure cb -> throw new FakePlainException("bp31-plain-boom") }
+
+        when:
+        def ok = driver.sendBypassRequest(new TestDevice(), [method: "getPurifierStatus", source: "APP", data: [:]], { r -> })
+
+        then: "returns false without throwing, no re-auth"
+        ok == false
+        logins == 0
+
+        and: "the ORIGINAL error is logged and recorded, not a sandbox rejection"
+        testLog.errors.any { it.contains("sendBypassRequest:") && it.contains("bp31-plain-boom") }
+        bp31Recorded().any { it.msg.contains("bp31-plain-boom") && it.ctx?.method == "sendBypassRequest" }
+        !testLog.errors.any { it.contains("metaClass") }
+    }
+
+    def "BP31 sendBypassRequest: the recorded error is sanitized (email and token redacted)"() {
+        // recordError's contract: the caller sanitizes. The exception text can carry
+        // account data (a request echoed in an error), so the ring-buffer copy must not.
+        given:
+        state.token = "tok-bp31-secret"; state.accountID = "acc-bp31-id"
+        driver.metaClass.httpPost = { Map params, Closure cb ->
+            throw new FakePlainException("bad reply for user@example.com token=tok-bp31-secret acc=acc-bp31-id")
+        }
+
+        when:
+        driver.sendBypassRequest(new TestDevice(), [method: "getPurifierStatus", source: "APP", data: [:]], { r -> })
+        def recs = bp31Recorded().findAll { it.ctx?.method == "sendBypassRequest" }
+
+        then:
+        recs.size() == 1
+        recs[0].msg.contains("[email-redacted]")
+        recs[0].msg.contains("[token-redacted]")
+        recs[0].msg.contains("[accountID-redacted]")
+        !recs[0].msg.contains("user@example.com")
+        !recs[0].msg.contains("tok-bp31-secret")
+        !recs[0].msg.contains("acc-bp31-id")
+    }
+
+    def "BP31 retryableHttp: the recorded error is sanitized (email and token redacted)"() {
+        given:
+        state.token = "tok-bp31-secret"
+
+        when:
+        driver.retryableHttp("login", 1) { throw new FakePlainException("for user@example.com tk=tok-bp31-secret") }
+        def recs = bp31Recorded().findAll { it.ctx?.method == "retryableHttp" }
+
+        then:
+        recs.size() == 1
+        recs[0].msg.contains("[email-redacted]")
+        recs[0].msg.contains("[token-redacted]")
+        !recs[0].msg.contains("user@example.com")
+        !recs[0].msg.contains("tok-bp31-secret")
+    }
+
+    def "BP31 getDevices: a thrown 401 still re-authenticates and retries"() {
+        given:
+        settings.refreshInterval = 30
+        state.token = "old-token"; state.accountID = "acc-001"; state.prefsSeeded = true
+        int posts = 0
+        int logins = 0
+        driver.metaClass.login = { -> logins++; state.token = "new-token"; true }
+        driver.metaClass.httpPost = { Map params, Closure cb ->
+            posts++
+            if (posts == 1) throw new FakeHttpResponseException(401)
+            cb(getDevicesSuccess())
+        }
+
+        when:
+        def result = driver.getDevices()
+
+        then:
+        logins == 1
+        posts == 2
+        result == true
+        state.token == "new-token"
+        !state.containsKey('reAuthInProgress')
+    }
+
+    def "BP31 getDevices: a plain exception reaches retryableHttp and records the ORIGINAL error"() {
+        given:
+        settings.refreshInterval = 30
+        state.token = "old-token"; state.accountID = "acc-001"; state.prefsSeeded = true
+        int logins = 0
+        driver.metaClass.login = { -> logins++; true }
+        driver.metaClass.httpPost = { Map params, Closure cb -> throw new FakePlainException("bp31-getdevices-boom") }
+
+        when:
+        def result = driver.getDevices()
+
+        then: "returns false, no re-auth"
+        result == false
+        logins == 0
+
+        and: "the recorded error names the original exception, not a sandbox rejection"
+        bp31Recorded().any { it.msg.startsWith("getDevices:") && it.msg.contains("bp31-getdevices-boom") }
+        !bp31Recorded().any { it.msg.contains("metaClass") }
+    }
+
+    def "BP31 retryableHttp: an exception with getResponse() still hands the HTTP status to checkHttpResponse"() {
+        given:
+        List checked = []
+        driver.metaClass.checkHttpResponse = { action, resp -> checked << [action, resp?.status]; false }
+
+        when:
+        def ok = driver.retryableHttp("login", 1) { throw new FakeHttpResponseException(401) }
+
+        then: "returns false without throwing; the error is recorded; the 401 reached checkHttpResponse"
+        ok == false
+        bp31Recorded().any { it.msg.startsWith("login:") && it.ctx?.method == "retryableHttp" }
+        checked == [["login", 401]]
+    }
+
+    def "BP31 retryableHttp: a plain exception is logged and recorded, with no response to check"() {
+        given:
+        List checked = []
+        driver.metaClass.checkHttpResponse = { action, resp -> checked << [action, resp]; false }
+
+        when:
+        def ok = driver.retryableHttp("login", 1) { throw new FakePlainException("bp31-retry-boom") }
+
+        then:
+        ok == false
+        testLog.errors.any { it.contains("login:") && it.contains("bp31-retry-boom") }
+        bp31Recorded().any { it.msg.contains("bp31-retry-boom") && it.ctx?.method == "retryableHttp" }
+        checked.isEmpty()
+        !testLog.errors.any { it.contains("Could not parse error response") }
+    }
+
+    def "BP31 updateDevices: an exception escaping a device's poll is logged AND recorded for that device"() {
+        given:
+        settings.refreshInterval = 30
+        state.prefsSeeded = true
+        state.scheduleVersion = "2.2"
+        state.deviceList = ["esc-cid": "cm"]
+        def dev = new TestDevice()
+        dev.typeName = "Levoit Vital 200S Air Purifier"
+        dev.updateDataValue("deviceType", "LAP-V201S-WUS")
+        childDevices["esc-cid"] = dev
+        driver.metaClass.sendBypassRequest = { equip, Map payload, Closure cb ->
+            throw new FakePlainException("bp31-escaped-poll")
+        }
+
+        when:
+        driver.updateDevices()
+
+        then: "the log line is kept"
+        testLog.errors.any { it.contains("bp31-escaped-poll") }
+
+        and: "the error is recorded under the device's slot, so its captureDiagnostics shows it"
+        def slot = (((state.errorHistory ?: [:]) as Map)["esc-cid"] ?: []) as List
+        slot.any { it.msg.contains("bp31-escaped-poll") && it.ctx?.method == "updateDevices" }
     }
 
     def "getDevices() re-authenticates on inner code -11001000 and retries (Issue 3 / Bug Pattern #13)"() {

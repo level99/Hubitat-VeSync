@@ -272,6 +272,7 @@ def _collect_per_file_rules():
         bare_bool_flag_eq,
         temperature_scale_emit,
         sandbox_forbidden_calls,
+        sandbox_metaclass,
         lib_hook_contract,
         bp29_emit_after_write,
     )
@@ -305,6 +306,7 @@ def _collect_per_file_rules():
         bare_bool_flag_eq,
         temperature_scale_emit,
         sandbox_forbidden_calls,
+        sandbox_metaclass,
         lib_hook_contract,
         bp29_emit_after_write,
     ]:
