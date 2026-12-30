@@ -11686,12 +11686,14 @@ class TestRule66SandboxMetaclass:
     retryableHttp), `x?.metaClass`, bare `metaClass.`, `getMetaClass()`, `x['metaClass']`,
     `x."metaClass"`, `getProperty('metaClass')`, and a read inside a GString interpolation,
     both `${...}` and brace-less `$e.metaClass` / `$x.metaClass.methods` / `$metaClass`
-    (double- and triple-double-quoted).
+    (double- and triple-double-quoted), and a read on the line after a `'https://...'` or
+    `"https://..."` string or after a stray unterminated quote (reported on line 2).
 
-    MUST-NOT-CATCH: the word in `//` and `/* */` comments, inside a longer string literal,
-    a quoted `'metaClass'` nested inside a longer string, a longer identifier containing it,
-    an escaped `"\\$metaClass"`, a single-quoted `'$e.metaClass'`, the fixed try/catch
-    getResponse() shape, and files outside Drivers/ (Spock specs).
+    MUST-NOT-CATCH: the word in `//` and `/* */` comments (also after a URL string), inside
+    a longer string literal, a quoted `'metaClass'` nested inside a longer string, a longer
+    identifier containing it, an escaped `"\\$metaClass"`, a single-quoted `'$e.metaClass'`,
+    the fixed try/catch getResponse() shape, and files outside the repo-relative Drivers/
+    (Spock specs, including under an ancestor folder named Drivers).
 
     Both-ways proof: orchestrator-owned.
     """
@@ -11731,6 +11733,12 @@ class TestRule66SandboxMetaclass:
     BAD_SHORTHAND_PATH = 'def f(x) {\n    logDebug "ms=$x.metaClass.methods"\n}\n'
     BAD_SHORTHAND_THIS = 'def f() {\n    logDebug "mc=$metaClass"\n}\n'
     BAD_SHORTHAND_TRIPLE = 'def f(e) {\n    logDebug """mc=$e.metaClass"""\n}\n'
+    # A `//` inside a URL string is string text: groovy_lite's double-quote-only comment
+    # stripper cut the single-quoted line, and the read on line 2 went unreported.
+    BAD_URL_SINGLE_THEN_READ = "def url = 'https://example.invalid'\ndef mc = e.metaClass\n"
+    BAD_URL_DOUBLE_THEN_READ = 'def url = "https://example.invalid"\ndef mc = e.metaClass\n'
+    # A non-triple string ends at its line's end: one stray quote must not swallow line 2.
+    BAD_STRAY_QUOTE_THEN_READ = "def s = 'unterminated\ndef mc = e.metaClass\n"
 
     # MUST-NOT-CATCH: comments, longer string literals, a nested quoted word, a longer
     # identifier, and the fixed shape.
@@ -11752,6 +11760,17 @@ class TestRule66SandboxMetaclass:
     # Escaped `\$` is literal text, and single-quoted strings are never interpolated.
     GOOD_ESCAPED_DOLLAR = 'def f(e) {\n    logDebug "literal \\$metaClass and \\$e.metaClass"\n}\n'
     GOOD_SINGLE_QUOTED_DOLLAR = "def f(e) {\n    logDebug '$e.metaClass'\n}\n"
+    # Comments after a URL string are still comments.
+    GOOD_URL_THEN_LINE_COMMENT = textwrap.dedent("""\
+        def url = 'https://example.invalid' // never read e.metaClass
+        def url2 = "https://example.invalid" // nor x['metaClass']
+    """)
+    GOOD_URL_THEN_BLOCK_COMMENT = textwrap.dedent("""\
+        def url = 'https://example.invalid' /* e.metaClass */
+        /* x['metaClass'] after
+           'https://example.invalid' and e.metaClass */
+        return url
+    """)
     GOOD_FIXED_SHAPE = textwrap.dedent("""\
         def f(e) {
             Integer thrownStatus = null
@@ -11769,6 +11788,7 @@ class TestRule66SandboxMetaclass:
         "BAD_GETTER", "BAD_SUBSCRIPT_SINGLE", "BAD_SUBSCRIPT_DOUBLE", "BAD_QUOTED_PROPERTY",
         "BAD_GETPROPERTY", "BAD_IN_INTERPOLATION", "BAD_SHORTHAND_INTERPOLATION",
         "BAD_SHORTHAND_PATH", "BAD_SHORTHAND_THIS", "BAD_SHORTHAND_TRIPLE",
+        "BAD_URL_SINGLE_THEN_READ", "BAD_URL_DOUBLE_THEN_READ", "BAD_STRAY_QUOTE_THEN_READ",
     ])
     def test_must_catch(self, attr):
         findings = run_rule(check_rule66_sandbox_metaclass, getattr(self, attr))
@@ -11781,8 +11801,16 @@ class TestRule66SandboxMetaclass:
         assert [h['line'] for h in hits] == [3], hits
 
     @pytest.mark.parametrize("attr", [
+        "BAD_URL_SINGLE_THEN_READ", "BAD_URL_DOUBLE_THEN_READ", "BAD_STRAY_QUOTE_THEN_READ",
+    ])
+    def test_read_after_url_or_stray_quote_reported_on_line_2(self, attr):
+        hits = self._hits(run_rule(check_rule66_sandbox_metaclass, getattr(self, attr)))
+        assert [h['line'] for h in hits] == [2], hits
+
+    @pytest.mark.parametrize("attr", [
         "GOOD_COMMENTS", "GOOD_STRINGS", "GOOD_LONGER_IDENTIFIER", "GOOD_FIXED_SHAPE",
         "GOOD_ESCAPED_DOLLAR", "GOOD_SINGLE_QUOTED_DOLLAR",
+        "GOOD_URL_THEN_LINE_COMMENT", "GOOD_URL_THEN_BLOCK_COMMENT",
     ])
     def test_must_not_catch(self, attr):
         findings = run_rule(check_rule66_sandbox_metaclass, getattr(self, attr))
@@ -11798,6 +11826,27 @@ class TestRule66SandboxMetaclass:
             raw_text=src, config={}, rel_base=REPO_ROOT,
         )
         assert not self._hits(findings), f"RULE66 must scan Drivers/ only, got: {findings}"
+
+    def test_ancestor_drivers_folder_does_not_pull_in_specs(self):
+        # The scope is the repo-relative path: a checkout under an ancestor folder named
+        # Drivers must not scan its specs, while <repo>/Drivers/... is still scanned.
+        from lint_rules.groovy_lite import clean_source
+        src = self.BAD_PREFIX_RETRYABLE
+        _, cleaned = clean_source(src)
+        root = REPO_ROOT / "Drivers" / "repo"
+
+        def run_at(path):
+            return self._hits(check_rule66_sandbox_metaclass(
+                path=path, raw_lines=src.splitlines(), cleaned_lines=cleaned,
+                raw_text=src, config={}, rel_base=root,
+            ))
+
+        spec = root / "src" / "test" / "groovy" / "drivers" / "SomeSpec.groovy"
+        assert not run_at(spec), "a spec under an ancestor Drivers/ folder must not be scanned"
+        driver = root / "Drivers" / "Levoit" / "SomeDriver.groovy"
+        hits = run_at(driver)
+        assert [h['line'] for h in hits] == [2], hits
+        assert hits[0]['file'] == "Drivers/Levoit/SomeDriver.groovy", hits
 
     def test_non_groovy_file_not_scanned(self):
         findings = run_rule(check_rule66_sandbox_metaclass, self.BAD_PREFIX_RETRYABLE, fname="notes.md")
