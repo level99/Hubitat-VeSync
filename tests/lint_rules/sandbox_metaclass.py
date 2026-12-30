@@ -14,7 +14,8 @@ Predicate (authoritative): in a ``.groovy`` file whose repo-relative path starts
 comments that sit outside string literals, and the plain text of string literals
 (interpolations in double-quoted strings stay, since they run: ``${...}`` and the brace-less
 ``$ident(.ident)*``, e.g. ``"$e.metaClass"``; an escaped ``\\$`` and single-quoted strings
-are literal text; a non-triple-quoted string ends at its line's end):
+are literal text; a non-triple-quoted string ends at its line's end unless a backslash
+continues it):
   1. the identifier ``metaClass`` or ``getMetaClass`` anywhere in code. That covers
      ``x.metaClass``, ``x?.metaClass``, bare ``metaClass.foo`` (implicit ``this``) and
      ``getMetaClass()``;
@@ -33,9 +34,9 @@ object has a method, call it inside ``try { ... } catch (ignored) { }``.
 """
 
 import re
-from lint_rules._helpers import make_finding
+from lint_rules._helpers import make_finding, repo_relative
 
-DRIVERS_DIR = "Drivers"
+DRIVERS_PREFIX = "Drivers/"
 
 # Groovy's brace-less GString interpolation: `$name` or `$name.prop.prop` (a dotted path).
 _SHORTHAND_RE = re.compile(r'[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*')
@@ -55,7 +56,7 @@ def _lex(text: str):
     `$` is blanked so the identifier check sees `$metaClass` as `metaClass`. An escaped
     char (`\\$`) is a pair, so `"\\$metaClass"` stays literal; single-quoted strings are
     never interpolated. A non-triple string ends at its line's end, so a stray quote cannot
-    swallow later lines.
+    swallow later lines; a backslash before the line break continues it instead.
 
     RULE66's own lexer: groovy_lite's comment stripper and RULE57's blanker are left
     unchanged so their findings do not move."""
@@ -96,11 +97,14 @@ def _lex(text: str):
             if not triple and ch in _LINE_BREAKS:
                 break
             if ch == '\\':
+                # An escaped char is a pair. A backslash before a line break is Groovy's
+                # line continuation: the break is kept and the string goes on (CRLF is one).
                 wipe(j, False)
-                if j + 1 < n and text[j + 1] not in _LINE_BREAKS:
-                    wipe(j + 1, False)
+                j += 1
+                if text.startswith('\r\n', j):
                     j += 2
-                else:
+                elif j < n:
+                    wipe(j, False)
                     j += 1
                 continue
             if text.startswith(delim, j):
@@ -160,15 +164,12 @@ def check_rule66_sandbox_metaclass(path, raw_lines, cleaned_lines, raw_text, con
     findings = []
     if path.suffix != '.groovy':
         return findings
-    try:
-        rel = path.relative_to(rel_base)
-    except ValueError:
-        return findings
-    # Repo-relative, so an ancestor folder named Drivers does not pull in the specs.
-    if not rel.parts or rel.parts[0] != DRIVERS_DIR:
+    # Repo-relative, so an ancestor folder named Drivers does not pull in the specs;
+    # repo_relative also nests a resolved path under a differently spelled root.
+    file_rel = repo_relative(path, rel_base)
+    if not file_rel.startswith(DRIVERS_PREFIX):
         return findings
 
-    file_rel = rel.as_posix()
     # Built from raw_text, not cleaned_lines: groovy_lite's comment stripper tracks only
     # double quotes, so a `//` inside 'https://...' would cut the line.
     code_text, blanked_text = _lex(raw_text)

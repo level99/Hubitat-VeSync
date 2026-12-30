@@ -11687,7 +11687,8 @@ class TestRule66SandboxMetaclass:
     `x."metaClass"`, `getProperty('metaClass')`, and a read inside a GString interpolation,
     both `${...}` and brace-less `$e.metaClass` / `$x.metaClass.methods` / `$metaClass`
     (double- and triple-double-quoted), and a read on the line after a `'https://...'` or
-    `"https://..."` string or after a stray unterminated quote (reported on line 2).
+    `"https://..."` string or after a stray unterminated quote (reported on line 2), on the
+    same line as a URL string (line 1), and after a backslash-continued string closes.
 
     MUST-NOT-CATCH: the word in `//` and `/* */` comments (also after a URL string), inside
     a longer string literal, a quoted `'metaClass'` nested inside a longer string, a longer
@@ -11739,6 +11740,12 @@ class TestRule66SandboxMetaclass:
     BAD_URL_DOUBLE_THEN_READ = 'def url = "https://example.invalid"\ndef mc = e.metaClass\n'
     # A non-triple string ends at its line's end: one stray quote must not swallow line 2.
     BAD_STRAY_QUOTE_THEN_READ = "def s = 'unterminated\ndef mc = e.metaClass\n"
+    # Same line as the URL string: the line-break string end cannot rescue this one, so
+    # only the quote-aware comment pass reports it.
+    BAD_URL_SINGLE_SAME_LINE = "def url = 'https://x'; def mc = e.metaClass\n"
+    BAD_URL_DOUBLE_SAME_LINE = 'def url = "https://x"; def mc = e.metaClass\n'
+    # A backslash line continuation keeps the string open; the read after it closes runs.
+    BAD_READ_AFTER_CONTINUED_STRING = 'def s = "first part \\\nsecond part"; def mc = e.metaClass\n'
 
     # MUST-NOT-CATCH: comments, longer string literals, a nested quoted word, a longer
     # identifier, and the fixed shape.
@@ -11760,6 +11767,8 @@ class TestRule66SandboxMetaclass:
     # Escaped `\$` is literal text, and single-quoted strings are never interpolated.
     GOOD_ESCAPED_DOLLAR = 'def f(e) {\n    logDebug "literal \\$metaClass and \\$e.metaClass"\n}\n'
     GOOD_SINGLE_QUOTED_DOLLAR = "def f(e) {\n    logDebug '$e.metaClass'\n}\n"
+    # A backslash line continuation: line 2 is still string text.
+    GOOD_CONTINUED_STRING = 'def s = "first part \\\navoid metaClass here"\n'
     # Comments after a URL string are still comments.
     GOOD_URL_THEN_LINE_COMMENT = textwrap.dedent("""\
         def url = 'https://example.invalid' // never read e.metaClass
@@ -11789,6 +11798,7 @@ class TestRule66SandboxMetaclass:
         "BAD_GETPROPERTY", "BAD_IN_INTERPOLATION", "BAD_SHORTHAND_INTERPOLATION",
         "BAD_SHORTHAND_PATH", "BAD_SHORTHAND_THIS", "BAD_SHORTHAND_TRIPLE",
         "BAD_URL_SINGLE_THEN_READ", "BAD_URL_DOUBLE_THEN_READ", "BAD_STRAY_QUOTE_THEN_READ",
+        "BAD_URL_SINGLE_SAME_LINE", "BAD_URL_DOUBLE_SAME_LINE", "BAD_READ_AFTER_CONTINUED_STRING",
     ])
     def test_must_catch(self, attr):
         findings = run_rule(check_rule66_sandbox_metaclass, getattr(self, attr))
@@ -11808,9 +11818,21 @@ class TestRule66SandboxMetaclass:
         assert [h['line'] for h in hits] == [2], hits
 
     @pytest.mark.parametrize("attr", [
+        "BAD_URL_SINGLE_SAME_LINE", "BAD_URL_DOUBLE_SAME_LINE",
+    ])
+    def test_read_on_url_line_reported_on_line_1(self, attr):
+        hits = self._hits(run_rule(check_rule66_sandbox_metaclass, getattr(self, attr)))
+        assert [h['line'] for h in hits] == [1], hits
+
+    def test_read_after_continued_string_reported_on_line_2(self):
+        hits = self._hits(run_rule(check_rule66_sandbox_metaclass,
+                                   self.BAD_READ_AFTER_CONTINUED_STRING))
+        assert [h['line'] for h in hits] == [2], hits
+
+    @pytest.mark.parametrize("attr", [
         "GOOD_COMMENTS", "GOOD_STRINGS", "GOOD_LONGER_IDENTIFIER", "GOOD_FIXED_SHAPE",
         "GOOD_ESCAPED_DOLLAR", "GOOD_SINGLE_QUOTED_DOLLAR",
-        "GOOD_URL_THEN_LINE_COMMENT", "GOOD_URL_THEN_BLOCK_COMMENT",
+        "GOOD_URL_THEN_LINE_COMMENT", "GOOD_URL_THEN_BLOCK_COMMENT", "GOOD_CONTINUED_STRING",
     ])
     def test_must_not_catch(self, attr):
         findings = run_rule(check_rule66_sandbox_metaclass, getattr(self, attr))
@@ -11847,6 +11869,31 @@ class TestRule66SandboxMetaclass:
         hits = run_at(driver)
         assert [h['line'] for h in hits] == [2], hits
         assert hits[0]['file'] == "Drivers/Levoit/SomeDriver.groovy", hits
+
+    def test_resolved_path_under_differently_spelled_root_is_scanned(self, tmp_path):
+        # lint.py resolves scanned paths (Z:\ resolves to \\server\share), so the root may
+        # be spelled differently; the file must still be scanned, not silently skipped.
+        from lint_rules.groovy_lite import clean_source
+        real = tmp_path / "real"
+        (real / "Drivers" / "Levoit").mkdir(parents=True)
+        f = real / "Drivers" / "Levoit" / "X.groovy"
+        src = self.BAD_PREFIX_RETRYABLE
+        f.write_text(src, encoding="utf-8")
+        link = tmp_path / "link"
+        try:
+            os.symlink(real, link, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            if os.name != "nt" or subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(real)],
+                                                 capture_output=True).returncode != 0:
+                pytest.skip("cannot create a directory link here")
+        with pytest.raises(ValueError):
+            f.resolve().relative_to(link)
+        _, cleaned = clean_source(src)
+        hits = self._hits(check_rule66_sandbox_metaclass(
+            path=f.resolve(), raw_lines=src.splitlines(), cleaned_lines=cleaned,
+            raw_text=src, config={}, rel_base=link,
+        ))
+        assert [(h['file'], h['line']) for h in hits] == [("Drivers/Levoit/X.groovy", 2)], hits
 
     def test_non_groovy_file_not_scanned(self):
         findings = run_rule(check_rule66_sandbox_metaclass, self.BAD_PREFIX_RETRYABLE, fname="notes.md")
